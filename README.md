@@ -1,0 +1,55 @@
+# Coda 个人插件源
+
+为音乐 App **Coda** 提供的个人插件源，托管在 GitHub、通过 jsDelivr CDN 全球加速分发。
+**只要不删除本仓库，插件源地址永久有效。**
+
+## 插件源地址（在 App「添加插件源」中填写）
+
+```
+https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json
+```
+
+当前包含：酷狗音乐、QQ 音乐、汽水音乐、网易云音乐、波点音乐。
+
+## 目录结构
+
+```
+coda-plugins/
+├── index.json              # 插件源清单（由脚本自动生成，勿手动改）
+├── plugins/                # 所有插件放这里（.codaplugin）
+│   ├── kugou.codaplugin
+│   ├── qq.codaplugin
+│   ├── qishui.codaplugin
+│   ├── netease.codaplugin
+│   └── bodian.codaplugin
+└── tools/
+    ├── build_index.py      # 扫描插件、计算 SHA256、生成 index.json
+    └── 一键更新.command      # 双击即可完成全部更新
+```
+
+## 日常管理（无需懂代码）
+
+### 新增 / 更新插件
+1. 把新的（或更新版本的）`.codaplugin` 文件拖进 `plugins/` 文件夹，同名直接覆盖。
+2. 双击运行 `tools/一键更新.command`。
+3. 等待提示「更新完成」即可，脚本会自动生成清单、上传并刷新 CDN 缓存。
+
+### 删除插件
+1. 把 `plugins/` 里对应的 `.codaplugin` 移到废纸篓。
+2. 双击 `一键更新.command`，清单会自动移除该插件。
+
+> 手机端重新进入插件源即可看到最新内容；jsDelivr 缓存已由脚本自动刷新，一般几分钟内生效。
+
+## 工作原理
+
+- `build_index.py` 会读取每个 `.codaplugin`（本质是 ZIP）内的 `plugin.json`，
+  提取名称、版本、描述，并对整个文件计算 SHA256 校验值，生成 App 要求的 `index.json`。
+- 插件下载地址指向 jsDelivr：`https://cdn.jsdelivr.net/gh/用户名/仓库@分支/路径`。
+- 一键脚本在推送后调用 `purge.jsdelivr.net` 主动刷新缓存，保证更新尽快生效。
+
+## 常见问题
+
+- **双击 .command 提示无法打开 / 没有权限**：在终端执行一次
+  `chmod +x tools/一键更新.command`（本仓库已配置好，一般无需操作）。
+- **推送失败**：运行 `gh auth status` 检查登录状态，失效则执行 `gh auth login` 重新授权。
+- **想改插件源名称**：编辑 `tools/build_index.py` 顶部的 `SOURCE_NAME` 后重新运行一键更新。

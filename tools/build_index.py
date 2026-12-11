@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Coda 插件源构建脚本
+作用：扫描 plugins/ 目录下所有 .codaplugin，自动提取插件信息、计算 SHA256，
+      生成 jsDelivr 永久链接版的 index.json。
+用法：python3 build_index.py
+"""
+import os
+import sys
+import json
+import zipfile
+import hashlib
+from urllib.parse import quote
+
+# ============ 可按需修改的配置 ============
+OWNER = "GJY1026"          # GitHub 用户名
+REPO = "coda-plugins"      # 仓库名
+BRANCH = "main"            # 分支名
+SOURCE_NAME = "常用音乐插件源"  # 插件源显示名称
+PLUGIN_DIR_NAME = "plugins"   # 插件存放目录名
+# =========================================
+
+# 脚本所在目录：tools/，仓库根目录是其上一级
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TOOLS_DIR)
+PLUGINS_DIR = os.path.join(ROOT_DIR, PLUGIN_DIR_NAME)
+INDEX_PATH = os.path.join(ROOT_DIR, "index.json")
+
+
+def local_text(value):
+    """name/description 可能是 {zh-Hans, en} 字典，也可能是纯字符串。
+    优先取简体中文，其次英文，最后兜底转字符串。"""
+    if isinstance(value, dict):
+        return value.get("zh-Hans") or value.get("en") or next(iter(value.values()), "")
+    return value if value is not None else ""
+
+
+def sha256_of_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_plugin_meta(path):
+    """从 .codaplugin（本质是 ZIP）中读取 plugin.json。"""
+    with zipfile.ZipFile(path, "r") as z:
+        if "plugin.json" not in z.namelist():
+            raise ValueError("包内缺少 plugin.json")
+        with z.open("plugin.json") as fp:
+            return json.loads(fp.read().decode("utf-8"))
+
+
+def jsdelivr_url(file_name):
+    rel = f"{PLUGIN_DIR_NAME}/{file_name}"
+    # quote 保留 /，对中文、空格等做编码
+    encoded = quote(rel, safe="/")
+    return f"https://cdn.jsdelivr.net/gh/{OWNER}/{REPO}@{BRANCH}/{encoded}"
+
+
+def main():
+    if not os.path.isdir(PLUGINS_DIR):
+        print(f"[错误] 找不到插件目录：{PLUGINS_DIR}")
+        sys.exit(1)
+
+    files = sorted(
+        f for f in os.listdir(PLUGINS_DIR)
+        if f.lower().endswith(".codaplugin") and os.path.isfile(os.path.join(PLUGINS_DIR, f))
+    )
+    if not files:
+        print("[错误] plugins/ 目录下没有任何 .codaplugin 文件")
+        sys.exit(1)
+
+    entries = []
+    for file_name in files:
+        full = os.path.join(PLUGINS_DIR, file_name)
+        try:
+            meta = read_plugin_meta(full)
+            pid = str(meta["id"])
+            name = local_text(meta["name"])
+            version = str(meta["version"])
+            entry = {
+                "id": pid,
+                "name": name,
+                "version": version,
+                "description": local_text(meta.get("description")),
+                "author": str(meta.get("author", "")),
+                "url": jsdelivr_url(file_name),
+                "sha256": sha256_of_file(full),
+            }
+            entries.append(entry)
+            print(f"[OK] {name}（{pid}）{version}  <- {file_name}")
+        except Exception as e:
+            print(f"[失败] 处理 {file_name} 时出错：{e}")
+            sys.exit(1)
+
+    index = {"name": SOURCE_NAME, "plugins": entries}
+    with open(INDEX_PATH, "w", encoding="utf-8") as f:
+        json.dump(index, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+    print(f"\n已生成 {len(entries)} 个插件的索引：{INDEX_PATH}")
+
+
+if __name__ == "__main__":
+    main()
