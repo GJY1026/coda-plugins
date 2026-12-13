@@ -44,8 +44,14 @@ coda-plugins/
 
 - `build_index.py` 会读取每个 `.codaplugin`（本质是 ZIP）内的 `plugin.json`，
   提取名称、版本、描述，并对整个文件计算 SHA256 校验值，生成 App 要求的 `index.json`。
+- **版本渠道分类**：插件清单 `plugin.json` 可声明 `"channel": "test"` 标记为测试版；
+  不声明则默认为正式版（`stable`）。生成的清单条目带 `channel`（`stable`/`test`）
+  与 `tag`（`正式版`/`测试版`）字段，正式版排在前面、测试版排在后面。
 - 插件下载地址指向 jsDelivr：`https://cdn.jsdelivr.net/gh/用户名/仓库@分支/路径`。
 - 一键脚本在推送后调用 `purge.jsdelivr.net` 主动刷新缓存，保证更新尽快生效。
+
+> 说明：宿主 App 目前按名称、版本、描述展示插件，渠道字段用于本插件源的归类与后续扩展；
+> 测试版在名称与版本号上也会标注「测试版 / `-test`」以便在 App 内直接辨认。
 
 ## 常见问题
 
