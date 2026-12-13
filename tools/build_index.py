@@ -81,6 +81,11 @@ def main():
             pid = str(meta["id"])
             name = local_text(meta["name"])
             version = str(meta["version"])
+            # 渠道分类：plugin.json 可选声明 "channel": "test"；缺省为正式版。
+            channel = str(meta.get("channel", "stable")).lower()
+            if channel not in ("stable", "test"):
+                channel = "stable"
+            tag = "测试版" if channel == "test" else "正式版"
             entry = {
                 "id": pid,
                 "name": name,
@@ -89,12 +94,17 @@ def main():
                 "author": str(meta.get("author", "")),
                 "url": jsdelivr_url(file_name),
                 "sha256": sha256_of_file(full),
+                "channel": channel,
+                "tag": tag,
             }
             entries.append(entry)
-            print(f"[OK] {name}（{pid}）{version}  <- {file_name}")
+            print(f"[OK] {name}（{pid}）{version} [{tag}]  <- {file_name}")
         except Exception as e:
             print(f"[失败] 处理 {file_name} 时出错：{e}")
             sys.exit(1)
+
+    # 正式版在前、测试版在后；同渠道内按 id 排序，保证清单顺序稳定。
+    entries.sort(key=lambda e: (0 if e["channel"] == "stable" else 1, e["id"]))
 
     index = {"name": SOURCE_NAME, "plugins": entries}
     with open(INDEX_PATH, "w", encoding="utf-8") as f:
