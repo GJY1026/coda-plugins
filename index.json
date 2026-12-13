@@ -55,6 +55,17 @@
       "sha256": "a54ead24e9904ba8a87d4334378933d1267a825b1c59e8d048a0db72359503fb",
       "channel": "stable",
       "tag": "正式版"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "version": "1.0.0",
+      "description": "接入 Spotify 的搜索、推荐、歌单、专辑、歌词与收藏同步，需要登录。不提供音源：播放时由 Coda 在其他已启用的平台和自定义音源里匹配同一首歌。未登录时，可在搜索的「歌单」里粘贴 Spotify 歌单链接查看公开歌单（最多前 100 首）。登录与请求方式参照 folia-major（AGPL-3.0）：使用 Spotify 桌面客户端的授权身份和未公开的接口，并非 Spotify 官方支持的接入方式，可能随时失效。",
+      "author": "coda-plugins",
+      "url": "https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/plugins/spotify.codaplugin",
+      "sha256": "c7b4cab534f2d3c71d28f1f6c9790ec29ee7c7f598734531b26f977338143a2f",
+      "channel": "stable",
+      "tag": "正式版"
     }
   ]
 }
