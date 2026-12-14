@@ -1,12 +1,12 @@
 # Coda 个人插件源
 
-为音乐 App **Coda** 提供的个人插件源，托管在 GitHub、通过 jsDelivr CDN 全球加速分发。
+为音乐 App **Coda** 提供的个人插件源，托管在 GitHub，清单与插件包均走 GitHub 原始地址直链，不经 CDN。
 **只要不删除本仓库，插件源地址永久有效。**
 
 ## 插件源地址（在 App「添加插件源」中填写）
 
 ```
-https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json
+https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json
 ```
 
 当前包含：波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify。
@@ -34,13 +34,13 @@ coda-plugins/
 ### 新增 / 更新插件
 1. 把新的（或更新版本的）`.codaplugin` 文件拖进 `plugins/` 文件夹，同名直接覆盖。
 2. 双击运行 `tools/一键更新.command`。
-3. 等待提示「更新完成」即可，脚本会自动生成清单、上传并刷新 CDN 缓存。
+3. 等待提示「更新完成」即可，脚本会自动生成清单并推送到 GitHub。
 
 ### 删除插件
 1. 把 `plugins/` 里对应的 `.codaplugin` 移到废纸篓。
 2. 双击 `一键更新.command`，清单会自动移除该插件。
 
-> 手机端重新进入插件源即可看到最新内容；jsDelivr 缓存已由脚本自动刷新，一般几分钟内生效。
+> 手机端重新进入插件源即可看到最新内容；地址直连 GitHub，推送后刷新即最新。
 
 ## 工作原理
 
@@ -49,8 +49,7 @@ coda-plugins/
 - **版本渠道分类**：插件清单 `plugin.json` 可声明 `"channel": "test"` 标记为测试版；
   不声明则默认为正式版（`stable`）。生成的清单条目带 `channel`（`stable`/`test`）
   与 `tag`（`正式版`/`测试版`）字段，正式版排在前面、测试版排在后面。
-- 插件下载地址指向 jsDelivr：`https://cdn.jsdelivr.net/gh/用户名/仓库@分支/路径`。
-- 一键脚本在推送后调用 `purge.jsdelivr.net` 主动刷新缓存，保证更新尽快生效。
+- 插件下载地址指向 GitHub 原始文件：`https://raw.githubusercontent.com/用户名/仓库/分支/路径`。
 
 > 说明：宿主 App 目前按名称、版本、描述展示插件，渠道字段用于本插件源的归类与后续扩展；
 > 测试版在名称与版本号上也会标注「测试版 / `-test`」以便在 App 内直接辨认。
