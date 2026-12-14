@@ -17,7 +17,7 @@ from urllib.parse import quote
 OWNER = "GJY1026"          # GitHub 用户名
 REPO = "coda-plugins"      # 仓库名
 BRANCH = "main"            # 分支名
-SOURCE_NAME = "常用音乐插件源"  # 插件源显示名称
+SOURCE_NAME = "锅小洋的coda插件源"  # 插件源显示名称
 PLUGIN_DIR_NAME = "plugins"   # 插件存放目录名
 # =========================================
 

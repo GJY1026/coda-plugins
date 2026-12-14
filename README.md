@@ -9,7 +9,7 @@
 https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json
 ```
 
-当前包含：酷狗音乐、QQ 音乐、汽水音乐、网易云音乐、波点音乐。
+当前包含：波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify。
 
 ## 目录结构
 
@@ -17,11 +17,13 @@ https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json
 coda-plugins/
 ├── index.json              # 插件源清单（由脚本自动生成，勿手动改）
 ├── plugins/                # 所有插件放这里（.codaplugin）
+│   ├── bodian.codaplugin
 │   ├── kugou.codaplugin
-│   ├── qq.codaplugin
-│   ├── qishui.codaplugin
+│   ├── kuwo.codaplugin
 │   ├── netease.codaplugin
-│   └── bodian.codaplugin
+│   ├── qishui.codaplugin
+│   ├── qq.codaplugin
+│   └── spotify.codaplugin
 └── tools/
     ├── build_index.py      # 扫描插件、计算 SHA256、生成 index.json
     └── 一键更新.command      # 双击即可完成全部更新
