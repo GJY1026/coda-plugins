@@ -26,11 +26,11 @@
     {
       "id": "kuwo",
       "name": "酷我音乐",
-      "version": "1.3.0",
-      "description": "接入酷我音乐：用酷我 App 扫码登录（i.kuwo.cn 官方二维码，换 uid 与 sid），搜索走网页签名接口，可进歌单、专辑、歌手页，登录后读「我的歌单」和「我喜欢」。音质按登录账号实时探测：每一档都带 uid+sid 去请求，拿到的真实码率不够就标「需要酷我豪华VIP」并锁定，不允许切换，避免点下去才弹无法播放；实际给到的码率会如实回报。",
+      "version": "1.13.0",
+      "description": "接入酷我音乐：App 扫码 + 手机号登录（官网登录页，手机号/短信验证码、微信、QQ 都能用）。首页给每日推荐、猜你喜欢、新歌推荐、排行榜、推荐歌单；每日推荐按日期每天换一批，猜你喜欢按喜欢的歌找同类。个人库给我喜欢、最近播放、我创建的歌单、收藏的歌单。头像昵称读账号资料接口，会员读酷我 App 的账号会员接口，按 超级VIP / 豪华VIP / VIP会员 / 音乐包 的到期时间给出档位，全为 0 即非会员。歌单详情走网页歌单接口（带登录 Cookie 与 uid，私密歌单也能读），原生接口兜底，兼容 id/rid 两套字段。音质五档按账号实测，无损/超品必须是真 flac 地址，没权限的档灰掉不可点。",
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/kuwo.codaplugin",
-      "sha256": "bfddcdb719bcb14acc1745d836942354ddc27a88108754688f5130f7aaffddbf",
+      "sha256": "ad495ba1622fd3e4864fb9d2e8f034d9f366247193d0077c82c1b5ea2e46255d",
       "channel": "stable",
       "tag": "正式版"
     },
