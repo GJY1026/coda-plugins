@@ -92,6 +92,17 @@
     {
       "id": "youtube-music",
       "name": "YouTube Music",
+      "version": "1.2.8",
+      "description": "非官方 YouTube Music，支持音乐库、歌词和公开视频搜索。部分曲目需用官方播放器。",
+      "author": "FeoEarth",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/youtube-music-1.2.8-fix.codaplugin",
+      "sha256": "fc6a380e6a006a259233be452cc8b71daf2034e5fba6e1170c765fd65d50037f",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
+      "id": "youtube-music",
+      "name": "YouTube Music",
       "version": "1.2.6",
       "description": "非官方 YouTube Music，支持音乐库、歌词和公开视频搜索。部分曲目需用官方播放器。",
       "author": "FeoEarth",
