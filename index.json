@@ -88,6 +88,17 @@
       "sha256": "c7b4cab534f2d3c71d28f1f6c9790ec29ee7c7f598734531b26f977338143a2f",
       "channel": "stable",
       "tag": "正式版"
+    },
+    {
+      "id": "youtube-music",
+      "name": "YouTube Music",
+      "version": "1.2.5",
+      "description": "非官方 YouTube Music 音乐库、发现与歌词。仅支持平台授权的直连音频。",
+      "author": "FeoEarth",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/youtube-music.codaplugin",
+      "sha256": "32d652780f07c4d8f9a0c9fedee617bf3bc78ad318b13a5d14d2691e9d16f4ef",
+      "channel": "stable",
+      "tag": "正式版"
     }
   ]
 }

@@ -9,7 +9,7 @@
 https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json
 ```
 
-当前包含：Apple Music、波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify。
+当前包含：Apple Music、波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify、YouTube Music。
 
 ## 目录结构
 
@@ -24,7 +24,8 @@ coda-plugins/
 │   ├── netease.codaplugin
 │   ├── qishui.codaplugin
 │   ├── qq.codaplugin
-│   └── spotify.codaplugin
+│   ├── spotify.codaplugin
+│   └── youtube-music.codaplugin
 └── tools/
     ├── build_index.py      # 扫描插件、计算 SHA256、生成 index.json
     └── 一键更新.command      # 双击即可完成全部更新
