@@ -46,6 +46,17 @@
       "tag": "正式版"
     },
     {
+      "id": "migu",
+      "name": "咪咕音乐",
+      "version": "0.9.2",
+      "description": "接入咪咕音乐，登录支持短信验证码（RSA 加密手机号与验证码、图形码兜底）与咪咕通行证扫码两种方式，并提供登录态保活与校验、会员状态读取、搜索、歌曲信息与歌词、试听地址解析。登录模块按 QQ 音乐 / 酷狗插件的 auth@1 契约实现。",
+      "author": "coda-plugins",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/migu.codaplugin",
+      "sha256": "1242aa3e83b8bac86152f11dff411dadaa99582a65e11911638e2d2095ad3c23",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "netease",
       "name": "网易云音乐",
       "version": "1.1.0",
