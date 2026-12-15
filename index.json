@@ -2,6 +2,17 @@
   "name": "锅小洋的coda插件源",
   "plugins": [
     {
+      "id": "applemusic",
+      "name": "Apple Music",
+      "version": "0.2.18",
+      "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手。AM 曲目受 FairPlay 保护，无法在 Coda 内播放。",
+      "author": "锅小洋",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
+      "sha256": "e834a734e4dc11a8c928786acf1bdb00814eabbf07728b62550f3a77263da1ff",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "bodian",
       "name": "波点音乐",
       "version": "1.0.1",
