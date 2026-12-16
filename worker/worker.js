@@ -104,6 +104,7 @@ function previewKeyboard() {
   const items = GROUP_CARDS.map((card) => ({ text: card.label, callback_data: `g:${card.kind}` }));
   const rows = [];
   for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  rows.push([{ text: '❤️ 点赞助（没私聊过）', callback_data: 'g:donate-cold' }]);
   rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
   return { inline_keyboard: rows };
 }
@@ -752,6 +753,13 @@ async function handleCallback(cq, env) {
 
     // 群友卡预览：原样发一份进群，只有点的人看得见，等于群友视角
     if (data.startsWith('g:')) {
+      // 「没私聊过机器人」那种人点赞助按钮时收到的那条 —— 原样复现，只有你能看见
+      if (data === 'g:donate-cold') {
+        const groupId = await groupChatId(env);
+        const ok = await sendEphemeral(env, groupId, userId, DONATE_FALLBACK, DONATE_KB);
+        await answerCallback(env, cq.id, ok ? '这就是没私聊过的人看到的' : '群里发不出去，先确认我还是群管理员');
+        return;
+      }
       const card = GROUP_CARDS.find((c) => c.kind === data.slice(2));
       if (card && card.kind === 'donate') {
         const sent = await sendDonate(env, adminChat);
