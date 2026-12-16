@@ -119,9 +119,26 @@ export default {
 async function handlePrivate(message, env) {
   const chatId = String((message.chat || {}).id || '');
   if (!chatId) return;
-  // 别人私聊机器人：不回内容，只给个说明
+
+  // 群友私聊：只给「源 / 清单 / 装法 / 面板」，后台指令一律不给。
+  // 顺手把话说明白 —— 之前这里回「不接受外部指令」，但群里又提示「点我头像发 /start」，自相矛盾。
   if (env.ADMIN_CHAT_ID && chatId !== String(env.ADMIN_CHAT_ID)) {
-    await sendMessage(env, chatId, '这个是私人机器人，不接受外部指令。\n插件源：' + INDEX_URL);
+    const kind = groupCommand(message.text);
+    if (!kind) {
+      await sendMessage(env, chatId, [
+        '👋 我是 Coda 插件源机器人',
+        '',
+        '插件源：' + INDEX_URL,
+        '',
+        '回群里发「插件源」也行，我只回你一个人，不打扰别人。',
+      ].join('\n'));
+      return;
+    }
+    const body = kind === 'source' ? await sourceText()
+      : kind === 'plugins' ? await pluginsText()
+      : kind === 'install' ? installText()
+      : HELP_GROUP;
+    await sendMessage(env, chatId, `${body}\n\n（私发已开通，以后回群里发「插件源」就行）`);
     return;
   }
 
