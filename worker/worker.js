@@ -73,8 +73,9 @@ const ADMIN_KEYBOARD = {
   inline_keyboard: [
     [{ text: '📊 状态', callback_data: 'a:status' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
     [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
-    [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '🔄 立即同步', callback_data: 'a:sync' }],
-    [{ text: '🧪 群友面板', callback_data: 'a:help' }, { text: '📦 文件说明', callback_data: 'a:install' }],
+    [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '👥 进群记录', callback_data: 'a:joins' }],
+    [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
+      { text: '📦 文件说明', callback_data: 'a:install' }],
   ],
 };
 
@@ -586,6 +587,7 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
+    else if (action === 'joins') body = await joinsText(env);
     else if (action === 'help') {
       await sendMessage(env, adminChat, [
         '🧪 群友面板测试',
@@ -936,7 +938,7 @@ function welcomeText() {
   ].join('\n');
 }
 
-/** 有人进群：只给他本人发，群里不留痕；顺便私聊告诉你一声 */
+/** 有人进群：只给他本人发，群里不留痕；后台静默，只落一条进群日志 */
 async function handleChatMember(change, env) {
   const chat = change.chat || {};
   const member = change.new_chat_member || {};
@@ -952,16 +954,68 @@ async function handleChatMember(change, env) {
     await sendMessage(env, String(user.id), welcomeText());
   }
 
-  const admin = env.ADMIN_CHAT_ID;
-  if (!admin) return;
   const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || String(user.id);
-  const inviter = (change.from || {}).first_name || '（不认识的人）';
-  const lines = [
-    `👤 新人 ${name} 进群`,
-    `欢迎卡：${delivered ? '已私发给他本人' : 'ephemeral 不支持，改成私聊（多半也没发出去）'}`,
-    `邀请人：${inviter}`,
-  ];
-  await sendMessage(env, String(admin), lines.join('\n'));
+  const from = change.from || {};
+  const selfJoin = !from.id || String(from.id) === String(user.id);
+  const inviter = selfJoin
+    ? '自己点链接进来的'
+    : ([from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || String(from.id));
+
+  await recordJoin(env, { id: String(user.id), name, inviter, delivered });
+}
+
+/** 进群只记一条（KV，90 天自动过期），管理员想看再点按钮，不主动发消息 */
+async function recordJoin(env, entry) {
+  if (!env.STATS) return;
+  try {
+    const key = `join:${String(Date.now()).padStart(14, '0')}:${entry.id}`;
+    await env.STATS.put(key, JSON.stringify({ t: Date.now(), ...entry }), {
+      expirationTtl: 60 * 60 * 24 * 90,
+      metadata: { name: entry.name, inviter: entry.inviter, delivered: entry.delivered },
+    });
+  } catch (err) {
+    console.error('进群记录失败', err);
+  }
+}
+
+/** 近 30 天进群名单：只在管理员点「进群记录」时生成 */
+async function joinsText(env) {
+  const head = '👥 进群记录（近 30 天）';
+  if (!env.STATS) return `${head}\n\nKV 没绑上，读不了记录。`;
+  let keys = [];
+  try {
+    const list = await env.STATS.list({ prefix: 'join:', limit: 1000 });
+    keys = list.keys || [];
+  } catch { /* 读失败就当没有 */ }
+  const since = Date.now() - 30 * 24 * 3600 * 1000;
+  const rows = [];
+  for (const key of keys) {
+    const stamp = Number(String(key.name).split(':')[1]);
+    if (!stamp || stamp < since) continue;
+    let info = null;
+    if (key.metadata) {
+      info = key.metadata;
+    } else {
+      try { info = JSON.parse((await env.STATS.get(key.name)) || 'null'); } catch { info = null; }
+    }
+    if (info) rows.push({ stamp, ...info });
+  }
+  if (!rows.length) return `${head}\n\n这 30 天没人进群。`;
+
+  rows.sort((a, b) => b.stamp - a.stamp);
+  const today = jstDay();
+  const todayCount = rows.filter((r) => jst(r.stamp / 1000).startsWith(
+    `${today.slice(5, 7)}-${today.slice(8, 10)}`)).length;
+
+  const lines = [head, '', `共 ${rows.length} 人，今天 ${todayCount} 人`, ''];
+  rows.slice(0, 20).forEach((row, index) => {
+    const clock = jst(Math.floor(row.stamp / 1000)).slice(6, 11);
+    const flag = row.delivered ? '' : ' · ⚠️ 欢迎卡没送到';
+    lines.push(`${index + 1}. ${clock} ${row.name}`);
+    lines.push(`   ${row.inviter}${flag}`);
+  });
+  if (rows.length > 20) lines.push('', `（只列最近 20 条，更早的已省略）`);
+  return lines.join('\n');
 }
 
 // ---------------- 群里的投稿 ----------------
