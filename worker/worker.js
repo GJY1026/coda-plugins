@@ -138,7 +138,7 @@ async function pluginsText() {
 
 async function sourceText() {
   const lines = [
-    '🔗 Coda 插件源',
+    'Coda 插件源（自动同步本群内更新）',
     '',
     'GitHub 直链（推荐，更新最快）：',
     INDEX_URL,

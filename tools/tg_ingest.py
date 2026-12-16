@@ -252,7 +252,7 @@ def _plugins_text():
 def _source_text():
     """插件源地址 + 全部插件清单，用户发「插件源」三个字就发这个。"""
     return "\n".join([
-        "🔗 Coda 插件源",
+        "Coda 插件源（自动同步本群内更新）",
         "",
         "GitHub 直链（推荐，更新最快）：",
         "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
