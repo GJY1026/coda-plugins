@@ -169,12 +169,16 @@ export default {
     } catch {
       return new Response('bad request', { status: 400 });
     }
-    // 记一笔「最近收到更新」，方便事后判断是没收到还是没处理
+    // 记一笔「最近收到更新」，方便事后判断是没收到还是没处理。
+    // KV 免费额度每天只有 1000 次写，这里最多 10 分钟写一次，别把额度烧光。
     ctx.waitUntil((async () => {
       try {
+        if (await cached('last-update-mark')) return;
+        await remember('last-update-mark', 600);
         const kind = update.callback_query ? 'callback'
           : update.chat_member ? 'chat_member'
             : update.message ? 'message' : 'other';
+        if (kind === 'callback') return; // 按钮点击太频繁，不记，省额度
         await env.STATS.put('meta:last_update', JSON.stringify({
           at: Math.floor(Date.now() / 1000), kind,
           chat: (update.message && update.message.chat && update.message.chat.id) || null,
@@ -189,7 +193,6 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      try { await env.STATS.put('meta:cron_tick', String(Date.now())); } catch { /* 忽略 */ }
       await applyBranding(env);
       await rescueWebhook(env);
       await reportHeal(env);
@@ -426,7 +429,10 @@ async function diagText(env) {
     return back;
   });
   if (kv.value === 'ok') lines.push(`✅ KV 读写正常 ${kv.ms}ms`);
-  else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
+  else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
+    lines.push('⚠️ KV 写入额度今天用完了（免费版每天 1000 次写，UTC 0 点重置）');
+    lines.push('　读不受影响；统计和进群记录今天先记不上，机器人照常回消息');
+  } else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
 
   // 6) Workers AI（弱命中复核用）
   lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
@@ -1607,7 +1613,7 @@ async function applyBranding(env) {
   return result;
 }
 
-/** 值守：每分钟看一眼钩子状态，卡住就自己重挂并把结果写进 KV（可用诊断看到真相） */
+/** 值守：定时看一眼钩子状态，卡住就自己重挂；状态只用一个键，省 KV 写入额度 */
 async function rescueWebhook(env) {
   if (!env.STATS || !env.TG_BOT_TOKEN) return;
   const tg = async (method, payload) => {
@@ -1619,11 +1625,13 @@ async function rescueWebhook(env) {
     return response.json().catch(() => ({}));
   };
 
+  const expect = 'https://coda-plugins-bot.2849846457.workers.dev/';
   const diag = { at: Math.floor(Date.now() / 1000), action: 'none' };
-  try {
-    const me = await tg('getMe');
-    diag.me = me && me.ok ? (me.result && me.result.username) : `fail:${(me && me.description) || 'no-token'}`;
 
+  let prev = {};
+  try { prev = JSON.parse((await env.STATS.get('meta:hook_state')) || '{}') || {}; } catch { /* 读不到当空 */ }
+
+  try {
     const info = await tg('getWebhookInfo');
     const r = (info && info.result) || {};
     diag.hookOk = Boolean(info && info.ok);
@@ -1632,28 +1640,22 @@ async function rescueWebhook(env) {
     diag.lastErrorAt = r.last_error_date || 0;
     diag.lastError = r.last_error_message || '';
 
-    const expect = 'https://coda-plugins-bot.2849846457.workers.dev/';
     const now = Math.floor(Date.now() / 1000);
     const errFresh = diag.lastErrorAt > 0 && now - diag.lastErrorAt < 15 * 60;
-    // 上次看到的积压数：连续两次都堵着没动，说明真的卡死了
-    let prevPending = 0;
-    try { prevPending = Number((await env.STATS.get('meta:hook_prev')) || 0) || 0; } catch { /* 读不到当 0 */ }
-    const stalled = diag.pending >= 1 && prevPending >= 1;
-    // 什么时候该自救：地址丢了/不对，或者有积压且（刚报过错 / 连续两次没动）
+    const stalled = diag.pending >= 1 && Number(prev.pending || 0) >= 1;
     const needHeal = !diag.url || diag.url !== expect || (diag.pending > 0 && (errFresh || stalled));
 
     if (needHeal) {
-      const del = await tg('deleteWebhook', { drop_pending_updates: diag.pending > 0 });
       const set = await tg('setWebhook', {
         url: expect,
         secret_token: env.WEBHOOK_SECRET || undefined,
         allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member'],
+        drop_pending_updates: diag.pending > 0,
       });
       const after = await tg('getWebhookInfo');
       const ar = (after && after.result) || {};
       diag.action = 'rehook';
       diag.dropped = diag.pending > 0;
-      diag.deleteOk = Boolean(del && del.ok);
       diag.setOk = Boolean(set && set.ok);
       diag.pendingAfter = ar.pending_update_count || 0;
       diag.urlAfter = ar.url || '';
@@ -1664,22 +1666,27 @@ async function rescueWebhook(env) {
     diag.error = String((error && error.message) || error);
   }
 
-  try {
-    await env.STATS.put('meta:hook_prev', String(diag.pendingAfter || 0), { expirationTtl: 60 * 60 });
-    await env.STATS.put('meta:hook_diag', JSON.stringify(diag), { expirationTtl: 60 * 60 * 24 * 3 });
-  } catch { /* 写不进就下次再写 */ }
+  // 只在「有事」或「记录太旧」时写，闲时一天 24 次就够，别烧额度
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stale = !prev.at || nowSec - Number(prev.at) > 60 * 60;
+  if (diag.pending > 0 || diag.action !== 'none' || stale) {
+    try {
+      await env.STATS.put('meta:hook_state', JSON.stringify(diag), { expirationTtl: 60 * 60 * 24 });
+    } catch { /* 额度用完就等明天，值守本身照跑 */ }
+  }
 }
 
 /** 自己修好之后，私聊管理员报一声，别让人一直蒙在鼓里 */
 async function reportHeal(env) {
   if (!env.STATS || !env.TG_BOT_TOKEN || !env.ADMIN_CHAT_ID) return;
-  const raw = await env.STATS.get('meta:hook_diag');
+  const raw = await env.STATS.get('meta:hook_state');
   if (!raw) return;
   let diag = {};
   try { diag = JSON.parse(raw); } catch { return; }
   if (diag.action !== 'rehook') return;
-  const key = `meta:heal_notice:${diag.at}`;
-  if (await env.STATS.get(key)) return;
+  const key = `heal-notice:${diag.at}`;
+  if (await cached(key)) return;
+  await remember(key, 12 * 60 * 60);
   const text = [
     '🔧 机器人刚刚自己修好了',
     '',
@@ -1691,7 +1698,6 @@ async function reportHeal(env) {
   ].join('\n');
   try {
     await sendMessage(env, env.ADMIN_CHAT_ID, text);
-    await env.STATS.put(key, '1', { expirationTtl: 6 * 60 * 60 });
   } catch { /* 发不出去下次再发 */ }
 }
 
