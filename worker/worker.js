@@ -18,6 +18,7 @@
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
 const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
+const BOT_USERNAME = 'guoxiaoyangcodabot';
 
 const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 
@@ -61,6 +62,9 @@ export default {
         await handleGroupCommand(message, env, ctx);
       } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
+      } else {
+        const ask = await sourceAskKind(message, env);
+        if (ask) await answerSourceAsk(message, env, ask);
       }
     } catch (error) {
       console.error('处理失败', error && error.stack ? error.stack : error);
@@ -289,6 +293,94 @@ async function deleteMessage(env, chatId, messageId) {
     return false;
   }
   return true;
+}
+
+// ---------------- 群友随口问「插件源在哪」 ----------------
+
+// 名词：必须出现，否则一律不认（这是防误判的第一道闸）
+const SOURCE_NOUNS = ['插件源', '订阅源', '插件源链接', '插件源地址', '源的地址'];
+// 索要意图词：和名词同时出现才算「强命中」
+const ASK_WORDS = ['在哪', '哪里', '哪儿', '上哪', '怎么加', '怎么添加', '怎么弄', '怎么用', '咋加', '咋弄',
+  '如何加', '如何添加', '求', '有没有', '找不到', '没找到', '谁有', '给个', '发个', '入口', '地址', '链接'];
+// 反向词：出现这些基本是在讨论「更新/故障/音源」等，不是在问地址
+const NEGATIVE_WORDS = ['更新', '挂了', '失效', '报错', '删了', '跑路', '封了', '源码', '音源',
+  '资源', '用不了', '打不开', '加载不', '是不是'];
+
+function sourceBrief() {
+  return [
+    '🔗 插件源在这里，复制任意一条就行',
+    '',
+    '① GitHub（推荐，更新最快）',
+    INDEX_URL,
+    '',
+    '② jsDelivr（国内访问更顺，偶尔滞后几十分钟）',
+    INDEX_MIRROR,
+    '',
+    '怎么加：设置 → 插件 → 插件源 → 添加插件源',
+    '想看全部插件和版本：发 /plugins',
+  ].join('\n');
+}
+
+/** 只靠规则判断：返回 'strong' / 'weak' / null。拿不准就 null。 */
+function matchSourceAsk(message) {
+  const raw = (message.text || message.caption || '').trim();
+  if (!raw || raw.startsWith('/')) return null;
+  const text = raw.toLowerCase();
+  if (!SOURCE_NOUNS.some((w) => text.includes(w))) return null;
+  if (NEGATIVE_WORDS.some((w) => text.includes(w))) return null;
+  // 明确在跟某个人说话（@别人 / 引用）就别插话；@ 机器人自己不算
+  const entities = message.entities || message.caption_entities || [];
+  if (entities.some((e) => e.type === 'mention' || e.type === 'text_mention')) return null;
+  if (text.split(`@${BOT_USERNAME}`).join('').includes('@')) return null;
+  const len = [...raw].length;
+  if (len > 60) return null;
+  if (ASK_WORDS.some((w) => text.includes(w)) && len <= 40) return 'strong';
+  // 短到只剩一个问号在问（「插件源？」）也算明白的索要
+  if (/[?？]/.test(raw) && len <= 12) return 'strong';
+  if (/[?？]|吗$|呢$|么$/.test(raw)) return 'weak';
+  return null;
+}
+
+/**
+ * 强命中直接用；弱命中（只带问号、没有明显索要词）交给模型二次确认。
+ * 没接模型时弱命中一律不搭理 —— 宁可漏答，也不在群里乱插话。
+ */
+async function sourceAskKind(message, env) {
+  const kind = matchSourceAsk(message);
+  if (kind !== 'weak') return kind;
+  if (!env.AI) return null;
+  try {
+    const result = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
+      messages: [
+        { role: 'system', content: '你在判断群聊消息的意图，只回答 YES 或 NO。' },
+        { role: 'user', content: `这条群消息是在问「Coda 插件源的地址 / 怎么添加插件源 / 在哪找插件源」吗？只回 YES 或 NO。\n消息：「${(message.text || '').slice(0, 120)}」` },
+      ],
+      max_tokens: 4,
+    });
+    return /yes/i.test(String((result && result.response) || '')) ? 'weak' : null;
+  } catch (error) {
+    console.error('意图判别失败', error && error.message);
+    return null;
+  }
+}
+
+/**
+ * 有人问「插件源在哪」：只给他一个人发一张卡片，不删他的消息、不在群里冒泡。
+ * 十分钟内同一个人只发一次；实在发不出去就静默（绝不公开发）。
+ */
+async function answerSourceAsk(message, env, kind) {
+  const chat = message.chat || {};
+  const from = message.from || {};
+  const userId = from.id;
+  if (!userId) return;
+
+  const key = `ask-source:${chat.id}:${userId}`;
+  if (await cached(key)) return;
+  await remember(key, 600);
+
+  const body = `${sourceBrief()}\n\n（这条只有你能看到，以后不用在群里问啦）`;
+  if (await sendEphemeral(env, chat.id, userId, body)) return;
+  await sendMessage(env, String(userId), body); // 私聊也算安静，发不出去就算了
 }
 
 // ---------------- 群里的投稿 ----------------
