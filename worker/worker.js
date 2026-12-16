@@ -28,7 +28,7 @@ const HELP_GROUP = `🗂 Coda 插件源
 /source    双源地址，复制就能加
 /plugins   源里所有插件和版本
 /install   三种文件各装哪里
-/help      这张说明
+/help      再发一份这张卡
 
 不想点指令，直接复制这条地址：
 ${INDEX_URL}`;

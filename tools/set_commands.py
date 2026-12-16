@@ -21,7 +21,7 @@ GROUP_COMMANDS = [
     {"command": "source", "description": "插件源地址（只回你一人）"},
     {"command": "plugins", "description": "所有插件和版本"},
     {"command": "install", "description": "三种文件各装哪里"},
-    {"command": "help", "description": "面板说明"},
+    {"command": "help", "description": "再发一份面板"},
 ]
 
 PRIVATE_COMMANDS = [
@@ -31,7 +31,7 @@ PRIVATE_COMMANDS = [
     {"command": "log", "description": "上一轮收件明细"},
     {"command": "sync", "description": "立刻核对上游"},
     {"command": "stats", "description": "今日问答统计（仅私聊）"},
-    {"command": "help", "description": "面板说明"},
+    {"command": "help", "description": "再发一份面板"},
 ]
 
 
