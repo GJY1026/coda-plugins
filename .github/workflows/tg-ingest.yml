@@ -39,9 +39,26 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add -A plugins index.json updates state
           git commit -m "从 Telegram 群同步插件 $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git fetch origin main
+          git rebase origin/main
           git push
 
       - name: 清理 jsdelivr 缓存
         run: |
           curl -fsS "https://purge.jsdelivr.net/gh/GJY1026/coda-plugins@main/" || true
           curl -fsS "https://purge.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json" || true
+
+      # 收件结果推到私聊：只有真收了插件、或出错了才发，纯「没人投稿」的轮次不打扰
+      - name: 推送本轮日志
+        if: success()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+        run: python3 tools/notify.py
+
+      - name: 失败时也报一声
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+        run: python3 tools/notify.py --fail
