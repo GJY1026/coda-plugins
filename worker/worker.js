@@ -189,8 +189,9 @@ function groupCommand(text) {
   const value = String(text || '').trim();
   if (!value) return null;
   if (SOURCE_WORDS.includes(value)) return 'source';
-  // "/start@GuoXiaoYangCodaBot" 这种带 @ 的也认
+  // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
+  if (head === '/source') return 'source';
   if (START_WORDS.includes(head)) return 'menu';
   return null;
 }
