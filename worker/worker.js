@@ -41,6 +41,8 @@ const GROUP_CARDS = [
   { kind: 'plugins', label: '🎵 插件清单', build: async () => pluginsText() },
   { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
+  { kind: 'private', label: '💬 私聊面板', scope: 'private', build: async () => PRIVATE_HELLO },
+  { kind: 'welcome', label: '👋 欢迎卡', build: async () => welcomeText() },
 ];
 
 // 群 id 兜底：环境变量 → KV 里记的 → 写死的这个群
@@ -177,11 +179,7 @@ async function handlePrivate(message, env) {
   if (env.ADMIN_CHAT_ID && chatId !== String(env.ADMIN_CHAT_ID)) {
     const kind = groupCommand(message.text);
     if (!kind) {
-      await sendMessage(env, chatId, [
-        '👋 我是 Coda 插件源机器人',
-        '',
-        '点下面的按钮看，或回群里发「插件源」也行（我只回你一个人）。',
-      ].join('\n'), false, null, PANEL_KEYBOARD);
+      await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
       return;
     }
     const body = await cardText(kind);
@@ -481,6 +479,11 @@ async function handleGroupCommand(message, env, ctx) {
 }
 
 /** 一个 kind 对应一张卡，群命令、按钮点击、私聊共用 */
+// 群友私聊机器人时看到的开场（后台预览与真实回复共用这一句）
+const PRIVATE_HELLO = `👋 我是 Coda 插件源机器人
+
+点下面的按钮看，或回群里发「插件源」也行（我只回你一个人）。`;
+
 async function cardText(kind) {
   const card = GROUP_CARDS.find((c) => c.kind === kind);
   return card ? card.build() : HELP_GROUP;
@@ -549,6 +552,14 @@ async function handleCallback(cq, env) {
         return;
       }
       const body = await card.build();
+
+      // 私聊类（群友私聊机器人看到的开场）：直接私发一份，形态和真实一致
+      if (card.scope === 'private') {
+        await sendMessage(env, adminChat, body, false, null, PANEL_KEYBOARD);
+        await answerCallback(env, cq.id, '已私发，这就是群友私聊看到的');
+        return;
+      }
+
       const groupId = await groupChatId(env);
       const sent = groupId && await sendEphemeral(env, groupId, userId, body, PANEL_KEYBOARD);
       if (sent) {
@@ -579,7 +590,9 @@ async function handleCallback(cq, env) {
       await sendMessage(env, adminChat, [
         '🧪 群友面板测试',
         '',
-        '点任意一个，就把群友实际会看到的那张卡发进群里，只有你能看见。',
+        '点任意一个，就按群友真实的方式发一次：',
+        '· 群里的卡 → 发进群里，只有你能看见',
+        '· 私聊面板 → 直接私发给你',
         '以后新增卡片会自动出现在这里。',
       ].join('\n'), false, null, previewKeyboard());
       return;
