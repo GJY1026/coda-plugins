@@ -20,18 +20,19 @@ import urllib.request
 GROUP_COMMANDS = [
     {"command": "source", "description": "插件源地址（只回你一人）"},
     {"command": "plugins", "description": "所有插件和版本"},
-    {"command": "install", "description": "三种文件各装哪里"},
-    {"command": "help", "description": "再发一份面板"},
+    {"command": "install", "description": "文件使用说明"},
+    {"command": "help", "description": "再看一遍面板"},
 ]
 
 PRIVATE_COMMANDS = [
-    {"command": "status", "description": "插件数 · 上游 · 上轮时间"},
-    {"command": "plugins", "description": "所有插件和版本"},
-    {"command": "source", "description": "双源地址"},
-    {"command": "log", "description": "上一轮收件明细"},
-    {"command": "sync", "description": "立刻核对上游"},
-    {"command": "stats", "description": "今日问答统计（仅私聊）"},
-    {"command": "help", "description": "再发一份面板"},
+    # 这条菜单 3646 个群友都能看到，所以只放他们真用得上的四件事；
+    # 后台那几条标注「管理员」，点了也不给非管理员数据。
+    {"command": "start", "description": "打开面板（按钮都在这里）"},
+    {"command": "source", "description": "插件源地址"},
+    {"command": "plugins", "description": "插件清单和版本"},
+    {"command": "install", "description": "文件后缀名对照"},
+    {"command": "log", "description": "同步日志（管理员）"},
+    {"command": "stats", "description": "问答统计（管理员）"},
 ]
 
 
