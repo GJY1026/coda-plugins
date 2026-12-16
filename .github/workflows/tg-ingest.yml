@@ -48,8 +48,9 @@ jobs:
         env:
           CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: |
-          if [ -z "$(git status --porcelain)" ]; then
-            echo "没有变化，跳过"
+          # 只看真正要提交的路径：__pycache__ 这类杂项不该触发提交
+          if [ -z "$(git status --porcelain -- plugins index.json updates)" ]; then
+            echo "没有需要提交的变化，跳过"
             exit 0
           fi
           if [ -n "$(git status --porcelain -- plugins)" ]; then
@@ -63,6 +64,10 @@ jobs:
             git add -A plugins index.json updates
           else
             git add -A plugins index.json updates state
+          fi
+          if git diff --cached --quiet; then
+            echo "暂存区是空的，没有东西要提交"
+            exit 0
           fi
           git commit -m "从 Telegram 群同步插件 $(date -u '+%Y-%m-%d %H:%M UTC')"
           for i in 1 2 3; do
