@@ -25,6 +25,7 @@ import io
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 import zipfile
@@ -36,6 +37,7 @@ STATE_PATH = os.path.join(ROOT_DIR, "state", "telegram.json")
 
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
+import notify  # noqa: E402  运行日志推送到私聊
 import source_sync  # noqa: E402  同目录的插件源索引同步器
 
 MAX_BYTES = 8 * 1024 * 1024      # 8 MB：插件包通常几十 KB，超限基本是发错了
@@ -176,6 +178,32 @@ def extract_plugin_links(message):
     return links
 
 
+
+def _bind_private(chat, message, results):
+    """私聊机器人发一句话 = 订阅运行日志。只认第一句，不接收插件投稿。"""
+    chat_id = chat.get("id")
+    if not chat_id:
+        return
+    if notify.target_chat_id():
+        if str(notify.target_chat_id()) != str(chat_id):
+            try:
+                notify.send_text(chat_id, "这个机器人已经绑定了别的会话，不重复推送。")
+            except Exception:
+                pass
+        return
+    sender = message.get("from") or {}
+    name = " ".join(x for x in [sender.get("first_name"), sender.get("last_name")] if x)
+    if notify.bind(chat_id, name):
+        results.append(("日志", f"已绑定私聊日志会话 {name or chat_id}", None))
+        try:
+            notify.send_text(chat_id, notify.render({
+                "kind": "bind", "at": int(time.time()), "results": [],
+                "plugins": notify.plugin_count(),
+            }))
+        except Exception as error:
+            print(f"[日志] 回执发送失败：{error}")
+
+
 def process_documents(updates, state):
     """处理一批 update，返回 (结果列表, 是否动了插件目录)。"""
     local = local_plugin_paths()
@@ -185,7 +213,11 @@ def process_documents(updates, state):
     for update in updates:
         state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
         message = update.get("message") or update.get("channel_post") or {}
-        chat_id = str((message.get("chat") or {}).get("id", ""))
+        chat = message.get("chat") or {}
+        if chat.get("type") == "private":
+            _bind_private(chat, message, results)
+            continue
+        chat_id = str(chat.get("id", ""))
         if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
             continue
         sender = str((message.get("from") or {}).get("id", ""))
@@ -311,6 +343,7 @@ def main():
 
     results = process_documents(updates, state)
     save_state(state)
+    notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=len(updates))
     if not results:
         print(f"处理 {len(updates)} 条消息，没有 .codaplugin 也没有插件源链接")
         return 0

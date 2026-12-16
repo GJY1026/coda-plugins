@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+运行日志推送到 Telegram 私聊
+
+分工：
+    tg_ingest.py / sync_upstream.py 跑完把这一轮的摘要写进 $CODA_RUN_LOG
+    （默认 /tmp/coda-run.json，不落仓库，免得每次提交都带一份日志）；
+    本脚本读摘要 → 判断这轮值不值得打扰 → 用机器人发到已绑定的私聊。
+
+绑定：
+    私聊机器人随便发一句话（/start 最省事）即可。下一轮收件时 tg_ingest.py 会
+    把那个会话记进 state/notify.json，并发一条「已绑定」回执。
+    也可以用 Secret TG_NOTIFY_CHAT_ID 直接指定，优先级最高。
+
+用法：
+    python3 tools/notify.py           # 读摘要并推送（没事就不发）
+    python3 tools/notify.py --test     # 发一条样例，验证通道是否通
+    python3 tools/notify.py --force    # 无视「值不值得发」的判断，直接发
+"""
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TOOLS_DIR)
+STATE_DIR = os.path.join(ROOT_DIR, "state")
+NOTIFY_PATH = os.path.join(STATE_DIR, "notify.json")
+PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
+RUN_LOG = os.environ.get("CODA_RUN_LOG", "/tmp/coda-run.json")
+
+INDEX_URL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
+TIMEOUT = 30
+TZ_OFFSET = 9          # 日志时间按 JST 显示
+MAX_LINES = 18
+MAX_CHARS = 3800
+
+ICON = {"更新": "✅", "新增": "🆕", "跳过": "⏭", "失败": "❌", "拒绝": "⛔", "最新": "👍"}
+
+
+# ---------------- Telegram ----------------
+
+def api(method, **params):
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("缺少 TG_BOT_TOKEN")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode("utf-8")
+    request = urllib.request.Request(url, data=data)
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not payload.get("ok"):
+        raise RuntimeError(f"{method} 失败：{payload.get('description')}")
+    return payload["result"]
+
+
+def send_text(chat_id, text):
+    """发一条纯文本消息（不用 Markdown，插件名里的符号不至于把解析搞崩）。"""
+    if len(text) > 4096:
+        text = text[:4096 - 20] + "\n…（已截断）"
+    return api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=1)
+
+
+# ---------------- 绑定信息 ----------------
+
+def load_notify():
+    try:
+        with open(NOTIFY_PATH, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_notify(info):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(NOTIFY_PATH, "w", encoding="utf-8") as handle:
+        json.dump(info, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def target_chat_id():
+    """Secret 优先，其次 state/notify.json 里绑定的会话。"""
+    explicit = os.environ.get("TG_NOTIFY_CHAT_ID", "").strip()
+    if explicit:
+        return explicit
+    return str(load_notify().get("chat_id") or "") or None
+
+
+def bind(chat_id, name=""):
+    """记住要推送的私聊会话；已绑同一个就返回 False（没变化）。"""
+    if target_chat_id() == str(chat_id) and not os.environ.get("TG_NOTIFY_CHAT_ID"):
+        return False
+    if os.environ.get("TG_NOTIFY_CHAT_ID"):
+        return False
+    save_notify({
+        "chat_id": str(chat_id),
+        "name": name,
+        "bound_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    return True
+
+
+# ---------------- 摘要写读 ----------------
+
+def write_run(kind, results, **extra):
+    """脚本收尾时调用：把这一轮发生了什么写进 RUN_LOG，供 notify.py 发送。"""
+    payload = {
+        "kind": kind,
+        "at": int(time.time()),
+        "results": [[str(a), str(d)] for a, d in results],
+    }
+    payload.update(extra)
+    try:
+        with open(RUN_LOG, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+    except OSError as error:
+        print(f"[日志] 写摘要失败：{error}")
+
+
+def load_run():
+    try:
+        with open(RUN_LOG, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def local_time(stamp):
+    return time.strftime("%m-%d %H:%M", time.gmtime(stamp + TZ_OFFSET * 3600))
+
+
+def plugin_count():
+    try:
+        return sum(1 for n in os.listdir(PLUGINS_DIR) if n.lower().endswith(".codaplugin"))
+    except OSError:
+        return 0
+
+
+# ---------------- 文案 ----------------
+
+def render(payload):
+    kind = payload.get("kind")
+    when = local_time(int(payload.get("at") or time.time()))
+    count = payload.get("plugins") or plugin_count()
+    lines = []
+
+    if kind == "ingest":
+        lines.append("🗂 Coda 插件源 · 收件日志")
+        lines.append(f"{when} JST ｜ 群里新消息 {payload.get('messages', 0)} 条")
+    elif kind == "sync":
+        lines.append("🔄 Coda 插件源 · 上游巡检")
+        lines.append(f"{when} JST ｜ 正在跟 {payload.get('tracked', 0)} 个来源")
+    elif kind == "fail":
+        lines.append("🚨 Coda 插件源 · 运行失败")
+        lines.append(f"{when} JST")
+    elif kind == "bind":
+        lines.append("🔔 Coda 插件源 · 日志已开通")
+        lines.append(f"{when} JST")
+    else:
+        lines.append("📄 Coda 插件源 · 运行日志")
+        lines.append(f"{when} JST")
+
+    results = payload.get("results") or []
+    if results:
+        lines.append("")
+        shown = results[:MAX_LINES]
+        for action, detail in shown:
+            lines.append(f"{ICON.get(action, '•')} {detail}")
+        if len(results) > len(shown):
+            lines.append(f"…另有 {len(results) - len(shown)} 条，详见 Actions 日志")
+
+    if kind == "bind":
+        lines.append("")
+        lines.append("之后这里会收到：收到新插件、上游出新版、运行报错。")
+        lines.append("没有新动静的轮次不会打扰你。")
+    else:
+        extra = payload.get("note")
+        if extra:
+            lines.append("")
+            lines.append(extra)
+        if kind == "sync" and not results:
+            lines.append("")
+            lines.append(f"一切正常，{count} 个插件都是最新的。")
+
+    lines.append("")
+    lines.append(f"源内现有 {count} 个插件")
+    lines.append(INDEX_URL)
+
+    text = "\n".join(lines)
+    return text[:MAX_CHARS]
+
+
+def worth_sending(payload):
+    """什么时候才推：出事了、有更新、或者每天一次的心跳。纯跳过不打扰。"""
+    if not payload:
+        return False
+    if payload.get("kind") in ("bind", "fail"):
+        return True
+    results = payload.get("results") or []
+    if any(action in ("更新", "新增", "失败", "拒绝") for action, _ in results):
+        return True
+    if payload.get("changed"):
+        return True
+    if payload.get("daily"):
+        return True
+    return False
+
+
+# ---------------- 入口 ----------------
+
+def main():
+    force = "--force" in sys.argv
+    if "--fail" in sys.argv:
+        # 流水线挂掉时补一条：把已产生的进度一并带上，便于判断卡在哪
+        payload = {"kind": "fail", "at": int(time.time()), "results": load_run().get("results") or []}
+        force = True
+    if "--test" in sys.argv:
+        payload = {
+            "kind": "bind",
+            "at": int(time.time()),
+            "plugins": plugin_count(),
+            "results": [["更新", "这是一条测试消息，收到就说明日志通道正常"]],
+        }
+        force = True
+    elif "--fail" not in sys.argv:
+        payload = load_run()
+
+    chat_id = target_chat_id()
+    if not chat_id:
+        print("[日志] 还没有绑定私聊会话：私聊机器人发一句 /start 即可")
+        return 0
+    if not os.environ.get("TG_BOT_TOKEN", "").strip():
+        print("[日志] 未配置 TG_BOT_TOKEN，跳过推送")
+        return 0
+    if not force and not worth_sending(payload):
+        print("[日志] 这轮没有需要汇报的内容，不推送")
+        return 0
+
+    text = render(payload)
+    try:
+        send_text(chat_id, text)
+    except Exception as error:
+        # 推送失败不能让整条流水线变红，日志里有记录就够
+        print(f"[日志] 推送失败：{error}")
+        return 0
+    print("[日志] 已推送到 Telegram")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
