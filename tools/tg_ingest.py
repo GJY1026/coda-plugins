@@ -41,6 +41,7 @@ import cf_kv  # noqa: E402  状态存 Cloudflare KV，别写进公开仓库
 import notify  # noqa: E402  运行日志推送到私聊
 import source_sync  # noqa: E402  同目录的插件源索引同步器
 
+URL_COOLDOWN = 600               # 同一条链接 10 分钟内不重复拉，过了就允许再核一遍
 MAX_BYTES = 8 * 1024 * 1024      # 8 MB：插件包通常几十 KB，超限基本是发错了
 TIMEOUT = 60
 
@@ -329,6 +330,20 @@ def _handle_private(chat, message, results, state):
         _reply(chat_id, "收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。")
 
 
+def _url_cooling(state, link, now=None):
+    """同一个链接短时间内重复发就别重复拉；隔一会儿再发是允许的——人家可能是更新了。"""
+    now = now or time.time()
+    stamps = state.setdefault("url_seen", {})
+    last = float(stamps.get(link) or 0)
+    if now - last < URL_COOLDOWN:
+        return True
+    stamps[link] = now
+    if len(stamps) > 300:
+        for key in sorted(stamps, key=stamps.get)[:100]:
+            stamps.pop(key, None)
+    return False
+
+
 def process_documents(updates, state):
     """处理一批 update，返回 (结果列表, 是否动了插件目录)。"""
     local = local_plugin_paths()
@@ -352,11 +367,16 @@ def process_documents(updates, state):
         document = message.get("document")
         if document:
             _take_document(document, state, local, allow_new, allow_ids, results)
+        # 同一条消息只处理一次（Worker 偶尔会重投），但同一个链接过一阵再发要再核一遍
+        message_key = f"msg:{chat_id}:{message.get('message_id')}"
+        if message_key in state["seen"]:
+            continue
+        state["seen"].append(message_key)
+
         for link, kind in extract_plugin_links(message):
-            key = "url:" + link
-            if key in state["seen"]:
+            if _url_cooling(state, link):
+                print(f"[跳过] {link} 10 分钟内刚拉过")
                 continue
-            state["seen"].append(key)
             if kind == "package":
                 outcome = source_sync.sync_package(link)
             else:
