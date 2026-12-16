@@ -179,29 +179,103 @@ def extract_plugin_links(message):
 
 
 
-def _bind_private(chat, message, results):
-    """私聊机器人发一句话 = 订阅运行日志。只认第一句，不接收插件投稿。"""
+HELP_TEXT = """👋 我是 Coda 插件源的同步机器人
+
+平时我在 Coda Music 群里待着：谁发了 .codaplugin，或者贴了插件源链接，
+我就核对版本、收进来、发布到插件源（GJY1026/coda-plugins）。
+
+有动静才找你：收到新插件、上游出新版、这一轮跑挂了。
+平均一天 1~3 条，其余时间安静。
+
+可用指令：
+/status   看当前状态
+/plugins  看源里的插件和版本
+/log      看最近一轮干了什么
+/help     这条说明
+
+（我不是秒回：每 5~10 分钟去看一次消息，所以你发完可能要等一会儿。）"""
+
+
+def _reply(chat_id, text):
+    try:
+        notify.send_text(chat_id, text)
+    except Exception as error:
+        print(f"[私聊] 回复失败：{error}")
+
+
+def _status_text(state):
+    local = local_plugin_paths()
+    last = state.get("last_run") or {}
+    when = time.strftime("%m-%d %H:%M", time.gmtime(int(last.get("at") or 0) + 9 * 3600)) if last else "暂无"
+    count = len(last.get("results") or [])
+    try:
+        sources = source_sync.load_sources()
+        tracked = len(sources)
+        names = "、".join(sorted(sources)) or "无"
+    except Exception:
+        tracked, names = 0, "未知"
+    return "\n".join([
+        "📊 当前状态",
+        "",
+        f"插件源里：{len(local)} 个插件",
+        f"定期跟的来源：{tracked} 个（{names}）",
+        f"最近一轮：{when} JST，" + (f"有 {count} 条结果" if last else "还没跑过"),
+        "日志推送：已绑定这个会话",
+        "",
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+    ])
+
+
+def _plugins_text():
+    local = local_plugin_paths()
+    rows = [f"{pid} {ver}" for pid, (_, ver) in sorted(local.items())]
+    return "\n".join([f"🎵 源里的插件（{len(rows)}）", ""] + rows) if rows else "源里还没有插件。"
+
+
+def _log_text(state):
+    last = state.get("last_run") or {}
+    if not last:
+        return "还没有运行记录，等下一条投稿进来就有了。"
+    when = time.strftime("%m-%d %H:%M", time.gmtime(int(last.get("at") or 0) + 9 * 3600))
+    results = last.get("results") or []
+    lines = [f"📄 最近一轮：{when} JST（{last.get('kind') or '收件'}）", ""]
+    if results:
+        for action, detail in results[:12]:
+            lines.append(f"{notify.ICON.get(action, '•')} {detail}")
+    else:
+        lines.append("这一轮没有收到插件，也没发现新版本。")
+    lines.append("")
+    lines.append("源地址：https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json")
+    return "\n".join(lines)
+
+
+def _handle_private(chat, message, results, state):
+    """私聊：发指令就回话；第一句同时把日志推送绑定到这个会话。"""
     chat_id = chat.get("id")
     if not chat_id:
         return
-    if notify.target_chat_id():
-        if str(notify.target_chat_id()) != str(chat_id):
-            try:
-                notify.send_text(chat_id, "这个机器人已经绑定了别的会话，不重复推送。")
-            except Exception:
-                pass
+    bound = notify.target_chat_id()
+    if bound and str(bound) != str(chat_id):
+        _reply(chat_id, "这个机器人已经把日志推给别的会话了，不再重复推送。\n直接去插件源用就行：\n"
+                        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json")
         return
+
     sender = message.get("from") or {}
     name = " ".join(x for x in [sender.get("first_name"), sender.get("last_name")] if x)
-    if notify.bind(chat_id, name):
+    if not bound and notify.bind(chat_id, name):
         results.append(("日志", f"已绑定私聊日志会话 {name or chat_id}", None))
-        try:
-            notify.send_text(chat_id, notify.render({
-                "kind": "bind", "at": int(time.time()), "results": [],
-                "plugins": notify.plugin_count(),
-            }))
-        except Exception as error:
-            print(f"[日志] 回执发送失败：{error}")
+
+    command = (message.get("text") or "").strip().lower().split()[0] if (message.get("text") or "").strip() else ""
+    if command in ("/start", "/help", "/命令"):
+        _reply(chat_id, HELP_TEXT)
+    elif command == "/status":
+        _reply(chat_id, _status_text(state))
+    elif command in ("/plugins", "/list"):
+        _reply(chat_id, _plugins_text())
+    elif command == "/log":
+        _reply(chat_id, _log_text(state))
+    else:
+        _reply(chat_id, "收到。我是插件同步机器人，干活的结果会主动发你。\n输入 /help 看能问什么。")
 
 
 def process_documents(updates, state):
@@ -215,7 +289,7 @@ def process_documents(updates, state):
         message = update.get("message") or update.get("channel_post") or {}
         chat = message.get("chat") or {}
         if chat.get("type") == "private":
-            _bind_private(chat, message, results)
+            _handle_private(chat, message, results, state)
             continue
         chat_id = str(chat.get("id", ""))
         if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
@@ -342,6 +416,13 @@ def main():
         return 0
 
     results = process_documents(updates, state)
+    # 记下这一轮，私聊里问 /log、/status 时用得着
+    state["last_run"] = {
+        "at": int(time.time()),
+        "kind": "ingest",
+        "messages": len(updates),
+        "results": [[a, d] for a, d, _ in results],
+    }
     save_state(state)
     notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=len(updates))
     if not results:

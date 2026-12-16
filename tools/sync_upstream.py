@@ -159,7 +159,7 @@ def main():
     print(f"完成：{len(changed)} 个插件待更新")
 
     # 每 6 小时一次的巡检只在本轮有更新/报错时推送；UTC 0 点那轮再补一条每日心跳
-    tracked = len(source_sync.load_sources().get("plugins", {})) + len(UPSTREAMS)
+    tracked = len(source_sync.load_sources()) + len(UPSTREAMS)
     notify.write_run("sync", results, tracked=tracked, changed=bool(changed) and not check_only,
                      daily=(time.gmtime().tm_hour == 0 and not check_only))
     return 0
