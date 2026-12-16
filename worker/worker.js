@@ -481,6 +481,7 @@ export default {
       await selfTestPendingQueue(env);
       await reportHeal(env);
       await syncCommandMenu(env);
+      await remindPendingReviews(env);
       await recordFeedRun(env);
     })());
   },
@@ -593,6 +594,9 @@ async function handlePrivate(message, env) {
       : '⚠️ 没启动成功（令牌或工作流有问题），点「🩺 自检」看一眼。');
   } else if (command === '/welcome' || command === '/hello' || command === '重新欢迎我' || command === '欢迎我' || command === '再看欢迎卡') {
     await sendMessage(env, chatId, welcomeText(), false, null, PANEL_KEYBOARD);
+  } else if (command === '/待审' || command === '待审' || command === '/pending' || command === '收件箱') {
+    const inbox = await reviewInbox(env);
+    await sendMessage(env, chatId, inbox.text, false, null, inbox.keyboard);
   } else if (groupCommand(text) === 'donate') {
     const sent = await sendDonate(env, chatId, null);
     if (!sent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
@@ -1479,6 +1483,15 @@ async function handleCallback(cq, env) {
     if (act === 'n') {
       await answerCallback(env, cq.id, '已忽略，源没动');
       await editCard(env, cardChat, cardId, `${base}\n\n🚫 已忽略，插件源没有变化。`, { inline_keyboard: [] });
+      if (item) {
+        try {
+          await env.STATS.delete(`review:${uid}`);
+        } catch (error) {
+          console.error('清理待审项失败', error && error.message);
+        }
+        // 只跟投稿人本人说一句，群里一点动静都没有
+        await tellSubmitter(env, item, rejectReceiptText());
+      }
       return;
     }
 
@@ -1493,20 +1506,32 @@ async function handleCallback(cq, env) {
     await answerCallback(env, cq.id, '收到，正在处理');
     const update = rebuildApprovedUpdate(item);
     const res = await pushUpdateToGitHub(env, update);
+    try {
+      await env.STATS.delete(`review:${uid}`);
+    } catch (error) {
+      console.error('清理待审项失败', error && error.message);
+    }
     // 收下之后按钮就撤掉（只留「打开原消息」），免得手抖点两下重复入库
     const keepLink = messageLink(item.chatId, item.messageId, item.threadId);
     const keepKeyboard = keepLink
       ? { inline_keyboard: [[{ text: '🔗 打开原消息', url: keepLink }]] }
       : { inline_keyboard: [] };
+    const doneText = `${base}\n\n✅ 已交后台写进源，大约 20～30 秒清单就更新，写入结果会另外发一条给你。`;
     if (res.ok) {
-      await editCard(env, cardChat, cardId,
-        `${base}\n\n✅ 已交后台写进源，大约 20～30 秒清单就更新，写入结果会另外发一条给你。`, keepKeyboard);
+      // 从 /待审 列表点的按钮没有卡片可改，就另发一条，别让人以为没反应
+      const edited = await editCard(env, cardChat, cardId, doneText, keepKeyboard);
+      if (!edited) {
+        await sendMessage(env, String(env.ADMIN_CHAT_ID),
+          `✅ 「${item.name}」${item.version ? `v${item.version}` : ''} 已交后台写进源，20～30 秒后清单会更新，收录公告会发到群里。`,
+          false, null, { inline_keyboard: keepKeyboard.inline_keyboard });
+      }
     } else {
       const queued = await enqueuePendingDispatch(env, update);
-      await editCard(env, cardChat, cardId,
-        `${base}\n\n⚠️ 通知 GitHub 失败（${res.status || '网络'}）${queued
-          ? '，已排队，下一轮定时任务自动补交'
-          : '，也没排上队；点一下「🔄 现在核对上游」或让他重发一次'}。`, null);
+      const failText = `${base}\n\n⚠️ 通知 GitHub 失败（${res.status || '网络'}）${queued
+        ? '，已排队，下一轮定时任务自动补交'
+        : '，也没排上队；点一下「🔄 现在核对上游」或让他重发一次'}。`;
+      const edited = await editCard(env, cardChat, cardId, failText, null);
+      if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), failText.replace(base, `「${item.name}」通知 GitHub 失败。`), false, null, null);
     }
     return;
   }
@@ -1727,10 +1752,18 @@ async function sendEphemeral(env, chatId, userId, text, keyboard = null) {
       ...(keyboard ? { reply_markup: keyboard } : {}),
     }),
   });
+  const raw = await response.text();
   if (!response.ok) {
-    console.error('ephemeral 发送失败', response.status, await response.text());
+    console.error('ephemeral 发送失败', response.status, raw);
     return false;
   }
+  try {
+    const payload = JSON.parse(raw);
+    if (payload && payload.ok === false) {
+      console.error('ephemeral 被拒', payload.description || raw);
+      return false;
+    }
+  } catch { /* 返回体不是 JSON 就当成功 */ }
   return true;
 }
 
@@ -2193,6 +2226,111 @@ async function sendReviewCard(env, item) {
   return { saved, messageId, text };
 }
 
+/** 投稿人自己看得见、别人看不见的那一句：东西收到了，别重复发 */
+function holdReceiptText(item) {
+  const ver = item.version ? `v${item.version}` : '';
+  return [
+    '📥 收到，已转给维护者看一眼',
+    '',
+    `「${item.name}」${ver} 还不在源里。感谢你对 Coda 开源项目的付出，确认后会公开公告并自动收录。`,
+    '同一个包不用重复发，只会收到这一次提醒。',
+  ].join('\n');
+}
+
+/** 管理员点了「不收」：只告诉投稿人本人，群里一句话都不说 */
+function rejectReceiptText() {
+  return '这个包暂时没收录进源。感谢你对 Coda 开源项目的付出，维护者会单独跟你说明原因。';
+}
+
+/** 私聊回执：不走 ephemeral 的时候退到这里，仍然只有本人能看见 */
+async function tellSubmitter(env, item, text) {
+  const uid = String((item && item.senderId) || '');
+  const chatId = String((item && item.chatId) || '');
+  if (!uid || uid === '0' || !chatId) return false;
+  try {
+    const ok = await sendEphemeral(env, chatId, uid, text);
+    if (ok) return true;
+  } catch (error) {
+    console.error('群内私密回执失败', error && error.message);
+  }
+  return false;
+}
+
+/** 待审收件箱：卡片被刷下去、手滑删了，也能在这里找回全部待审项 */
+async function pendingReviews(env) {
+  if (!env.STATS) return [];
+  const out = [];
+  let cursor = null;
+  try {
+    for (let page = 0; page < 3; page += 1) {
+      const res = await env.STATS.list({ prefix: 'review:', cursor });
+      for (const key of res.keys || []) {
+        const raw = await env.STATS.get(key.name);
+        if (!raw) continue;
+        try {
+          const item = JSON.parse(raw);
+          if (item && item.pid && item.fileId) out.push(item);
+        } catch { /* 坏记录跳过 */ }
+      }
+      if (res.list_complete) break;
+      cursor = res.cursor;
+    }
+  } catch (error) {
+    console.error('列待审失败', error && error.message);
+  }
+  return out.sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+}
+
+/** 待审超过一天还没处理：私聊提醒一次，别让投稿沉底 */
+async function remindPendingReviews(env) {
+  if (!env.ADMIN_CHAT_ID || !env.STATS) return;
+  const items = await pendingReviews(env);
+  if (!items.length) return;
+  const now = Math.floor(Date.now() / 1000);
+  const due = items.filter((item) => !item.reminded && now - Number(item.at || 0) >= 24 * 3600);
+  if (!due.length) return;
+  const lines = [`⏰ 有 ${due.length} 个群里投稿的插件等你确认（源里还没有，群友现在装不到）`, ''];
+  for (const item of due.slice(0, 5)) {
+    lines.push(`• ${item.name} ${item.version ? `v${item.version}` : ''} ｜ ${item.sender || '未知'} ｜ ${dayKeyOf(item.at)} ${shortTime(item.at)}`);
+  }
+  if (due.length > 5) lines.push(`…另有 ${due.length - 5} 个`);
+  lines.push('');
+  lines.push('发 /待审 能把这些重新列出来，点按钮就能收或是不收。');
+  const ok = await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, ADMIN_KEYBOARD);
+  if (!ok) return;
+  for (const item of due) {
+    try {
+      await env.STATS.put(`review:${item.uid}`, JSON.stringify({ ...item, reminded: true }), { expirationTtl: REVIEW_TTL });
+    } catch (error) {
+      console.error('标记已提醒失败', error && error.message);
+    }
+  }
+}
+
+async function reviewInbox(env) {
+  const items = await pendingReviews(env);
+  if (!items.length) {
+    return {
+      text: '📭 没有待审的插件，收件箱是空的。\n有人往群里发源里没有的包，我会立刻发卡给你，也会在这里列出来。',
+      keyboard: ADMIN_KEYBOARD,
+    };
+  }
+  const lines = [`🗂 待审 ${items.length} 个插件（点按钮直接处理，不用回去翻聊天记录）`, ''];
+  const rows = [];
+  for (const item of items.slice(0, 8)) {
+    const ver = item.version ? `v${item.version}` : '版本未知';
+    lines.push(`• ${item.name} ${ver} ｜ ${item.sender || '未知'} ｜ ${dayKeyOf(item.at)} ${shortTime(item.at)}`);
+    rows.push([
+      { text: `✅ 收下 ${item.name}`.slice(0, 32), callback_data: `q:y:${item.uid}` },
+      { text: '🚫 不收', callback_data: `q:n:${item.uid}` },
+    ]);
+  }
+  if (items.length > 8) lines.push(`…另有 ${items.length - 8} 个，处理完再来一次 /待审`);
+  lines.push('');
+  lines.push('超过 7 天的会自己作废，让对方重发一次就行。');
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: rows } };
+}
+
 /** 取待审项：KV 优先，没有再退回卡片正文里的凭据 */
 async function readReviewItem(env, uid, cardText) {
   try {
@@ -2280,6 +2418,8 @@ async function holdUnknownPlugin(update, env) {
   };
 
   await sendReviewCard(env, item);
+  // 只给投稿人本人看的一条回执：不公开，也不用他先私聊机器人
+  await tellSubmitter(env, item, holdReceiptText(item));
   await recordSubmission(env, message);
   return true;
 }

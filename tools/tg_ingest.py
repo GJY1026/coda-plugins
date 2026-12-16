@@ -80,6 +80,47 @@ def read_manifest(data):
     return manifest
 
 
+def local_text(value):
+    """plugin.json 里有的字段是多语言的（{'zh-Hans': '…', 'en': '…'}），挑一个用。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("zh-Hans", "zh-Hant", "zh", "zh_CN", "en", "default"):
+            got = value.get(key)
+            if isinstance(got, str) and got.strip():
+                return got.strip()
+        for got in value.values():
+            if isinstance(got, str) and got.strip():
+                return got.strip()
+    return ""
+
+
+def person_name(user):
+    """投稿人显示名：优先 @username，没有就用昵称。"""
+    user = user or {}
+    handle = str(user.get("username") or "").strip()
+    if handle:
+        return "@" + handle
+    real = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x).strip()
+    return real or "群友"
+
+
+def manifest_meta(path_or_id):
+    """从磁盘上的包读出显示名和作者，给公开公告用。"""
+    path = path_or_id
+    if not os.path.isfile(path):
+        path = os.path.join(PLUGINS_DIR, f"{path_or_id}.codaplugin")
+    try:
+        with open(path, "rb") as handle:
+            manifest = read_manifest(handle.read())
+    except (OSError, ValueError):
+        return {"name": "", "author": ""}
+    return {
+        "name": local_text(manifest.get("name")),
+        "author": local_text(manifest.get("author")),
+    }
+
+
 def local_plugin_paths():
     """仓库里已有的插件：id -> (路径, 版本)。"""
     found = {}
@@ -345,11 +386,12 @@ def _url_cooling(state, link, now=None):
     return False
 
 
-def process_documents(updates, state, approved=()):
+def process_documents(updates, state, approved=(), receipts=None):
     """处理一批 update，返回 (结果列表, 是否动了插件目录)。
 
     approved：管理员在私聊卡片上点了「收进插件源」的插件 id 名单。
     只对这一次 payload 生效 —— 等于「这一个 id 我人工看过了」，不动全局开关。
+    receipts：有人真的把插件写进源时，往这里追加一条回执，交给 notify.py 发公开公告。
     """
     local = local_plugin_paths()
     allow_ids = {x.strip() for x in os.environ.get("TG_ALLOW_NEW_IDS", "").split(",") if x.strip()}
@@ -373,9 +415,18 @@ def process_documents(updates, state, approved=()):
             if ALLOWED_USERS and sender not in ALLOWED_USERS and not approved:
                 results.append(("跳过", f"发送者 {sender} 不在白名单", None))
                 continue
+            context = {
+                "chatId": chat_id,
+                "messageId": int(message.get("message_id") or 0),
+                "threadId": int(message.get("message_thread_id") or 0),
+                "senderId": sender,
+                "senderName": person_name(message.get("from")),
+                "senderUsername": str((message.get("from") or {}).get("username") or ""),
+                "at": int(message.get("date") or time.time()),
+            }
             document = message.get("document")
             if document:
-                _take_document(document, state, local, allow_new, allow_ids, results)
+                _take_document(document, state, local, allow_new, allow_ids, results, receipts, context)
             # 同一条消息只处理一次（Worker 偶尔会重投），但同一个链接过一阵再发要再核一遍
             message_key = f"msg:{chat_id}:{message.get('message_id')}"
             if message_key in state["seen"]:
@@ -386,6 +437,7 @@ def process_documents(updates, state, approved=()):
                 if _url_cooling(state, link):
                     print(f"[跳过] {link} 10 分钟内刚拉过")
                     continue
+                before = dict(local)
                 if kind == "package":
                     outcome = source_sync.sync_package(link)
                 else:
@@ -393,13 +445,35 @@ def process_documents(updates, state, approved=()):
                 for action, detail in outcome:
                     results.append((action, detail, link.rsplit("/", 1)[-1]))
                 local = local_plugin_paths()  # 有新包落盘，后面的比较要用最新状态
+                if receipts is not None:
+                    _collect_link_receipts(before, local, receipts, context)
         except Exception as error:  # 单个坏包不能把整轮收件拖挂
             traceback.print_exc()
             results.append(("失败", f"update {update.get('update_id')} 处理出错：{error}", None))
     return results
 
 
-def _take_document(document, state, local, allow_new, allow_ids, results):
+def _collect_link_receipts(before, after, receipts, context):
+    """链接投稿一次可能拉进来好几个包，按目录变化补回执。"""
+    for pid, (path, version) in after.items():
+        previous = before.get(pid)
+        if previous is not None and previous[1] == version:
+            continue
+        if previous is None and any(r["pid"] == pid and r["version"] == version for r in receipts):
+            continue
+        meta = manifest_meta(path)
+        receipts.append({
+            "pid": pid,
+            "name": meta["name"] or pid,
+            "author": meta["author"],
+            "version": version,
+            "prev": previous[1] if previous else "",
+            "isNew": previous is None,
+            **context,
+        })
+
+
+def _take_document(document, state, local, allow_new, allow_ids, results, receipts=None, context=None):
     """处理一条 .codaplugin 文件消息，结果追加进 results。"""
     name = str(document.get("file_name") or "")
     if not name.lower().endswith(".codaplugin"):
@@ -440,6 +514,16 @@ def _take_document(document, state, local, allow_new, allow_ids, results):
         handle.write(data)
     local[pid] = (target, offered)
     results.append(("更新", f"{pid}：{installed or '（新插件）'} -> {offered}", os.path.basename(target)))
+    if receipts is not None and context:
+        receipts.append({
+            "pid": pid,
+            "name": local_text(manifest.get("name")) or pid,
+            "author": local_text(manifest.get("author")),
+            "version": offered,
+            "prev": installed or "",
+            "isNew": installed is None,
+            **context,
+        })
 
 
 def selftest():
@@ -539,7 +623,8 @@ def main():
             return 0
         if approved:
             print(f"[批准] 管理员批准新增：{'、'.join(approved)}")
-        results = process_documents([single], state, approved)
+        receipts = []
+        results = process_documents([single], state, approved, receipts)
         if not approved and update_id is not None:
             handled.append(update_id)
             state["seen_updates"] = handled[-300:]
@@ -550,7 +635,7 @@ def main():
             "results": [[a, d] for a, d, _ in results],
         }
         save_state(state)
-        notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=1)
+        notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=1, receipts=receipts)
         for action, detail, _ in results:
             print(f"[{action}] {detail}")
         print(f"完成：{sum(1 for a, _, _ in results if a == '更新')} 个插件已更新")
@@ -573,7 +658,8 @@ def main():
         save_state(state)
         return 0
 
-    results = process_documents(updates, state)
+    receipts = []
+    results = process_documents(updates, state, (), receipts)
     # 记下这一轮，私聊里问 /log、/status 时用得着
     state["last_run"] = {
         "at": int(time.time()),
@@ -582,7 +668,7 @@ def main():
         "results": [[a, d] for a, d, _ in results],
     }
     save_state(state)
-    notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=len(updates))
+    notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=len(updates), receipts=receipts)
     if not results:
         print(f"处理 {len(updates)} 条消息，没有 .codaplugin 也没有插件源链接")
         return 0

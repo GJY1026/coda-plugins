@@ -303,6 +303,126 @@ def render(payload):
     return text[:MAX_CHARS]
 
 
+def _version(item):
+    ver = str(item.get("version") or "").strip()
+    return f"v{ver}" if ver else ""
+
+
+def _author_note(item, who):
+    """作者栏写插件里标的作者；跟上传人是同一人就不重复写一遍。"""
+    author = str(item.get("author") or "").strip()
+    if not author:
+        return ""
+    if author.lstrip("@") == str(who or "").lstrip("@"):
+        return ""
+    return f"（作者：{author}）"
+
+
+def _title(item):
+    name = str(item.get("name") or item.get("pid") or "").strip()
+    return f"「{name}」{_version(item)}"
+
+
+def public_text(items):
+    """一条公告：全新增 / 全更新 / 混合，三种口径分开写。"""
+    items = sorted(items, key=lambda x: (int(x.get("at") or 0), str(x.get("pid"))))
+    who = str(items[0].get("senderName") or "").strip() or "群友"
+    fresh = [x for x in items if x.get("isNew")]
+    bump = [x for x in items if not x.get("isNew")]
+
+    if len(items) == 1:
+        item = items[0]
+        if item.get("isNew"):
+            head = "🆕 已自动收录到插件源"
+            note = _author_note(item, who)
+            body = (f"感谢 {who} 对 Coda 开源项目的付出，{_title(item)}"
+                    f"{note}已自动收录，现在群友都能直接装了。" if note else
+                    f"感谢 {who} 对 Coda 开源项目的付出，{_title(item)} 已自动收录，现在群友都能直接装了。")
+        else:
+            prev = str(item.get("prev") or "").strip()
+            head = "✅ 插件源已自动更新"
+            tail = f"（上一版 v{prev}）" if prev else ""
+            body = f"{_title(item)} 已自动收录{tail}，感谢 {who} 对 Coda 开源项目的付出。"
+        return f"{head}\n\n{body}\n\n想看全部插件：群里发「菜单」→ 点「🔗 插件源」，源地址和完整清单都在里面。"
+
+    if not bump:
+        head = f"📦 插件源已自动收录 {len(items)} 个插件"
+    elif not fresh:
+        head = f"📦 插件源已自动更新 {len(items)} 个插件"
+    else:
+        head = f"📦 插件源已自动收录 {len(items)} 个插件"
+
+    lines = [head, ""]
+    if fresh:
+        lines.append("🆕 首次进源：" + "、".join(_title(x) for x in fresh))
+    if bump:
+        chunks = []
+        for x in bump:
+            prev = str(x.get("prev") or "").strip()
+            chunks.append(f"{_title(x)}（上一版 v{prev}）" if prev else _title(x))
+        lines.append("✅ 版本更新：" + "、".join(chunks))
+    lines.append("")
+    lines.append(f"感谢 {who} 对 Coda 开源项目的付出。群里发「菜单」→ 点「🔗 插件源」看源地址和完整清单。")
+    return "\n".join(lines)
+
+
+def send_public(chat_id, text, reply_to=None, thread_id=None):
+    """公开公告：纯文本、关预览、不带按钮；能回复原投稿消息就回复，删了就退成普通消息。"""
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": 1}
+    if reply_to:
+        params["reply_parameters"] = json.dumps(
+            {"message_id": int(reply_to), "allow_sending_without_reply": True},
+            ensure_ascii=False,
+        )
+    if thread_id:
+        params["message_thread_id"] = int(thread_id)
+    return api("sendMessage", **params)
+
+
+PUB_KEY = "pub:outbox"     # 还没发出去的公告都躺在 KV 里，多跑几轮也不会丢
+PUB_WINDOW = 60            # 攒 60 秒再发：相册里连发三个包，只出一条公告
+PUB_MAX_GROUPS = 3         # 一轮最多处理几组，剩下的下一轮接着发
+
+
+def announce(receipts):
+    """把这一轮的收录结果排进队列，够 60 秒了就在群里公开说一声。"""
+    fresh = [r for r in (receipts or []) if r.get("chatId") and r.get("pid")]
+    queued = cf_kv.get_json(PUB_KEY) or []
+    pending = list(queued) + fresh
+    seen, unique = set(), []
+    for item in pending:
+        key = (str(item.get("chatId")), str(item.get("messageId")), str(item.get("pid")), str(item.get("version")))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    if not unique:
+        return
+    if fresh:
+        cf_kv.put(PUB_KEY, unique, ttl=2 * 3600)
+        oldest = min(int(x.get("at") or time.time()) for x in unique)
+        wait = PUB_WINDOW - (time.time() - oldest)
+        if wait > 0:
+            time.sleep(min(wait, PUB_WINDOW))
+        unique = cf_kv.get_json(PUB_KEY) or unique
+    groups = {}
+    for item in unique:
+        groups.setdefault((str(item.get("chatId")), str(item.get("senderId") or "")), []).append(item)
+    remaining = list(unique)
+    for (chat_id, _), group in list(groups.items())[:PUB_MAX_GROUPS]:
+        group.sort(key=lambda x: (int(x.get("at") or 0), str(x.get("pid"))))
+        anchor = next((int(x["messageId"]) for x in group if int(x.get("messageId") or 0)), None)
+        thread = next((int(x.get("threadId") or 0) for x in group), 0)
+        try:
+            send_public(chat_id, public_text(group), anchor, thread)
+        except Exception as error:
+            print(f"[公告] 发送失败，留在队列下一轮再试：{error}")
+            continue
+        print(f"[公告] 已发 {chat_id}：{len(group)} 个插件")
+        remaining = [x for x in remaining if x not in group]
+    cf_kv.put(PUB_KEY, remaining, ttl=2 * 3600)
+
+
 def worth_sending(payload):
     """什么时候才推：出事了、有更新、或者每天一次的心跳。纯跳过不打扰。"""
     if not payload:
@@ -348,6 +468,13 @@ def main():
         if payload and recovered_from_failure():
             payload["note"] = "上一轮的报错已经过去，这轮跑通了，不用再管。"
             force = True
+
+    # 群里那条公开公告跟管理员私聊日志互不影响：没绑定私聊也照发
+    if "--fail" not in sys.argv and "--test" not in sys.argv and payload.get("kind") == "ingest":
+        try:
+            announce(payload.get("receipts"))
+        except Exception as error:  # 公告发不出去不能连累日志
+            print(f"[公告] 本轮出错：{error}")
 
     chat_id = target_chat_id()
     if not chat_id:
