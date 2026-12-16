@@ -144,7 +144,7 @@ def set_webhook(url, secret):
     if not token:
         raise SystemExit("缺少 TG_BOT_TOKEN")
     body = json.dumps({"url": url, "secret_token": secret,
-                       "allowed_updates": ["message", "channel_post", "chat_member"]}).encode()
+                       "allowed_updates": ["message", "channel_post", "chat_member", "callback_query"]}).encode()
     request = urllib.request.Request(f"https://api.telegram.org/bot{token}/setWebhook",
                                      data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=30) as response:

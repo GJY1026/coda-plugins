@@ -20,18 +20,20 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
 const BOT_USERNAME = 'guoxiaoyangcodabot';
 
-// 群友看到的面板：只留四件事，够用就好
+// 群友看到的面板：一个按钮顶一条指令，不想打字就点
 const HELP_GROUP = `🗂 Coda 插件源
 
-发任意一条，只有你能看到回复
-
-/source    双源地址，复制就能加
-/plugins   源里所有插件和版本
-/install   三种文件各装哪里
-/help      再发一份这张卡
-
-不想点指令，直接复制这条地址：
+点下面的按钮，结果只有你能看到
+懒得点，就复制这条地址：
 ${INDEX_URL}`;
+
+// 按钮组：动能自己走，别让人记指令
+const PANEL_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 插件清单', callback_data: 'p:plugins' }],
+    [{ text: '📦 装法 / 文件放哪', callback_data: 'p:install' }],
+  ],
+};
 
 // 管理员私聊的面板：运维四件套 + 统计
 const PANEL_ADMIN = `🗂 插件源后台（仅你可见）
@@ -89,6 +91,15 @@ export default {
       return new Response('ok');
     }
 
+    if (update.callback_query) {
+      try {
+        await handleCallback(update.callback_query, env);
+      } catch (error) {
+        console.error('处理按钮失败', error && error.stack ? error.stack : error);
+      }
+      return new Response('ok');
+    }
+
     const message = update.message || update.channel_post || update.edited_message;
     if (!message) return new Response('ok');
 
@@ -134,10 +145,7 @@ async function handlePrivate(message, env) {
       ].join('\n'));
       return;
     }
-    const body = kind === 'source' ? await sourceText()
-      : kind === 'plugins' ? await pluginsText()
-      : kind === 'install' ? installText()
-      : HELP_GROUP;
+    const body = await cardText(kind);
     await sendMessage(env, chatId, `${body}\n\n（私发已开通，以后回群里发「插件源」就行）`);
     return;
   }
@@ -312,23 +320,24 @@ async function handleGroupCommand(message, env, ctx) {
   if (!userId) return;
 
   const kind = groupCommand(message.text);
-  const body = kind === 'source' ? await sourceText()
-    : kind === 'plugins' ? await pluginsText()
-    : kind === 'install' ? installText()
-    : HELP_GROUP;
+  const body = await cardText(kind);
+  // 顺手记下群 id：ephemeral 的按钮回调可能不带 message，兜底要用
+  if (chat.id && env.STATS) {
+    try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
+  }
   // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
   // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
   const removable = Boolean(message.message_id);
   const privateBody = `${body}\n\n（只有你能看到，过一会儿自动消失）`;
 
   // 1) 首选：群内只有他可见的临时消息
-  if (await sendEphemeral(env, chat.id, userId, privateBody)) {
+  if (await sendEphemeral(env, chat.id, userId, privateBody, PANEL_KEYBOARD)) {
     if (removable) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
 
   // 2) 退路：私聊
-  const sent = await sendMessage(env, String(userId), body);
+  const sent = await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD);
   if (sent) {
     // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
     if (removable) await deleteMessage(env, chat.id, message.message_id);
@@ -366,13 +375,84 @@ async function handleGroupCommand(message, env, ctx) {
   );
 }
 
+/** 一个 kind 对应一张卡，群命令、按钮点击、私聊共用 */
+async function cardText(kind) {
+  if (kind === 'source') return sourceText();
+  if (kind === 'plugins') return pluginsText();
+  if (kind === 'install') return installText();
+  return HELP_GROUP;
+}
+
+// ---------------- 按钮点击 ----------------
+
+const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:help': 'menu' };
+
+async function answerCallback(env, id, text) {
+  const body = { callback_query_id: id };
+  if (text) body.text = text;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/answerCallbackQuery`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) console.error('answerCallbackQuery 失败', response.status, await response.text());
+}
+
+/**
+ * 点了卡片上的按钮：只给点的人看结果，不往群里冒泡。
+ * 群里点 → 新的 ephemeral；私聊点 → 就是私聊消息。
+ */
+async function handleCallback(cq, env) {
+  const userId = (cq.from || {}).id;
+  let chat = (cq.message || {}).chat || null;
+  const data = String(cq.data || '');
+  const kind = CALLBACK_KINDS[data];
+
+  // ephemeral 卡片的回调有可能不带 message，用之前记下的群 id 顶上
+  if (!chat && env.STATS) {
+    try {
+      const remembered = await env.STATS.get('meta:group');
+      if (remembered) chat = { id: Number(remembered), type: 'supergroup' };
+    } catch { /* 读不到就只能提示他重新发菜单 */ }
+  }
+
+  // 留一条诊断（KV，10 分钟过期），排查「点了没反应」时看这个
+  if (env.STATS) {
+    try {
+      await env.STATS.put('debug:last_cb', JSON.stringify({
+        data,
+        chatId: chat && chat.id,
+        chatType: chat && chat.type,
+        hasMessage: Boolean(cq.message),
+        messageId: cq.message && cq.message.message_id,
+        userId,
+      }), { expirationTtl: 900 });
+    } catch { /* 诊断失败不影响按钮 */ }
+  }
+
+  if (!kind || !userId || !chat) {
+    await answerCallback(env, cq.id, '这张卡过期了，发「菜单」再拿一份');
+    return;
+  }
+
+  const body = await cardText(kind);
+  if (chat.type === 'private') {
+    await sendMessage(env, String(chat.id), body, false, null, PANEL_KEYBOARD);
+    await answerCallback(env, cq.id, null);
+    return;
+  }
+  const ok = await sendEphemeral(env, chat.id, userId, `${body}\n\n（只有你能看到）`, PANEL_KEYBOARD);
+  if (!ok) await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD);
+  await answerCallback(env, cq.id, null);
+}
+
 const HINT_LINGER = 20;
 
 /**
  * 群内「只有他自己看得到」的消息（Bot API 10.2 的 ephemeral message）。
  * 机器人是群管理员，所以随时可发，不要求他刚点过按钮。
  */
-async function sendEphemeral(env, chatId, userId, text) {
+async function sendEphemeral(env, chatId, userId, text, keyboard = null) {
   if (!chatId || !userId) return false;
   const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
     method: 'POST',
@@ -382,6 +462,7 @@ async function sendEphemeral(env, chatId, userId, text) {
       text,
       disable_web_page_preview: true,
       ephemeral_message_parameters: { receiver_user_id: userId },
+      ...(keyboard ? { reply_markup: keyboard } : {}),
     }),
   });
   if (!response.ok) {
@@ -643,8 +724,8 @@ async function answerSourceAsk(message, env, kind) {
   await remember(key, 600);
 
   const body = `${sourceBrief()}\n\n（这条只有你能看到，以后不用在群里问啦）`;
-  const delivered = (await sendEphemeral(env, chat.id, userId, body))
-    || (await sendMessage(env, String(userId), body)); // 私聊也算安静，发不出去就算了
+  const delivered = (await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD))
+    || (await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD)); // 私聊也算安静，发不出去就算了
 
   if (delivered && kind === 'strong' && message.message_id) {
     await deleteMessage(env, chat.id, message.message_id);
@@ -687,7 +768,7 @@ async function handleChatMember(change, env) {
   if (!user.id || user.is_bot) return;
   if (after !== 'member' || (before !== 'left' && before !== 'kicked')) return;
 
-  const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText());
+  const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
   if (!delivered) {
     // 客户端太旧或群里不支持，退一步私聊（对方没点过机器人就发不出去，也不吵人）
     await sendMessage(env, String(user.id), welcomeText());
@@ -770,7 +851,7 @@ async function fetchJson(url) {
   }
 }
 
-async function sendMessage(env, chatId, text, withCommands = false, replyTo = null) {
+async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null) {
   const body = {
     chat_id: chatId,
     text,
@@ -781,6 +862,7 @@ async function sendMessage(env, chatId, text, withCommands = false, replyTo = nu
     if (entities.length) body.entities = entities;
   }
   if (replyTo) body.reply_to_message_id = replyTo;
+  if (keyboard) body.reply_markup = keyboard;
   const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
