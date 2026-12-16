@@ -43,13 +43,30 @@ def api(method, **params):
 
 def main():
     if "--show" in sys.argv:
-        for item in api("getMyCommands"):
-            print(f"/{item['command']}  {item['description']}")
+        for scope, items in (
+            ("私聊", api("getMyCommands")),
+            ("群内", api("getMyCommands", scope=json.dumps({"type": "all_group_chats"}))),
+        ):
+            print(f"[{scope}]")
+            for item in items:
+                flag = " (仅自己可见)" if item.get("is_ephemeral") else ""
+                print(f"/{item['command']}  {item['description']}{flag}")
         return 0
+
+    # 私聊：普通指令
     api("setMyCommands", commands=json.dumps(COMMANDS, ensure_ascii=False))
-    print(f"[完成] 已设置 {len(COMMANDS)} 条指令")
-    for item in api("getMyCommands"):
-        print(f"/{item['command']}  {item['description']}")
+
+    # 群内：全部标成 ephemeral —— 用户点这些指令时，命令本身和我的回复都只有他本人看得到
+    group_commands = [dict(item, is_ephemeral=True) for item in COMMANDS]
+    api(
+        "setMyCommands",
+        commands=json.dumps(group_commands, ensure_ascii=False),
+        scope=json.dumps({"type": "all_group_chats"}),
+    )
+
+    print(f"[完成] 私聊 {len(COMMANDS)} 条；群内 {len(group_commands)} 条（ephemeral）")
+    for item in api("getMyCommands", scope=json.dumps({"type": "all_group_chats"})):
+        print(f"/{item['command']}  {item['description']}{'  ← 仅自己可见' if item.get('is_ephemeral') else ''}")
     return 0
 
 

@@ -192,11 +192,12 @@ function groupCommand(text) {
 }
 
 /**
- * 群里有人发「插件源」或点了 /start：
- *   1. 先私发内容给他；
- *   2. 私发成功就把群里那条命令消息删掉（机器人已是管理员，有删除权限）；
- *   3. 私发失败（对方从没私聊过机器人）就回一条提示，提示本身也会自动撤掉，
- *      不给群里留垃圾（提示先停留 HINT_LINGER 秒让人看见，然后自己删）。
+ * 群里有人发「插件源」或点了 /start，按优先级给到只有他本人看得见的内容：
+ *   1. 群内 ephemeral 消息（Bot API 10.2 起支持）：直接显示在群里，但只有他一个人看得到，
+ *      不用他先私聊机器人，也不用把内容在群里公开一瞬；
+ *   2. 万一平台不收这个参数（老版本回 400），退回私聊发给他；
+ *   3. 还不行（从没私聊过机器人）就发一条提示，提示 HINT_LINGER 秒后自己撤掉，不给群里留垃圾。
+ * 发成功之后，把他那条命令消息删掉（普通文本「插件源」别人是看得见的；ephemeral 命令本来就不可见）。
  */
 async function handleGroupCommand(message, env, ctx) {
   const chat = message.chat || {};
@@ -206,8 +207,16 @@ async function handleGroupCommand(message, env, ctx) {
 
   const kind = groupCommand(message.text);
   const body = kind === 'source' ? await sourceText() : MENU_TEXT;
-  const sent = await sendMessage(env, String(userId), body);
+  const privateBody = `${body}\n\n（这条只有你能看到，过一会儿会自动消失；想长期留着，点我头像发 /start，我私聊再发你一份）`;
 
+  // 1) 首选：群内只有他可见的临时消息
+  if (await sendEphemeral(env, chat.id, userId, privateBody)) {
+    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    return;
+  }
+
+  // 2) 退路：私聊
+  const sent = await sendMessage(env, String(userId), body);
   if (sent) {
     // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
     await deleteMessage(env, chat.id, message.message_id);
@@ -217,6 +226,7 @@ async function handleGroupCommand(message, env, ctx) {
     return;
   }
 
+  // 3) 兜底：一条自我撤回的提示
   const key = `source-hint:${chat.id}:${userId}`;
   if (await cached(key)) return;
   await remember(key, 86400);
@@ -242,6 +252,29 @@ async function handleGroupCommand(message, env, ctx) {
 }
 
 const HINT_LINGER = 20;
+
+/**
+ * 群内「只有他自己看得到」的消息（Bot API 10.2 的 ephemeral message）。
+ * 机器人是群管理员，所以随时可发，不要求他刚点过按钮。
+ */
+async function sendEphemeral(env, chatId, userId, text) {
+  if (!chatId || !userId) return false;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+      ephemeral_message_parameters: { receiver_user_id: userId },
+    }),
+  });
+  if (!response.ok) {
+    console.error('ephemeral 发送失败', response.status, await response.text());
+    return false;
+  }
+  return true;
+}
 
 /** 删掉群里的一条消息（需要机器人是管理员且有删除消息权限） */
 async function deleteMessage(env, chatId, messageId) {
