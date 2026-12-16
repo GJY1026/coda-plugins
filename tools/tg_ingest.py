@@ -450,6 +450,15 @@ def main():
         print(f"完成：{sum(1 for a, _, _ in results if a == '更新')} 个插件已更新")
         return 0
 
+    # 一旦挂了 webhook（Cloudflare Worker 实时模式），getUpdates 会 409，
+    # 这里主动跳过，定时任务留着当兜底但不再抢消息。
+    try:
+        if api("getWebhookInfo").get("url"):
+            print("[跳过] 机器人已切到 webhook 实时模式，轮询不再使用")
+            return 0
+    except Exception as error:
+        print(f"[提示] 查不到 webhook 状态（{error}），按原来的轮询继续")
+
     state = load_state()
     updates = api("getUpdates", offset=state["offset"], timeout=0, limit=100,
                   allowed_updates=json.dumps(["message", "channel_post"]))
