@@ -227,9 +227,26 @@ def _status_text(state):
 
 
 def _plugins_text():
-    local = local_plugin_paths()
-    rows = [f"{pid} {ver}" for pid, (_, ver) in sorted(local.items())]
-    return "\n".join([f"🎵 源里的插件（{len(rows)}）", ""] + rows) if rows else "源里还没有插件。"
+    """插件清单：id、版本、作者。作者优先取 index.json（和 App 里看到的一致）。"""
+    rows = []
+    try:
+        with open(os.path.join(ROOT_DIR, "index.json"), encoding="utf-8") as handle:
+            for item in json.load(handle).get("plugins") or []:
+                rows.append((str(item.get("id") or ""), str(item.get("version") or ""),
+                             str(item.get("author") or "").strip()))
+    except (OSError, ValueError):
+        rows = []
+    if not rows:
+        rows = [(pid, ver, "") for pid, (_, ver) in sorted(local_plugin_paths().items())]
+
+    lines = []
+    for pid, ver, author in sorted(rows):
+        line = f"{pid} {ver}".strip()
+        lines.append(f"{line} · {author}" if author else line)
+    if not lines:
+        return "源里还没有插件。"
+    return "\n".join([f"🎵 源里的插件（{len(lines)}）", ""] + lines +
+                     ["", "（格式：插件 版本 · 作者）"])
 
 
 def _log_text(state):

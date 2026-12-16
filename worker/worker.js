@@ -123,9 +123,12 @@ async function pluginsText() {
   const plugins = (index && index.plugins) || [];
   if (!plugins.length) return '还没读到插件清单，稍后再试。';
   const rows = plugins
-    .map((p) => `${p.id} ${p.version}`)
+    .map((p) => {
+      const author = String(p.author || '').trim();
+      return author ? `${p.id} ${p.version} · ${author}` : `${p.id} ${p.version}`;
+    })
     .sort();
-  return [`🎵 源里的插件（${rows.length}）`, '', ...rows].join('\n');
+  return [`🎵 源里的插件（${rows.length}）`, '', ...rows, '', '（格式：插件 版本 · 作者）'].join('\n');
 }
 
 async function logText() {
