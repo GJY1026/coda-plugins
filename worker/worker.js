@@ -366,7 +366,9 @@ async function sourceAskKind(message, env) {
 }
 
 /**
- * 有人问「插件源在哪」：只给他一个人发一张卡片，不删他的消息、不在群里冒泡。
+ * 有人问「插件源在哪」：只给他一个人发一张卡片，不在群里冒泡。
+ * 如果是「确定就是在要插件源」的强命中，发完之后把他那条问句也删掉（别人本来也看不到答案，留着只是一句悬空提问）；
+ * 弱命中（只有问号/呢、靠模型猜的）不动他的消息，宁可留痕也不误删正常聊天。
  * 十分钟内同一个人只发一次；实在发不出去就静默（绝不公开发）。
  */
 async function answerSourceAsk(message, env, kind) {
@@ -380,8 +382,12 @@ async function answerSourceAsk(message, env, kind) {
   await remember(key, 600);
 
   const body = `${sourceBrief()}\n\n（这条只有你能看到，以后不用在群里问啦）`;
-  if (await sendEphemeral(env, chat.id, userId, body)) return;
-  await sendMessage(env, String(userId), body); // 私聊也算安静，发不出去就算了
+  const delivered = (await sendEphemeral(env, chat.id, userId, body))
+    || (await sendMessage(env, String(userId), body)); // 私聊也算安静，发不出去就算了
+
+  if (delivered && kind === 'strong' && message.message_id) {
+    await deleteMessage(env, chat.id, message.message_id);
+  }
 }
 
 // ---------------- 群里的投稿 ----------------
