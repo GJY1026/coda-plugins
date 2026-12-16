@@ -125,10 +125,10 @@ async function pluginsText() {
   const rows = plugins
     .map((p) => {
       const author = String(p.author || '').trim();
-      return author ? `${p.id} ${p.version} · ${author}` : `${p.id} ${p.version}`;
+      return author ? `${p.id} ${p.version} · 作者：${author}` : `${p.id} ${p.version}`;
     })
     .sort();
-  return [`🎵 源里的插件（${rows.length}）`, '', ...rows, '', '（格式：插件 版本 · 作者）'].join('\n');
+  return [`🎵 源里的插件（${rows.length}）`, '', ...rows, '', '（格式：插件 版本 · 作者：作者名）'].join('\n');
 }
 
 async function logText() {

@@ -242,11 +242,11 @@ def _plugins_text():
     lines = []
     for pid, ver, author in sorted(rows):
         line = f"{pid} {ver}".strip()
-        lines.append(f"{line} · {author}" if author else line)
+        lines.append(f"{line} · 作者：{author}" if author else line)
     if not lines:
         return "源里还没有插件。"
     return "\n".join([f"🎵 源里的插件（{len(lines)}）", ""] + lines +
-                     ["", "（格式：插件 版本 · 作者）"])
+                     ["", "（格式：插件 版本 · 作者：作者名）"])
 
 
 def _log_text(state):
