@@ -1,12 +1,12 @@
 {
-  "offset": 961263250,
+  "offset": 961263268,
   "seen": [
     "url:https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json",
     "AgAD8SEAAkrJEVU",
     "url:https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
   ],
   "last_run": {
-    "at": 1797396498,
+    "at": 1797396907,
     "kind": "ingest",
     "messages": 1,
     "results": []
