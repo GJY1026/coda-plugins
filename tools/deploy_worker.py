@@ -29,6 +29,17 @@ WORKER_DIR = os.path.join(ROOT, "worker")
 SCRIPT_NAME = "coda-plugins-bot"
 API = "https://api.cloudflare.com/client/v4"
 
+# 这个 Worker 离不开的两个非密钥绑定：KV 记状态、Workers AI 判「有人要插件源」
+DEFAULT_BINDINGS = [
+    {"type": "kv_namespace", "name": "STATS",
+     "namespace_id": os.environ.get("CF_KV_NAMESPACE", "ac69f99c2af2496ca73e09c35dd1773b")},
+    {"type": "ai", "name": "AI"},
+]
+
+# 上传时能带上、也能原样读回来的绑定类型（secret_text 单独走 secrets 接口，不在这里）
+PRESERVED_TYPES = ("kv_namespace", "ai", "plain_text", "json", "d1", "r2_bucket",
+                   "service", "analytics_engine", "queue", "durable_object_namespace", "vectorize")
+
 
 def cf(method, path, body=None, headers=None, raw=False):
     token = os.environ.get("CF_API_TOKEN", "").strip()
@@ -60,19 +71,53 @@ def account_id():
     return value
 
 
+def preserve_bindings():
+    """把线上现有的非密钥绑定读回来，保证重新上传不会把它们抹掉。"""
+    try:
+        settings = cf("GET", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/settings")
+    except SystemExit as error:
+        print("[提醒] 读不到现有绑定，按默认绑定上传：", error)
+        return []
+    items = []
+    for binding in (settings or {}).get("bindings") or []:
+        kind = binding.get("type")
+        if kind not in PRESERVED_TYPES:
+            continue
+        item = {"type": kind, "name": binding.get("name")}
+        for key in ("namespace_id", "class_name", "text", "json", "id", "bucket_name",
+                    "service", "environment", "dataset", "queue_name", "index_name"):
+            if binding.get(key) is not None:
+                item[key] = binding[key]
+        items.append(item)
+    return items
+
+
 def upload(bindings=None):
     """multipart 上传 worker.js，Cloudflare 的 Workers Scripts API 要这个格式。
 
-    bindings 传 [{...}] 可附加非密钥绑定（比如 Workers AI），默认不带。
+    坑（2026-12-16 踩过）：PUT 脚本会把 metadata 里的 bindings 当成全部非密钥绑定，
+    没写进去的 KV / Workers AI 绑定会被直接抹掉 —— 上传一次就把 STATS 和 AI 弄丢了。
+    所以这里每次都先把线上现有绑定读回来，再叠加默认绑定。
     """
     with open(os.path.join(WORKER_DIR, "worker.js"), "rb") as handle:
         source = handle.read()
     metadata = {
         "main_module": "worker.js",
         "compatibility_date": "2026-01-01",
+        # 打开 Workers Logs，出错时后台能看到日志，不用靠猜
+        "observability": {"enabled": True},
     }
-    if bindings:
-        metadata["bindings"] = bindings
+    merged = preserve_bindings() + DEFAULT_BINDINGS + (bindings or [])
+    seen = set()
+    unique = []
+    for item in merged:
+        key = (item.get("type"), item.get("name"))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    if unique:
+        metadata["bindings"] = unique
     boundary = "----coda" + secrets.token_hex(8)
     chunks = []
     chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n"
@@ -180,21 +225,39 @@ def main():
     upload()
     print("[2/5] 发布版本")
     deploy_latest()
-    print("[3/5] 写入 secrets")
-    secret = os.environ.get("WEBHOOK_SECRET") or secrets.token_urlsafe(24)
-    put_secret("TG_BOT_TOKEN", os.environ.get("TG_BOT_TOKEN", "").strip())
-    put_secret("ADMIN_CHAT_ID", admin_chat_id())
-    put_secret("WEBHOOK_SECRET", secret)
-    put_secret("GITHUB_TOKEN", gh_token())
-    put_secret("REPO", "GJY1026/coda-plugins")
+    # 坑（2026-12-16 踩过）：以前这里无条件 put_secret，环境变量没传就写成空字符串，
+    # 机器人 token 变成空 -> 收得到更新、却一条都发不出去，表现就是「不回我了」。
+    # 现在只写「确实有值」的项，其余保持线上原值。
+    print("[3/5] 写 secrets（只写有值的，空值跳过、不覆盖线上）")
+    writes = {"REPO": os.environ.get("REPO", "").strip() or "GJY1026/coda-plugins"}
+    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "WEBHOOK_SECRET"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            writes[name] = value
+    try:
+        chat = os.environ.get("ADMIN_CHAT_ID", "").strip() or admin_chat_id()
+        if chat:
+            writes["ADMIN_CHAT_ID"] = chat
+    except SystemExit:
+        print("   - ADMIN_CHAT_ID 没拿到，保留线上原值")
+    for name, value in writes.items():
+        put_secret(name, value)
+        print("   -", name, "已写入")
+    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "ADMIN_CHAT_ID", "WEBHOOK_SECRET"):
+        if name not in writes:
+            print("   -", name, "跳过（没提供值，保留线上）")
+
     print("[4/5] 开通 workers.dev 并取子域")
     sub = workers_subdomain()
     if not sub:
         raise SystemExit("这个账号还没开 workers.dev 子域，去 Workers 页面点一下开通再跑")
     enable_workers_dev()
     url = f"https://{SCRIPT_NAME}.{sub}.workers.dev/"
-    print("[5/5] 设置 webhook ->", url)
-    set_webhook(url, secret)
+    if writes.get("WEBHOOK_SECRET"):
+        print("[5/5] 设置 webhook ->", url)
+        set_webhook(url, writes["WEBHOOK_SECRET"])
+    else:
+        print("[5/5] 没提供 WEBHOOK_SECRET，webhook 不重挂（线上原有 secret 继续生效）")
     print("[完成] 机器人已经改成实时模式（webhook 已挂）")
     status()
     return 0

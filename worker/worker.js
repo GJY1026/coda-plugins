@@ -18,12 +18,13 @@
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
 const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
-const BOT_USERNAME = 'guoxiaoyangcodabot';
+const BOT_USERNAME = 'codaxiaozhulibot';
 
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
-const HELP_GROUP = `🗂 欢迎使用 Coda 小助理
+const HELP_GROUP = `🗂 Coda 插件源 · 小助理
 
-点下方按钮获取相关信息`;
+要源、看清单、学装法、赞助作者，都在下面这几个按钮里。
+点一下就行，不用打字。`;
 
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
@@ -99,38 +100,216 @@ async function groupChatId(env) {
   return GROUP_CHAT_FALLBACK;
 }
 
-/** 预览键盘：卡片清单变了，按钮自己跟着变 */
-function previewKeyboard() {
-  const items = GROUP_CARDS.map((card) => ({ text: card.label, callback_data: `g:${card.kind}` }));
-  const rows = [];
-  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
-  rows.push([{ text: '❤️ 点赞助（没私聊过）', callback_data: 'g:donate-cold' }]);
-  rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
-  return { inline_keyboard: rows };
+/**
+ * 后台键盘：一行一件事。
+ * 「暂停收件」两个方向共用一个位置，状态直接写在按钮上，不会点错。
+ */
+function adminKeyboard(paused = false) {
+  return {
+    inline_keyboard: [
+      [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
+      [{ text: '📜 运行记录', callback_data: 'a:run' }, { text: '👀 预览消息', callback_data: 'a:preview' }],
+      [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📌 重发群入口', callback_data: 'a:pin' }],
+      [{ text: paused ? '▶️ 恢复收件（现在暂停中）' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
+    ],
+  };
 }
 
-// 管理员私聊：四行按钮，能点就不打字
-const ADMIN_KEYBOARD = {
+const ADMIN_KEYBOARD = adminKeyboard(false);
+
+/** 运行记录：今天 / 昨天 / 上一轮 / GitHub 失败，都属"发生过什么" */
+const RUN_KEYBOARD = {
   inline_keyboard: [
-    [{ text: '📊 状态', callback_data: 'a:status' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
-    [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
-    [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
-      { text: '📦 文件说明', callback_data: 'a:install' }],
-    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📥 今日投稿', callback_data: 'a:feed' },
-      { text: '👀 消息预览', callback_data: 'a:preview' }],
+    [{ text: '📅 今天', callback_data: 'a:run' }, { text: '📅 昨天', callback_data: 'a:run_y' },
+      { text: '🧾 上一轮', callback_data: 'a:run_last' }],
     [{ text: '🔎 GitHub 失败', callback_data: 'a:ghfail' }],
-    [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
+    [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
   ],
 };
 
-// 管理员私聊的面板
-const PANEL_ADMIN = '🗂 插件源后台（仅你可见）';
+const PANEL_ADMIN = '🗂 插件源后台（只有你能看到）';
+
+/** 收件开关：暂停后群里投稿不再转发 GitHub，源保持不变 */
+async function intakePaused(env) {
+  if (!env.STATS) return false;
+  try { return (await env.STATS.get('meta:intake')) === 'paused'; } catch { return false; }
+}
+
+/** 面板首屏就把该知道的说完：源多大、收件开没开、上轮干了什么 */
+async function adminPanelText(env) {
+  const [index, state] = await Promise.all([fetchJson(INDEX_URL), stateJson(env, 'telegram')]);
+  const plugins = (index && index.plugins) || [];
+  const paused = await intakePaused(env);
+  const last = (state && state.last_run) || null;
+  const results = last && Array.isArray(last.results) ? last.results : [];
+  const moved = results.filter(([a]) => a === '更新' || a === '新增').length;
+  const lines = [
+    PANEL_ADMIN,
+    '',
+    plugins.length ? `源：${plugins.length} 个插件` : '源：清单没读到，点「🎵 插件清单」重试',
+    paused ? '收件：⏸ 已暂停，群里投稿不会转发（源不会变）' : '收件：正常，群里投稿会自动转发核对',
+  ];
+  if (last && last.at) {
+    const what = last.kind === 'sync' ? '巡检' : '收件';
+    lines.push(`上轮：${what} · ${jst(last.at)}（${agoText(last.at)}）· ${results.length} 条${moved ? `，更新 ${moved} 个` : '，没动文件'}`);
+  } else {
+    lines.push('上轮：还没跑过，等第一条投稿');
+  }
+  lines.push('', '点按钮就行，不用记指令。');
+  return lines.join('\n');
+}
+
+/** 群内入口卡被刷走了群友就找不到入口：一键重发 + 置顶 */
+async function repostGroupEntry(env) {
+  const groupId = await groupChatId(env);
+  if (!groupId) return '⚠️ 不知道群 id，先在群里发一次「菜单」再来。';
+  const sent = await sendMessage(env, groupId, HELP_GROUP, true, null, PANEL_KEYBOARD); // 静默发，别把 3800 人炸一遍
+  if (!sent) return '⚠️ 群里发不出去：先确认我还是群管理员，且没被禁言。';
+  const messageId = typeof sent === 'number' ? sent : 0;
+  const pinned = messageId ? await pinMessage(env, groupId, messageId) : false;
+  return pinned
+    ? '📌 入口卡已重发到群里并置顶。群友点「插件源」就能取。'
+    : '📌 入口卡已重发到群里，置顶没成功（可能缺「置顶消息」权限），手动置顶一下即可。';
+}
+
+async function pinMessage(env, chatId, messageId) {
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/pinChatMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId, disable_notification: true }),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
 
 const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
 
+/** 线上自检口：GET /__health_9c4f2b7e 只读，回报绑定状态和面板能不能生成，不往任何聊天里发东西 */
+const HEALTH_PATH = '/__health_9c4f2b7e';
+
+/**
+ * 出错必须说出来。
+ * 以前所有异常都只 console.error，线上没人看日志 —— 表现就是「机器人不回我了」，
+ * 而且完全查不出原因（这次就吃过一次：部署脚本把 TG_BOT_TOKEN 写成了空值）。
+ */
+let errorMarks = [];
+async function reportAdminError(env, where, error) {
+  const now = Date.now();
+  errorMarks = errorMarks.filter((stamp) => now - stamp < 60 * 1000);
+  if (errorMarks.length >= 3) return; // 一分钟最多三条，别把自己刷屏
+  errorMarks.push(now);
+  const detail = String((error && (error.message || error.stack)) || error || '未知错误').slice(0, 300);
+  try {
+    if (!env.TG_BOT_TOKEN || !env.ADMIN_CHAT_ID) return;
+    await sendMessage(env, String(env.ADMIN_CHAT_ID),
+      `⚠️ 我处理一条消息时出错了（${where}）\n\n${detail}\n\n这条不用你管，我记下来了。`);
+  } catch {
+    /* 连报错都发不出去就只能算了 */
+  }
+}
+
+
+/**
+ * 兜底通道：Telegram 解析不到 workers.dev 域名时（setWebhook 报
+ * "Failed to resolve host"），钩子就挂不上，消息一条都进不来。
+ * 这里反过来由我们去拉：定时器每轮 getUpdates 拿一次，谁都不依赖谁解析谁。
+ * 钩子一旦挂上（getWebhookInfo 的 url 非空）就立刻让位，两条通道不会重复处理。
+ */
+async function pollUpdates(env) {
+  if (!env.STATS || !env.TG_BOT_TOKEN) return;
+  const tg = async (method, payload) => {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    return response.json().catch(() => ({}));
+  };
+  const ALLOWED = ['message', 'channel_post', 'callback_query', 'chat_member'];
+
+  const info = await tg('getWebhookInfo').catch(() => ({}));
+  const hookUrl = ((info && info.result) || {}).url || '';
+  if (hookUrl) return; // 钩子活着，走钩子，不抢
+
+  let offset = Number((await env.STATS.get('meta:poll_offset')) || 0);
+  if (!offset) {
+    // 第一轮只认最新一条的 id：不把停机期间的历史消息一次性放出来吓人
+    const seed = await tg('getUpdates', { offset: -1, limit: 1, timeout: 0 });
+    const last = (((seed && seed.result) || [])[0]) || null;
+    if (last) await env.STATS.put('meta:poll_offset', String(last.update_id + 1));
+    return;
+  }
+
+  const pending = [];
+  const shim = { waitUntil: (promise) => { if (promise && promise.catch) pending.push(promise.catch(() => {})); } };
+  let handled = 0;
+
+  for (let round = 0; round < 3; round += 1) {
+    const res = await tg('getUpdates', { offset, limit: 50, timeout: 0, allowed_updates: ALLOWED });
+    if (!res || !res.ok) break;
+    const updates = res.result || [];
+    if (!updates.length) break;
+    for (const update of updates) {
+      offset = update.update_id + 1;
+      try {
+        await route(update, env, shim);
+        handled += 1;
+      } catch (error) {
+        console.error('拉取处理失败', error && error.stack ? error.stack : error);
+      }
+    }
+    await env.STATS.put('meta:poll_offset', String(offset));
+  }
+
+  if (pending.length) {
+    const done = await Promise.allSettled(pending);
+    if (done.some((d) => d.status === 'rejected')) console.error('拉取后台任务有失败');
+  }
+  if (handled) console.log('拉取', handled, '条');
+}
+
 export default {
   async fetch(request, env, ctx) {
-    if (request.method !== 'POST') return new Response('coda-bot ok');
+    const url = new URL(request.url);
+
+    if (request.method !== 'POST') {
+      if (url.pathname === HEALTH_PATH) {
+        const out = {
+          ok: true,
+          bindings: { kv: Boolean(env.STATS), ai: Boolean(env.AI), token: Boolean(env.TG_BOT_TOKEN), repo: Boolean(env.REPO) },
+          tokenLen: String(env.TG_BOT_TOKEN || '').length,
+        };
+        try {
+          const panel = await adminPanelText(env);
+          out.panelChars = panel.length;
+          out.panel = panel;
+        } catch (error) {
+          out.panelError = String((error && error.stack) || error);
+        }
+        try {
+          out.pollOffset = await env.STATS.get('meta:poll_offset');
+          out.cronAt = await env.STATS.get('meta:cron_at');
+          out.hookState = await env.STATS.get('meta:hook_state');
+        } catch (error) {
+          out.stateError = String(error);
+        }
+        out.donateLastError = donateLastError;
+        // 自测口：?donate=<WEBHOOK_SECRET> 真的发一次赞助图给管理员，把 Telegram 的原文回给你
+        if (url.searchParams.get('donate') && url.searchParams.get('donate') === env.WEBHOOK_SECRET) {
+          try {
+            const res = await uploadPhoto(env, String(env.ADMIN_CHAT_ID || ''), DONATE_IMAGE, DONATE_TEXT, null, PANEL_KEYBOARD);
+            out.donateTest = res;
+          } catch (error) {
+            out.donateTest = { ok: false, detail: String((error && error.stack) || error) };
+          }
+        }
+        return Response.json(out);
+      }
+      return new Response('coda-bot ok');
+    }
 
     const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
     if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) {
@@ -166,6 +345,7 @@ export default {
     }
     ctx.waitUntil(route(update, env, ctx).catch((error) => {
       console.error('处理失败', error && error.stack ? error.stack : error);
+      return reportAdminError(env, '消息分发', error);
     }));
     return new Response('ok');
   },
@@ -173,6 +353,7 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       await rescueWebhook(env);
+      await pollUpdates(env);
       await reportHeal(env);
       await syncCommandMenu(env);
       await recordFeedRun(env);
@@ -220,6 +401,7 @@ async function route(update, env, ctx) {
     }
   } catch (error) {
     console.error('处理失败', error && error.stack ? error.stack : error);
+    await reportAdminError(env, (message.chat || {}).type === 'private' ? '私聊' : '群消息', error);
   }
 }
 
@@ -255,7 +437,10 @@ async function handlePrivate(message, env) {
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
   if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
-    await sendMessage(env, chatId, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
+    // 面板 + 按钮一起发；万一按钮被 Telegram 拒了，退回纯文字也得让他看见东西
+    const panel = await adminPanelText(env);
+    const sentOk = await sendMessage(env, chatId, panel, false, null, adminKeyboard(await intakePaused(env)));
+    if (!sentOk) await sendMessage(env, chatId, `${panel}\n\n（按钮没发出去，先给你文字版：/status 看状态、/log 看记录）`);
   } else if (command === '/diag' || command === '/自检' || command === '自检') {
     await sendMessage(env, chatId, await diagText(env), false, null, DIAG_KEYBOARD);
   } else if (command === '/status') {
@@ -277,11 +462,16 @@ async function handlePrivate(message, env) {
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
-      ? '🔄 核对已开始，有新版我直接收进来，20~60 秒后把结果发你。'
-      : '⚠️ 没启动成功（令牌或工作流有问题），点「📊 状态」看一眼。');
+      ? '🔄 核对已提交，正在跑。\n有新版本或出错我会立刻发你；全都一样就不打扰了（想确认有没有跑，点「📜 运行记录」）。'
+      : '⚠️ 没启动成功（令牌或工作流有问题），点「🩺 自检」看一眼。');
+  } else if (command === '/welcome' || command === '/hello' || command === '重新欢迎我' || command === '欢迎我' || command === '再看欢迎卡') {
+    await sendMessage(env, chatId, welcomeText(), false, null, PANEL_KEYBOARD);
+  } else if (groupCommand(text) === 'donate') {
+    const sent = await sendDonate(env, chatId, null);
+    if (!sent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
   } else {
-    await sendMessage(env, chatId, '我是插件同步机器人，结果会主动发你。\n下面这些都能点。',
-      false, null, ADMIN_KEYBOARD);
+    // 不认识的私聊内容 → 就是开场白（关于/简介用的是同一份，别让人三处看到三种话）
+    await sendMessage(env, chatId, PRIVATE_HELLO, false, null, ADMIN_KEYBOARD);
   }
 }
 
@@ -414,8 +604,8 @@ async function diagText(env) {
 const DIAG_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🔄 再检一次', callback_data: 'a:diag' }],
-    [{ text: '🔧 重置 webhook', callback_data: 'a:fixhook' }],
-    [{ text: '🧹 重挂并清空积压', callback_data: 'a:fixhookdrop' }],
+    [{ text: '🔧 只重挂钩子（不动积压）', callback_data: 'a:fixhook' }],
+    [{ text: '🧹 重挂钩子并清空积压', callback_data: 'a:fixhookdrop' }],
     [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
   ],
 };
@@ -641,15 +831,9 @@ function prettyDetail(detail, names) {
   return cn ? `${cn}${text.slice(head[1].length)}` : text;
 }
 
-/** 投稿记录的两个快捷入口：今天、昨天 */
+/** 投稿记录与"运行记录"共用一套按钮：今天 / 昨天 / 上一轮 / GitHub 失败 */
 function feedKeyboard() {
-  return {
-    inline_keyboard: [[
-      { text: '📅 今天', callback_data: 'a:feed' },
-      { text: '📅 昨天', callback_data: 'a:feed_y' },
-      { text: '📜 看日志', callback_data: 'a:log' },
-    ]],
-  };
+  return RUN_KEYBOARD;
 }
 
 /** 人名的统一写法：名字 + @username */
@@ -903,6 +1087,7 @@ const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list
 const INSTALL_WORDS = ['装法', '安装', '怎么装', '怎么安装', '/install'];
 const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', '面板'];
 const DONATE_WORDS = ['赞助', '赞助coda', '赞助 Coda', '捐赠', '打赏'];
+const WELCOME_WORDS = ['/welcome', '/hello', '重新欢迎我', '欢迎我', '再看欢迎卡', '欢迎卡'];
 
 /** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
@@ -910,6 +1095,7 @@ function groupCommand(text) {
   const value = String(text || '')
     .trim()
     .replace(new RegExp(`^@${BOT_USERNAME}[,\\s]+`, 'i'), '')
+    .replace(new RegExp(`@${BOT_USERNAME}$`, 'i'), '') // 「/菜单@机器人」这种结尾点名的也认
     .trim();
   if (!value) return null;
   if (SOURCE_WORDS.includes(value)) return 'source';
@@ -917,12 +1103,35 @@ function groupCommand(text) {
   if (INSTALL_WORDS.includes(value)) return 'install';
   if (START_WORDS.includes(value)) return 'menu';
   if (DONATE_WORDS.includes(value)) return 'donate';
+  if (WELCOME_WORDS.includes(value)) return 'welcome';
   // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
-  if (head === '/source') return 'source';
-  if (head === '/plugins' || head === '/list') return 'plugins';
-  if (head === '/install') return 'install';
-  if (START_WORDS.map((w) => w.toLowerCase()).includes(head)) return 'menu';
+  const bare = head.replace(/^\//, '');   // 「/菜单」「/帮助」和「菜单」「帮助」一样处理
+  if (bare === 'source') return 'source';
+  if (bare === 'plugins' || bare === 'list') return 'plugins';
+  if (bare === 'install') return 'install';
+  if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'menu';
+  if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'donate';
+  if (WELCOME_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'welcome';
+
+  // 点名了（@机器人）或者写了斜杠命令，就当他是在问这件事：
+  // 「@机器人 怎么装插件」「/菜单 一下」这种不再因为多了几个字被无视
+  const raw = String(text || '');
+  const addressed = new RegExp(`@${BOT_USERNAME}`, 'i').test(raw) || value.startsWith('/');
+  if (addressed) {
+    const groups = [
+      ['source', SOURCE_WORDS], ['plugins', LIST_WORDS], ['install', INSTALL_WORDS],
+      ['menu', START_WORDS], ['donate', DONATE_WORDS], ['welcome', WELCOME_WORDS],
+    ];
+    const lower = value.toLowerCase();
+    for (const [kind, words] of groups) {
+      const hit = words.some((w) => {
+        const t = String(w).toLowerCase();
+        return lower.includes(t) || lower.includes(t.replace(/^\//, ''));
+      });
+      if (hit) return kind;
+    }
+  }
   return null;
 }
 
@@ -1063,9 +1272,12 @@ function previewListKeyboard() {
 
 /** 一个 kind 对应一张卡，群命令、按钮点击、私聊共用 */
 // 群友私聊机器人时看到的开场（后台预览与真实回复共用这一句）
-const PRIVATE_HELLO = `👋 我是 Coda 插件源机器人
+const PRIVATE_HELLO = `👋 欢迎使用 Coda 小助理机器人
 
-点下面的按钮看，或回群里发「菜单」也行。`;
+私聊或群里发「菜单」获取操作面板
+
+本机器人由（锅小洋）提供相关支持
+使用中有bug或者有更好的优化建议请联系反馈`;
 
 async function cardText(kind) {
   const card = GROUP_CARDS.find((c) => c.kind === kind);
@@ -1136,45 +1348,6 @@ async function handleCallback(cq, env) {
       return;
     }
 
-    // 群友卡预览：原样发一份进群，只有点的人看得见，等于群友视角
-    if (data.startsWith('g:')) {
-      // 「没私聊过机器人」那种人点赞助按钮时收到的那条 —— 原样复现，只有你能看见
-      if (data === 'g:donate-cold') {
-        const groupId = await groupChatId(env);
-        const ok = await sendEphemeral(env, groupId, userId, DONATE_FALLBACK, DONATE_KB);
-        await answerCallback(env, cq.id, ok ? '这就是没私聊过的人看到的' : '群里发不出去，先确认我还是群管理员');
-        return;
-      }
-      const card = GROUP_CARDS.find((c) => c.kind === data.slice(2));
-      if (card && card.kind === 'donate') {
-        const sent = await sendDonate(env, adminChat);
-        await answerCallback(env, cq.id, sent ? '已私发，这就是群友点按钮收到的' : '二维码没发出去，图床可能抽风');
-        return;
-      }
-      if (!card) {
-        await answerCallback(env, cq.id, '这张卡已经没了，回面板重开');
-        return;
-      }
-      const body = await card.build();
-
-      // 私聊类（群友私聊机器人看到的开场）：直接私发一份，形态和真实一致
-      if (card.scope === 'private') {
-        await sendMessage(env, adminChat, body, false, null, PANEL_KEYBOARD);
-        await answerCallback(env, cq.id, '已私发，这就是群友私聊看到的');
-        return;
-      }
-
-      const groupId = await groupChatId(env);
-      const sent = groupId && await sendEphemeral(env, groupId, userId, body, PANEL_KEYBOARD);
-      if (sent) {
-        await answerCallback(env, cq.id, '已发到群里，只有你能看见');
-      } else {
-        await sendMessage(env, adminChat, `${body}\n\n（群里发不出去，先私发你看）`, false, null, PANEL_KEYBOARD);
-        await answerCallback(env, cq.id, '群里发不出去，已私发');
-      }
-      return;
-    }
-
     await answerCallback(env, cq.id, null);
     if (data.startsWith('l:')) {
       const view = data.slice(2);
@@ -1213,56 +1386,93 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, null);
       return;
     }
-    else if (action === 'help') {
-      await sendMessage(env, adminChat, [
-        '🧪 群友面板测试',
-        '',
-        '点任意一个，就按群友真实的方式发一次：',
-        '· 群里的卡 → 发进群里，只有你能看见',
-        '· 私聊面板 → 直接私发给你',
-        '以后新增卡片会自动出现在这里。',
-      ].join('\n'), false, null, previewKeyboard());
-      return;
-    }
     else if (action === 'preview') {
       await sendMessage(env, adminChat, [
         '👀 消息预览',
         '',
-        '机器人会发的每一句话都在这儿。点一条，就按真实形态发一遍：',
-        '· 群里的 → 发进群里，只有你能看见',
-        '· 私聊的（含「私聊·」开头的）→ 直接私发给你，就是群友私聊时会收到的样子',
+        '机器人会发的每一句话都在这儿，点一条就按真实形态发一遍：',
+        '· 群里发的 → 发进群里，但只有你能看见',
+        '· 私聊·开头的 → 直接私发给你，就是群友私聊收到的样子',
         '· 双码图 → 直接发图',
       ].join('\n'), false, null, previewListKeyboard());
       return;
     }
-    else if (action === 'panel') body = PANEL_ADMIN;
-    else if (action === 'log') {
+    else if (action === 'pin') {
+      const report = await repostGroupEntry(env);
+      await sendMessage(env, adminChat, report, false, null, ADMIN_KEYBOARD);
+      await answerCallback(env, cq.id, report.startsWith('📌') ? '已重发到群里' : '没发出去');
+      return;
+    }
+    else if (action === 'pause' || action === 'resume') {
+      const toPause = action === 'pause';
+      let written = false;
+      try {
+        await env.STATS.put('meta:intake', toPause ? 'paused' : 'on', { expirationTtl: 60 * 60 * 24 * 30 });
+        written = (await env.STATS.get('meta:intake')) === (toPause ? 'paused' : 'on');
+      } catch { written = false; }
+      if (!written) {
+        // 免费额度用完时 KV 写不进去。别嘴上说「已暂停」实际照转，直接说实话
+        await sendMessage(env, adminChat, [
+          '⚠️ 这次没改成功',
+          '',
+          '原因是云端的 KV 写入额度今天用完了（免费版每天 1000 次，UTC 0 点复位，约等于北京时间 08:00）。',
+          toPause ? '所以收件还是正常状态，没暂停。' : '所以收件本来就是正常的，不用恢复。',
+          '',
+          '额度回来之后再点一次就好。',
+        ].join('\n'), false, null, adminKeyboard(await intakePaused(env)));
+        await answerCallback(env, cq.id, '额度用完，没改成');
+        return;
+      }
+      const text = toPause
+        ? ['⏸ 收件已暂停', '',
+          '现在群里有人发插件包，机器人只记一笔，不会转发 GitHub，源不会变。',
+          '恢复点面板最下面「▶️ 恢复收件」。',
+          '注意：暂停期间发来的包不会自动补，恢复后让对方重发一次。'].join('\n')
+        : ['▶️ 收件已恢复', '', '群里再有人投稿，会照常转发、核对、更新源。'].join('\n');
+      await sendMessage(env, adminChat, text, false, null, adminKeyboard(toPause));
+      await answerCallback(env, cq.id, toPause ? '已暂停收件' : '已恢复收件');
+      return;
+    }
+    else if (action === 'run' || action === 'run_y') {
+      for (const part of await feedText(env, action === 'run_y' ? '昨天' : '')) {
+        await sendMessage(env, adminChat, part, false, null, RUN_KEYBOARD);
+      }
+      return;
+    }
+    else if (action === 'run_last') {
       for (const part of await logText(env)) {
-        await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
+        await sendMessage(env, adminChat, part, false, null, RUN_KEYBOARD);
       }
       return;
-    } else if (action === 'feed_y') {
-      for (const part of await feedText(env, '昨天')) {
-        await sendMessage(env, adminChat, part, false, null, feedKeyboard());
-      }
+    }
+    else if (action === 'ghfail') {
+      await sendMessage(env, adminChat, await githubFailText(env), false, null, RUN_KEYBOARD);
+      await answerCallback(env, cq.id, null);
       return;
-    } else if (action === 'feed') {
-      for (const part of await feedText(env)) {
-        await sendMessage(env, adminChat, part, false, null, feedKeyboard());
-      }
+    }
+    else if (action === 'panel') {
+      await sendMessage(env, adminChat, await adminPanelText(env), false, null, adminKeyboard(await intakePaused(env)));
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'log' || action === 'feed_y' || action === 'feed') {
+      // 老消息上的按钮：统一并到「运行记录」，不再单独维护
+      const arg = action === 'log' ? 'last' : action === 'feed_y' ? '昨天' : '';
+      const parts = arg === 'last' ? await logText(env) : await feedText(env, arg);
+      for (const part of parts) await sendMessage(env, adminChat, part, false, null, RUN_KEYBOARD);
       return;
     } else if (action === 'sync') {
       const ok = await triggerSync(env);
       body = ok
         ? '🔄 核对已开始，有新版我直接收进来，20~60 秒后把结果发你。'
-        : '⚠️ 没启动成功（令牌或工作流有问题），点「状态」看一眼。';
+        : '⚠️ 没启动成功（GitHub 令牌或工作流有问题），点「🩺 自检」看一眼。';
     }
     if (!body) {
-      await sendMessage(env, adminChat, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
+      await sendMessage(env, adminChat, await adminPanelText(env), false, null, adminKeyboard(await intakePaused(env)));
       await answerCallback(env, cq.id, '这个按钮过期了，面板已重发');
       return;
     }
-    await sendMessage(env, adminChat, body, false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, adminChat, body, false, null, adminKeyboard(await intakePaused(env)));
     return;
   }
 
@@ -1542,6 +1752,27 @@ function looksLikeSubmission(message) {
 }
 
 async function forwardToGitHub(update, env) {
+  const origin = update.message || update.channel_post || {};
+
+  // 暂停收件：只记一笔进「今日投稿」，不碰 GitHub，源保持原样
+  if (await intakePaused(env)) {
+    await recordSubmission(env, origin);
+    if (!(await cached('intake-paused-alert'))) {
+      await remember('intake-paused-alert', 30 * 60);
+      if (env.ADMIN_CHAT_ID) {
+        const who = personName(origin.from || origin.sender_chat || {});
+        const file = (origin.document && origin.document.file_name) || '一条消息';
+        await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+          '⏸ 收件是暂停状态，有人投稿没转发',
+          '',
+          `${who} 在群里发了「${file}」，只记了一笔，源没有变。`,
+          '要收的话先点「▶️ 恢复收件」，再让他重发一次。',
+        ].join('\n'), false, null, adminKeyboard(true));
+      }
+    }
+    return false;
+  }
+
   const repo = env.REPO || 'GJY1026/coda-plugins';
   const response = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
     method: 'POST',
@@ -1554,7 +1785,6 @@ async function forwardToGitHub(update, env) {
     body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
   });
   if (response.ok) {
-    const origin = update.message || update.channel_post || {};
     await recordSubmission(env, origin);
   }
   if (!response.ok) {
@@ -1611,7 +1841,7 @@ async function fetchJson(url) {
 /** 一次性动作：把私聊指令菜单里已删除的 /stats 清掉（跑成功后落一个标记，不再重复） */
 async function syncCommandMenu(env) {
   if (!env.STATS || !env.TG_BOT_TOKEN) return;
-  const KEY = 'meta:cmd_menu_v2';
+  const KEY = 'meta:cmd_menu_v3';
   if (await env.STATS.get(KEY)) return;
 
   const call = async (payload) => {
@@ -1630,6 +1860,7 @@ async function syncCommandMenu(env) {
       { command: 'source', description: '插件源地址' },
       { command: 'plugins', description: '插件清单和版本' },
       { command: 'install', description: '文件后缀名对照' },
+      { command: 'welcome', description: '再看一遍欢迎卡' },
       { command: 'log', description: '同步日志（管理员）' },
     ],
   });
@@ -1640,10 +1871,23 @@ async function syncCommandMenu(env) {
       { command: 'plugins', description: '所有插件和版本', is_ephemeral: true },
       { command: 'install', description: '文件使用说明', is_ephemeral: true },
       { command: 'help', description: '再看一遍面板', is_ephemeral: true },
+      { command: 'welcome', description: '重新欢迎我（欢迎卡）', is_ephemeral: true },
     ],
   });
-  if (privateOk && groupOk) {
-    await env.STATS.put(KEY, String(Date.now()), { expirationTtl: 2592000 });
+  // 本群再单独设一份：all_group_chats 有时要过一阵才在客户端生效，直接点名这个群最稳
+  const GROUP_COMMANDS = [
+    { command: 'source', description: '插件源地址（只回你一人）', is_ephemeral: true },
+    { command: 'plugins', description: '所有插件和版本', is_ephemeral: true },
+    { command: 'install', description: '文件使用说明', is_ephemeral: true },
+    { command: 'help', description: '再看一遍面板', is_ephemeral: true },
+    { command: 'welcome', description: '重新欢迎我（欢迎卡）', is_ephemeral: true },
+  ];
+  let chatOk = false;
+  try {
+    chatOk = await call({ scope: { type: 'chat', chat_id: Number(await groupChatId(env)) }, commands: GROUP_COMMANDS });
+  } catch { chatOk = false; }
+  if (privateOk && groupOk && chatOk) {
+    try { await env.STATS.put(KEY, String(Date.now()), { expirationTtl: 2592000 }); } catch { /* 额度满就下一轮再同步，反正每次都幂等 */ }
   }
 }
 
@@ -1672,34 +1916,40 @@ async function githubFailText(env) {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'coda-bot',
   };
-  const lines = ['🔎 GitHub 收件自查'];
+  const lines = ['🔎 GitHub 收件自查', ''];
   try {
     const runsRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=8`, { headers });
     const runsJson = await runsRes.json().catch(() => ({}));
     if (runsRes.status !== 200) return `🔎 读不到运行记录（HTTP ${runsRes.status}），令牌可能没 actions 读权限。`;
     const runs = Array.isArray(runsJson.workflow_runs) ? runsJson.workflow_runs : [];
+    const failed = runs.find((run) => run.conclusion === 'failure');
+
+    lines.push(failed ? '结论：最近挂过一次，下面是明细。' : '结论：最近几轮都跑通了，不用管。');
+    lines.push('', '最近 5 轮：');
     for (const run of runs.slice(0, 5)) {
       const ok = run.conclusion === 'success';
       lines.push(`${ok ? '✅' : run.conclusion ? '❌' : '⏳'} ${shortTime(Date.parse(run.created_at) / 1000)} ${run.name} · ${run.event}`);
     }
-    const failed = runs.find((run) => run.conclusion === 'failure');
-    if (!failed) {
-      lines.push('', '最近没有失败。');
-      return lines.join('\n');
-    }
+    if (!failed) return lines.join('\n');
+
     lines.push('', `最近一次失败：${failed.name} ${String(failed.head_sha || '').slice(0, 7)}`);
     const jobsRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs/${failed.id}/jobs`, { headers });
     const jobsJson = await jobsRes.json().catch(() => ({}));
+    let where = '';
     for (const job of jobsJson.jobs || []) {
       const bad = (job.steps || []).filter((step) => step.conclusion === 'failure');
-      if (!bad.length) continue;
-      lines.push(`卡在：${bad.map((step) => step.name).join('、')}`);
+      if (bad.length) where = bad.map((step) => step.name).join('、');
     }
-    lines.push('', '失败邮件来自 GitHub 仓库通知，不是机器人发的；机器人只在连续失败时才私聊你。');
+    lines.push(where ? `卡在：${where}` : '卡在哪一步没读出来，点进去看原始日志。');
+    if (/重建清单并提交/.test(where)) {
+      lines.push('', '这一步只负责"把新版本写回仓库"。它红了通常代表这一轮没有新版本可提交，插件源本身没坏。');
+    }
+    lines.push('', '这封失败邮件是 GitHub 仓库通知发的，不是机器人发的。');
+    return lines.join('\n');
   } catch (error) {
     lines.push(`查不动：${error && error.message}`);
+    return lines.join('\n');
   }
-  return lines.join('\n');
 }
 
 /** 值守：定时看一眼钩子状态，卡住就自己重挂；状态只用一个键，省 KV 写入额度 */
@@ -1798,24 +2048,47 @@ function b64Bytes(b64) {
   return bytes;
 }
 
-/** 直接上传图片字节（multipart + attach://），不依赖外网图床 */
+/** 赞助图最近一次发送失败的原因（/diag 和健康口要看得见，不然只剩「图没了」这种玄学） */
+let donateLastError = '';
+
+/** 直接上传图片字节（multipart），不依赖外网图床。两种字段写法都试一遍再认输 */
 async function uploadPhoto(env, chatId, image, caption = '', replyTo = null, keyboard = null) {
-  const form = new FormData();
-  form.append('chat_id', String(chatId));
-  form.append('photo', 'attach://file');
-  if (caption) form.append('caption', caption);
-  if (replyTo) form.append('reply_to_message_id', String(replyTo));
-  if (keyboard) form.append('reply_markup', JSON.stringify(keyboard));
-  form.append('file', new Blob([b64Bytes(image.b64)], { type: 'image/png' }), image.name);
-  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendPhoto`, {
-    method: 'POST',
-    body: form,
-  });
-  if (!response.ok) {
-    console.error('uploadPhoto 失败', response.status, await response.text());
-    return false;
+  const blob = new Blob([b64Bytes(image.b64)], { type: 'image/png' });
+  const build = (attach) => {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    if (attach) {
+      // 写法 B：photo 指向 attach://file，真正的字节放在 file 字段
+      form.append('photo', 'attach://file');
+      form.append('file', blob, image.name);
+    } else {
+      // 写法 A：photo 字段本身就是文件（Telegram 文档里的标准 multipart）
+      form.append('photo', blob, image.name);
+    }
+    if (caption) form.append('caption', caption);
+    if (replyTo) form.append('reply_to_message_id', String(replyTo));
+    if (keyboard) form.append('reply_markup', JSON.stringify(keyboard));
+    return form;
+  };
+  const attempts = [];
+  for (const attach of [false, true]) {
+    let response = null;
+    try {
+      response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendPhoto`, {
+        method: 'POST',
+        body: build(attach),
+      });
+    } catch (error) {
+      attempts.push(`写法${attach ? 'B' : 'A'} 抛错：${(error && error.message) || error}`);
+      continue;
+    }
+    const text = await response.text().catch(() => '');
+    if (response.ok) return { ok: true, mode: attach ? 'attach' : 'blob' };
+    attempts.push(`写法${attach ? 'B' : 'A'} HTTP ${response.status}：${text.slice(0, 180)}`);
+    console.error('uploadPhoto 失败', attach ? 'B' : 'A', response.status, text.slice(0, 300));
   }
-  return true;
+  donateLastError = attempts.join(' ｜ ');
+  return { ok: false, detail: donateLastError };
 }
 
 /** 发图片（外部地址版，留作兜底） */
@@ -1836,9 +2109,20 @@ async function sendPhoto(env, chatId, photo, caption = '', replyTo = null, keybo
   return true;
 }
 
-/** 赞助卡：一张图里左右两个码，一次上传、一条消息，群里也直接发 */
+/** 赞助卡：一张图里左右两个码，一次上传、一条消息，群里也直接发
+ *  兜底顺序：① 内嵌字节自己上传 → ② 让 Telegram 去图床抓（两套图床）→ ③ 返回 false 由调用方给文字卡 */
 async function sendDonate(env, chatId, replyTo = null) {
-  return uploadPhoto(env, chatId, DONATE_IMAGE, DONATE_TEXT, replyTo, PANEL_KEYBOARD);
+  const uploaded = await uploadPhoto(env, chatId, DONATE_IMAGE, DONATE_TEXT, replyTo, PANEL_KEYBOARD);
+  if (uploaded.ok) return true;
+  for (const pair of DONATE_PAIRS) {
+    const [wechat, alipay] = pair;
+    const first = await sendPhoto(env, chatId, wechat, DONATE_TEXT, replyTo, PANEL_KEYBOARD);
+    if (!first) continue;
+    await sendPhoto(env, chatId, alipay, '支付宝收款码（上面那张是微信）', null, null);
+    donateLastError = `内嵌图失败，已用图床兜底 ${wechat.startsWith('https://cdn') ? 'jsDelivr' : 'GitHub'}（${uploaded.detail}）`;
+    return true;
+  }
+  return false;
 }
 
 async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null) {
