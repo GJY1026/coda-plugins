@@ -116,7 +116,8 @@ const ADMIN_KEYBOARD = {
     [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
     [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
       { text: '📦 文件说明', callback_data: 'a:install' }],
-    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '👀 消息预览', callback_data: 'a:preview' }],
+    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📥 今日投稿', callback_data: 'a:feed' },
+      { text: '👀 消息预览', callback_data: 'a:preview' }],
     [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
   ],
 };
@@ -173,6 +174,7 @@ export default {
       await rescueWebhook(env);
       await reportHeal(env);
       await syncCommandMenu(env);
+      await recordFeedRun(env);
     })());
   },
 };
@@ -268,6 +270,9 @@ async function handlePrivate(message, env) {
     const arg = text.replace(/^\/?log(@\w+)?/i, '').replace(/^日志/, '').trim();
     const parts = await logText(env, arg);
     for (const part of parts) await sendMessage(env, chatId, part, false, null, LOG_KEYBOARD);
+  } else if (command === '/feed' || command === '投稿' || command === '今日投稿' || command === '投稿记录') {
+    const feedArg = text.replace(/^\/(feed|投稿)(@\w+)?/i, '').replace(/^(今日投稿|投稿记录|今日|投稿)/, '').trim();
+    for (const part of await feedText(env, feedArg)) await sendMessage(env, chatId, part, false, null, feedKeyboard());
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
@@ -611,6 +616,104 @@ function prettyDetail(detail, names) {
   if (!head) return text;
   const cn = names[head[1].toLowerCase()];
   return cn ? `${cn}${text.slice(head[1].length)}` : text;
+}
+
+/** 投稿记录的两个快捷入口：今天、昨天 */
+function feedKeyboard() {
+  return {
+    inline_keyboard: [[
+      { text: '📅 今天', callback_data: 'a:feed' },
+      { text: '📅 昨天', callback_data: 'a:feed_y' },
+      { text: '📜 看日志', callback_data: 'a:log' },
+    ]],
+  };
+}
+
+/** 北京时间自然日，YYYY-MM-DD */
+function dayKeyOf(seconds) {
+  const date = new Date(Number(seconds) * 1000 + 8 * 3600 * 1000);
+  return date.toISOString().slice(0, 10);
+}
+
+function shortTime(seconds) {
+  const date = new Date(Number(seconds) * 1000 + 8 * 3600 * 1000);
+  return `${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * 把每一轮收件/巡检的结果按天记下来（feed:<北京日>），动作记录只落一次。
+ * 一天几轮就是几次读+两次写，量很小；配额满时静默跳过，不影响收件。
+ */
+async function recordFeedRun(env) {
+  if (!env.STATS) return;
+  let state = null;
+  try { state = await stateJson(env, 'telegram'); } catch { return; }
+  const last = (state && state.last_run) || null;
+  if (!last || !last.at) return;
+
+  const seenRaw = await env.STATS.get('meta:feed_seen').catch(() => null);
+  if (Number(last.at) <= Number(seenRaw || 0)) return;
+
+  const day = dayKeyOf(last.at);
+  const key = `feed:${day}`;
+  let feed = {};
+  try { feed = JSON.parse((await env.STATS.get(key)) || '{}') || {}; } catch { /* 坏了就重建 */ }
+  const runs = Array.isArray(feed.runs) ? feed.runs : [];
+  if (runs.some((run) => Number(run.at) === Number(last.at))) {
+    try { await env.STATS.put('meta:feed_seen', String(last.at), { expirationTtl: 60 * 60 * 24 * 60 }); } catch { /* 配额满 */ }
+    return;
+  }
+  runs.unshift({ at: Number(last.at), kind: last.kind || 'ingest', results: (last.results || []).slice(0, 40) });
+  try {
+    await env.STATS.put(key, JSON.stringify({ runs: runs.slice(0, 60) }), { expirationTtl: 60 * 60 * 24 * 35 });
+    await env.STATS.put('meta:feed_seen', String(last.at), { expirationTtl: 60 * 60 * 24 * 60 });
+  } catch (error) {
+    console.error('写投稿记录失败', error && error.message);
+  }
+}
+
+/** 一天的投稿：一次投稿一行，说明动了什么；点「逐条明细」看每一包的原文 */
+async function feedText(env, arg) {
+  const raw = String(arg || '').trim();
+  let stamp = Date.now() / 1000;
+  if (raw === '昨天' || raw === 'yesterday') stamp -= 86400;
+  else if (raw === '前天') stamp -= 172800;
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) stamp = Date.parse(`${raw}T12:00:00+08:00`) / 1000;
+  const day = dayKeyOf(stamp);
+  const names = await pluginNames();
+
+  let feed = {};
+  if (env.STATS) {
+    try { feed = JSON.parse((await env.STATS.get(`feed:${day}`)) || '{}') || {}; } catch { /* 没记录 */ }
+  }
+  const runs = (Array.isArray(feed.runs) ? feed.runs : [])
+    .filter((run) => run && run.at)
+    .sort((a, b) => b.at - a.at);
+
+  if (!runs.length) {
+    return [`📥 ${day} 没有投稿记录。\n\n（记录从今天开始按天存，只留 35 天；想看某天发「投稿 12-15」）`];
+  }
+
+  const all = runs.flatMap((run) => (run.results || []));
+  const count = (action) => all.filter(([a]) => a === action).length;
+  const lines = [`📥 ${day} · ${runs.length} 轮投稿 · ${all.length} 个包`];
+  const parts = ['更新', '新增', '失败', '拒绝', '跳过', '最新']
+    .map((a) => [a, count(a)])
+    .filter(([a, n]) => n > 0)
+    .map(([a, n]) => `${ICON[a] || '•'} ${a} ${n}`);
+  if (parts.length) lines.push(parts.join(' · '));
+
+  for (const run of runs) {
+    const items = (run.results || []).map(([a, d]) => [a, prettyDetail(d, names)]);
+    const moved = items.filter(([a]) => ['更新', '新增', '失败', '拒绝', '日志'].includes(a));
+    const skips = items.length - moved.length;
+    const head = `${shortTime(run.at)} ${run.kind === 'sync' ? '巡检' : '投稿'} · ${items.length} 条`;
+    const tail = moved.length
+      ? moved.map(([a, d]) => `${ICON[a] || '•'} ${d}`).join('\n')
+      : (skips ? '全部同版本，没动' : '空');
+    lines.push('', head, tail);
+  }
+  return [splitText(lines.join('\n')).join('\n')];
 }
 
 async function logText(env, arg) {
@@ -1016,6 +1119,16 @@ async function handleCallback(cq, env) {
     else if (action === 'log') {
       for (const part of await logText(env)) {
         await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
+      }
+      return;
+    } else if (action === 'feed_y') {
+      for (const part of await feedText(env, '昨天')) {
+        await sendMessage(env, adminChat, part, false, null, feedKeyboard());
+      }
+      return;
+    } else if (action === 'feed') {
+      for (const part of await feedText(env)) {
+        await sendMessage(env, adminChat, part, false, null, feedKeyboard());
       }
       return;
     } else if (action === 'sync') {
