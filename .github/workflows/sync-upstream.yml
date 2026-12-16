@@ -1,7 +1,7 @@
 name: sync-upstream-plugins
 
 # 定期拉取上游新版：一是下面 UPSTREAMS 里登记的 update.json，
-# 二是群里发过 index.json 链接、被记进 state/sources.json 的那些插件源
+# 二是群里发过 index.json / .codaplugin 直链、被记进 state/sources.json 的那些来源
 on:
   schedule:
     # 每 6 小时检查一次（UTC 时间）
@@ -40,9 +40,26 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add index.json plugins updates state
           git commit -m "自动同步上游插件 $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git fetch origin main
+          git rebase origin/main
           git push
 
       # 推送后 purge-jsdelivr 工作流会自动清缓存；这里再单独清一次清单，双保险
       - name: 清理 jsdelivr 清单缓存
         if: steps.build.outputs.changed == 'true'
         run: curl -fsS "https://purge.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json" || true
+
+      # 巡检结果推到私聊：有新版本/报错才发；UTC 0 点那轮补一条「今天一切正常」的日报
+      - name: 推送本轮日志
+        if: success()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+        run: python3 tools/notify.py
+
+      - name: 失败时也报一声
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+        run: python3 tools/notify.py --fail
