@@ -606,9 +606,13 @@ async function handleGroupCommand(message, env, ctx) {
     if (chat.id && env.STATS) {
       try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
     }
-    // 不用私发了：直接发在群里，谁都能扫，一条消息搞定
-    const sent = await sendDonate(env, chat.id, message.message_id || null);
-    if (!sent) await sendMessage(env, chat.id, DONATE_TEXT, false, message.message_id || null, PANEL_KEYBOARD);
+    // 先私发给他本人；私发不进去再只对他本人说一句怎么开通
+    const sent = await sendDonate(env, String(userId), null);
+    if (sent) {
+      await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
+    } else {
+      await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, PANEL_KEYBOARD);
+    }
     if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
@@ -826,12 +830,24 @@ async function handleCallback(cq, env) {
 
   const body = await cardText(kind);
 
-  // 赞助卡是图片：不管在哪点，都直接把双码图发在当前位置（群里也公开，谁都能扫）
+  // 赞助卡是图片：私聊发给他本人（群里发图必然公开，没有「仅他可见的图」这种东西）
   if (kind === 'donate') {
     const replyTo = cq.message && cq.message.message_id ? cq.message.message_id : null;
-    const sent = await sendDonate(env, String(chat.id), replyTo);
-    if (!sent) await sendMessage(env, String(chat.id), DONATE_TEXT, false, replyTo, PANEL_KEYBOARD);
-    await answerCallback(env, cq.id, sent ? null : '发图失败，先看文字说明');
+    if (chat.type === 'private') {
+      const sent = await sendDonate(env, String(chat.id), null);
+      if (!sent) await sendMessage(env, String(chat.id), DONATE_TEXT, false, null, PANEL_KEYBOARD);
+      await answerCallback(env, cq.id, sent ? null : '发图失败，先看文字说明');
+      return;
+    }
+    const sentPrivate = await sendDonate(env, String(userId), null);
+    if (sentPrivate) {
+      await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
+      await answerCallback(env, cq.id, '已私发');
+      return;
+    }
+    // 没跟机器人私聊过，图发不进去：句子只给他一个人看，图只能公开（不然谁都拿不到码）
+    await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, PANEL_KEYBOARD);
+    await answerCallback(env, cq.id, '先点我头像发个「菜单」，就能私发给你');
     return;
   }
 
