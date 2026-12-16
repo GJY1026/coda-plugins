@@ -83,10 +83,10 @@ jobs:
           echo "三次都推不上去"
           exit 1
 
-      - name: 清理 jsdelivr 缓存
-        run: |
-          curl -fsS "https://purge.jsdelivr.net/gh/GJY1026/coda-plugins@main/" || true
-          curl -fsS "https://purge.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json" || true
+      # jsDelivr 的 purge 打不穿它对 @main 的 12 小时缓存，清单会跟包错配（sha 校验失败），
+      # 所以群里的「国内镜像」已经换成 Worker 自建镜像（/index.json，缓存 5 分钟），这里不用再清。
+      - name: 预热自建镜像
+        run: curl -fsS "https://coda-plugins-bot.2849846457.workers.dev/index.json" -o /dev/null || true
 
       - name: 推送本轮日志
         if: success()
