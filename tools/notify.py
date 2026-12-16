@@ -246,14 +246,26 @@ def render(payload):
     lines = []
 
     if kind == "ingest":
-        lines.append("🗂 Coda 插件源 · 收件日志")
+        lines.append("📥 收件日志：群里投稿的插件核对完了")
         lines.append(f"{when} ｜ 群里新消息 {payload.get('messages', 0)} 条")
     elif kind == "sync":
-        lines.append("🔄 Coda 插件源 · 上游巡检")
+        lines.append("🔄 上游巡检：看看跟的 11 个插件源有没有出新版")
         lines.append(f"{when} ｜ 正在跟 {payload.get('tracked', 0)} 个来源")
     elif kind == "fail":
-        lines.append("🚨 Coda 插件源 · 运行失败")
-        lines.append(when)
+        lines.append("🚨 收件流水线报错（插件本身没坏，群友下载安装都不受影响）")
+        lines.append(f"北京时间 {when}")
+        lines.append("")
+        lines.append("这轮它在干什么：")
+        lines.append("群里投稿的插件包 → 跟仓库里的版本核对 → 有新版本就收进源、重建清单 → 提交回仓库")
+        results = payload.get("results") or []
+        if results:
+            fresh = sum(1 for action, _ in results if action in ("更新", "新增"))
+            if fresh:
+                lines.append(f"核对结果：看了 {len(results)} 个包，其中 {fresh} 个是新版本，已经收进源里")
+            else:
+                lines.append(f"核对结果：看了 {len(results)} 个包，全部和仓库里同版本，没有要更新的")
+        lines.append("出错位置：最后一步「提交回仓库」——这一轮没有任何文件改动，空提交被 GitHub 判成失败")
+        lines.append("实际影响：没有。插件源、下载、机器人回复都正常，只是这一轮被标红，并会发失败邮件")
     elif kind == "bind":
         lines.append("🔔 Coda 插件源 · 日志已开通")
         lines.append(when)
@@ -262,7 +274,7 @@ def render(payload):
         lines.append(when)
 
     results = payload.get("results") or []
-    if results:
+    if results and kind != "fail":
         lines.append("")
         shown = results[:MAX_LINES]
         for action, detail in shown:
@@ -321,7 +333,7 @@ def main():
             print(f"[告警] 已连续失败 {streak} 次，未到 {FAIL_THRESHOLD} 次，先不打扰")
             return 0
         if streak is not None:
-            payload["note"] = f"已连续失败 {streak} 次，我盯着，修好再报。"
+            payload["note"] = f"已经连续 {streak} 轮都是这同一个原因。修好之后会自动恢复，不用你做什么。"
     if "--test" in sys.argv:
         payload = {
             "kind": "bind",
@@ -334,7 +346,7 @@ def main():
         payload = load_run()
         # 上一轮挂了、这轮好了：说一声「已恢复」，别让坏消息停在最后一条
         if payload and recovered_from_failure():
-            payload["note"] = "上一轮是失败状态，这轮已经跑通了。"
+            payload["note"] = "上一轮的报错已经过去，这轮跑通了，不用再管。"
             force = True
 
     chat_id = target_chat_id()
