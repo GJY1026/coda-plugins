@@ -685,9 +685,7 @@ async function handleGroupCommand(message, env, ctx) {
 
   // 赞助：图不能走 ephemeral，先私发两张码；私发不出去再给一条带说明的文字卡
   if (kind === 'donate') {
-    if (chat.id && env.STATS) {
-      try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
-    }
+    await rememberGroup(env, chat.id);
     // 先私发给他本人；私发不进去再只对他本人说一句怎么开通
     const sent = await sendDonate(env, String(userId), null);
     if (sent) {
@@ -699,9 +697,7 @@ async function handleGroupCommand(message, env, ctx) {
     return;
   }
   // 顺手记下群 id：ephemeral 的按钮回调可能不带 message，兜底要用
-  if (chat.id && env.STATS) {
-    try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
-  }
+  await rememberGroup(env, chat.id);
   // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
   // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
   const removable = Boolean(message.message_id);
@@ -1373,6 +1369,19 @@ async function syncCommandMenu(env) {
   if (privateOk && groupOk) {
     await env.STATS.put(KEY, String(Date.now()), { expirationTtl: 2592000 });
   }
+}
+
+/** 群 chat_id 缓存：同一群 6 小时内只落盘一次，别让群里的每条消息都消耗一次 KV 写 */
+let GROUP_CACHE = { id: '', at: 0 };
+async function rememberGroup(env, chatId) {
+  if (!chatId || !env.STATS) return;
+  const id = String(chatId);
+  const now = Date.now();
+  if (GROUP_CACHE.id === id && now - GROUP_CACHE.at < 6 * 60 * 60 * 1000) return;
+  GROUP_CACHE = { id, at: now };
+  try {
+    await env.STATS.put('meta:group', id, { expirationTtl: 60 * 60 * 24 * 30 });
+  } catch { /* 记不住就算了，回调里还有兜底 */ }
 }
 
 /** 值守：定时看一眼钩子状态，卡住就自己重挂；状态只用一个键，省 KV 写入额度 */
