@@ -114,7 +114,6 @@ const ADMIN_KEYBOARD = {
   inline_keyboard: [
     [{ text: '📊 状态', callback_data: 'a:status' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
     [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
-    [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '👥 进群记录', callback_data: 'a:joins' }],
     [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
       { text: '📦 文件说明', callback_data: 'a:install' }],
     [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '👀 消息预览', callback_data: 'a:preview' }],
@@ -122,14 +121,8 @@ const ADMIN_KEYBOARD = {
   ],
 };
 
-// 管理员私聊的面板：运维四件套 + 统计
+// 管理员私聊的面板
 const PANEL_ADMIN = '🗂 插件源后台（仅你可见）';
-
-// ---------------- 机器人的脸 ----------------
-// 名字和头像都靠 Bot API 自己改，不用去 BotFather 手点
-const BOT_DISPLAY_NAME = 'Coda小助理';
-// Coda 官方 app 图标（docs/assets/icon.png）转成 640×640 的 JPEG，Telegram 头像只收 JPG
-const BOT_ICON_JPG_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAQDAwMDAgQDAwMEBAQFBgoGBgUFBgwICQcKDgwPDg4MDQ0PERYTDxAVEQ0NExoTFRcYGRkZDxIbHRsYHRYYGRj/2wBDAQQEBAYFBgsGBgsYEA0QGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBj/wAARCAKAAoADASIAAhEBAxEB/8QAHQABAAMAAwEBAQAAAAAAAAAAAAEHCAQGCQUCA//EAEkQAQABAwEEBAgMBQMCBQUAAAABAgMEBQYHCBESITGzNzhBUXJ1gaETFEJhcXSCkZKxssIiMlJiohUjMyjBFyRDY3NTVZPR8P/EABwBAQACAwEBAQAAAAAAAAAAAAAGBwEFCAIEA//EAD8RAQABAgMEBgYIBgICAwAAAAABAgMEBREGNXGxByExYXLBEkFRgZGhEyIyNIKy0fAkM0JSYuEUIyWikuLx/9oADAMBAAIRAxEAPwDfwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjnHnhIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc3w9Z2y2T2eoqq1zaTStP6Mc5pycqiir7pnm927VdyfRoiZnueK7lNEelVOkPuCoNa4mN0ukTNNjW8nVbkfJ0/Frrj8VXRp+6Vd61xiYtMVUbPbFX7k/Ju6hlRR/hRE/qb3DbLZrifsWJjj9Xno1d/PsBY+1dj3dfLVqMYZ1rik3p6pNVODkaZo9ueqIxMWK6oj0rk1ffyhXus7xdvNouca1thrOXRPbbqyqqaPwUzFPuSHC9HeOudd65TT8Znyj5tLf2zwlH8qiavl+/g9CtZ222Q2eoqq1vafScCaY59DIyqKavZTz5z9yvNZ4mt0+k9KnG1bL1a5HycDFqqj8VfRp+6WEp66pqnrqmeczPaJFhejnB0dd+7VVw0iPOfm01/bXE1dVq3FPHWf05NV6xxh2IiqjQNibtf8ATdz8uKf8KKZ/U6Jq3FVvPz6qowP9H0qmez4vi/CVR7bkzHuUeJBh9kspsfZsRPHWeczDTXto8xvdt2Y4aRyWFe35b2r+TN+rbnU6aufPo2+hRT+GKeSzd2vFLr+FrFjTd4c29Q065VFE6jatRbvY/Pq6VUU9VdMeXqifL19jOKYfTi9ncuxVqbVdmmI9sRETHCYfPh86xuHuRcpuzPGZmJ46vUmzetZONbyLFyi7auUxXRXRPOKqZjnExPliYftT/DRtDf17cJhWMq5Ny7peRc0/pVTzmaKeVVH3U1xHsXA5/wAxwdWCxVzDVTrNMzH+/euLBYmMVYov0/1REgD430gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc3yNX2q2a0C3VXrm0GmadFMc5+N5VFr3TL3RbquT6NEaz3PNVdNEa1TpD64qTWeJTdHo/Spo2huancj5Gn41d3/ACmIp96u9a4xtLo6VGz2xmZkf03M/Jpsx+GiKp97d4XZfNcT9ixV7/q89Gsv55gLH27se7r5atPnNhzWuKzehqU1U6d/pGj0T1R8Wxvha4+1cmqOfsV3rO8/eJtD0o1fbPWciirttU5NVuj8NHKPckWF6O8fc671dNEe+Z/T5tNf2xwlHVbpmr5fv4PQ7WNrtltnqKqtc2i0vTujHOYysqi3P3TPNXetcS26TSJmm1r17VLkfI0/Gruf5TEU+9gqZmuua65mqqeuaquuZ9okOG6OcHR137tVXDSP15tNf20xFX8q3FPHWf0ax1rjFwKYqo2e2Lyb0/Ju6hk0249tNEVfmrzWuKjejqc1U4FzStHonqj4ri9OqI9K5NXX7FIp5JDhtkspw/XTYiZ/y1q56x8mlv7RZhe7bsxw6uTtWtbyt4G0PONZ2x1nJoq7bXxqqij8FPKPc6tMzVXNVXXVM85meufvBvbNi3Zj0bVMUx3Rpyai5euXZ9K5VMz3yJE8n7Q/LVCQZYASAJ5J5DGoJBhsbhFmf/CvWo8n+qz3VDQjPXCL4LNa9az3VDQrnraze+I4+ULm2d3dZ4eYAjzdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKk3k8Quw+7zKu6XFdzWtZt9VeDhVRytT5rlyeqifm65+Z9eCwGIx1z6HDUTVV3efs978MTirWGo+kvVRTHets5sQ6/wAWu8fUrlVOiYek6JZn+WaLU5FyPpqr/h/xVtrW9reXtDFVOq7bazct1dtq1kTYon7NvowmmF6O8wudd6umiPfM/Lq+aN39r8JR1W6Zq+Ufr8nolq202zmg2pua3r2m6dTEc5nLyaLX6phXetcSW6LRulTG0s6lcj/09Ox673P7XKKfewDcruXrs3b1dVyue2uuelM+2etCRYXo3wlHXiL1VXCIp/Vpr+2V+r+VbiOPX+jXWtcY+jWunRs9sZnZU/JuZ2RRYj8NMVT71da1xYbztR6VOmW9H0eieqJsY03q49tyZj3KKTySHDbIZTh+umzEz/lrPynq+TT39oswvdtzTh1cut3DWt6u8jaGKqdW211m9RV22reRNmj8NHRh1Guqu5cm5cqmuue2qqecz7ZREJ5N/Zw9qxHo2qIpjujTk1F2/cuzrcqmZ751O1ImIfq/HU5CQYASw8iRLAhIlnRjUAZYBIByTECR5EgAJOQNi8Ivgs1r1rPdUNCM98I3gs1r1rPdUNCOetrN74jj5QubZ3d1nh5gCPN0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApHiS3p5WwOwljR9CyZs63rHSt271E/xY1mnl07keaqecU0z5Ocz5GFKqqq66q66pqqqnnNUzzmZ88rp4p9Wu6jxDZWHXXM29Ow7GNbjn1Rzp+En31+5Sq/9jstt4LLLdVMfWuRFUzx7PhHmqfaPG14nG10zPVTOkRw7fmJ5HJKUtCA/UQCOSYhPJLDyAnkwxqckgPOokS8sAJAOSR6Y1ABgSJGDkkSMISACRIxqADDYvCN4LNa9az3VDQbPnCP4LNa9az3VDQbnraze+I4+ULo2d3bZ4eYAjzdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABPZIT2SDz34iuc8Su03P+uz3NCruS0uInxlNpvTs9zQq50pkm7sP4KfywpfM/vl7xVc5EkQmIbN8GpEJ5HJLDAnkRCR5ASxqxqcgSwwQkOTMMCQZYASCEp5J5DGqOSRIwAkA5JBjUBIwhJySMath8I/gt1r1rPdUNBs+cI/gt1r1rPdUNBuetrN74jj5QunZ3dtnh5yAI83QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAT2SE9kg8+OInxlNpvTs9zQq/ktHiIj/qU2m9Oz3NCsHSeSbuw/gp/LCls0n+MveKrnJySJiGza/VCeSQYASw8iRLAhIlljUAZYBIAnkRCRgSAwAmAEgPIJAE8hIxqhMJGWGwuEjwW6160nuqGgmfeEjwW6160nuqGgnPW1m98Rx8oXTs5u2zw85AEdbsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJ7JCeyQefXEP4ym03p2e5oVgtDiHj/qT2m9Oz3NCsOTpLJN3YfwU/lhSmaT/ABl7xVc5OSQbRr9RIl5YQkSByEj0xqADAnkJ5DGokSMISACRIxqhIchgSmmma64ooiaqpnlFMdcz7HatG3Z7wNoOjVpGx2sZFFXZdnGqt0fir5R735XsRasR6V2qKY7505v1tWbl2fRt0zM90auqJXZo3C3vN1KaatQjStIonrn4zk/CVR9m3E9ftd+0vhBw6bcVa3trkXK/LRhYlNER9quZ/JocTtblOH6qr8TPdrPKJhtrGzeZXvs2pjjpHNlZLUm0nCPZt6TdvbKbUZF3MopmaMfUbdPRuz5unRy6M/PMTDMedhZem6nkadn49ePlY1yqzes1xyqorpnlMT9Ew+7Ks8wWaRM4WvXTtjriY90vkzDKcVl8xGIp017J7YccEts1urYPCT4LtZ9aT3VDQTPvCT4LtZ9aT3VDQTnraze+I4+ULp2c3bZ4ecgCOt2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE9khPZIPPziH8ZLaX/wCSz3NCsFn8Q/jI7S//ACWe5oVi6SySf/HYfwU/lhSWaT/GXvFVzlCRLZPgOQkZYEgywAkEJH6iBjVHJKaY51RTHXVM8oiO2XZtG3d7d7QxFWjbIazl0Vdl2nFqpo/HVER735Xb9uzHpXaopjvnTm927Ny7Po0UzM9zrIunRuF3ejqc0VZ2PpmkUT2zl5UV1RHo24q/OFhaLwf4tNNNe0O2d65PltYGLFEfjrmf0tDidrcpw/2r8TPdrVy1ht7GzmY3vs2pjj1c2VYjn2JppmqqKKf4qp6opjrmfY3Zo3DVun0no1XtFydUuR8rPyq64/DT0afcsHR9j9lNn7dNOibN6Vp/KOXSxsWiiqfpmI5yj2K6RsHR1WLVVXHSI85+TdWNicTV/NuRTw1n9Hn1ou7bb7aHlOj7H6zk0T2Xfi1VFv8AHVyp96wtG4XN5+pTTVn29K0i3PXPxrK+Eqj7NuKvzht7kI9iukTH3Oqzbpp+Mz5R8m5w+xWDo67tdVXyj9+9mPRuEDBpimvaDbLJuz8q1gY1NuPxVzV+Sw9G4bt0+kTFV3Qr2p3I+XqGTXcj8MTFPuWyI7itqc1xP279UcPq8tG6w+QZfY+xZj39fPV8fSNk9mNAt00aJs9pmn8o5c8bGotz98Rzl9jkDR3LldyfSrmZnvbWiimiPRpjSAB4exhbiS02xp/EHqddiiKIy7FjJqiP6po6Mz7ejzbpYk4ofD3c9XY/7k66PapjM5iPXRPOER20picviZ9VUcpUunkJXcqdr/hJ8F2tetJ7qhoJn7hJ8F2tetJ7qhoFzztZvfEcfKF17Obts8POQBHW7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACeyQnskHn7xDeMjtL6dnuaFYrP4hvGR2l9Oz3NCseTpHJN34fwU/lhSWaffL3iq5yhI/VFFdy5TbopmquqeVNNMc5mZ7IiG0a9AtnZbhy3obT2LeTVpNnRsa5103dVufBVTHn+DiJr++IWdo3B5H8Ne0O2sz/Va0/F5f51z+1oMXtTlWEmabl+NY9UfW5atxhsgzDERE0Wp07+rmywmI51RT5Z7I8rdWjcMW6jSujVlaZnatXEfzZ+XVMT9mjox7lh6NsLsbs9TTGibLaRgzT2V2MWimr8XLnP3o5iekbBUdVi3VVx0iPOfk3VjYrE1fza4p+M/pzee2jbvtuNoejOi7JazmUVdly3i1xR+KYiPesPReF7epqfQqzcPTtIoq8uZlRVVH2bcVNzchHsV0i46vqsW6aeOsz5R8m5sbF4Sjru1zV8I/Xmy5ovB9ZiKa9odtLlU+W1p+LFP+dcz+lYmjcM+6jSejVkaRl6rXHys/Kqqj8NHRp9y3xHcTtVmuJ+3fmOH1eWjdWMgy+x9m1E8evnq+Fo+xWyOz9FNOibM6TgdH5WPi0U1T9NXLnP3vu8gaO5druz6VyqZnv621ot0249GiNI7gB+b2AAAAAAAAAAMScUPh7uersf9zbbEvFB4e7nq7H/enPR9vSfDPOES203f+KPNTCQXeqZr/hK8F+tetJ7qhoFn7hL8F+s+tJ7qhoFzztZvfEcfKF17N7ts8POQBHW7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACeyQnskHn9xDeMjtL6dnuaFYrP4hfGQ2l9Oz3NCsXSWSbuw/gp/LCkc1++XvFVzkaf4TtgNPzqtR291PFov3cW/8TwPhI5xbrimKrlyP7v4qaYnyfxMwNycLNumjh+sVUx115+TVPzz0oj/s0e3OKuYfKqvo509KYp906zPx00bXZTD0XsfE1xr6MTPvXUAolbIAAAAAAAAAAAAAAAAAAAAxNxQeHu56ux/3tssTcUHh6uer8f8AenPR9vSfDPOER203f+KPNTAJXeqVr/hL8F+s+tJ7qhoBn/hL8F+s+tJ7qhoBzztZvfEcfKF2bN7ts8POQBHW8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACewJ7Aef/EL4yG0vp2e5oVis/iF8ZDaX07Pc0KxdJZJu7D+Cn8sKQzX77e8VXOUNzcLni+Yv17J/Ww1DcvC54vmL9eyf1o10hbrjxxylvNjfv8APhnnC6AFJLTAAAAAAAAAAAAAAAAAAAAGJuKDw9XPV+P+9tlifif8PNz1fj/uTno+3pPhnnCI7a7u/FHmphPIiErvVK17wmeC/WfWk91Q0AoDhM8F+s+tJ7qhf7nnaze+I4+ULs2b3bZ4ecgCOt4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE9gT2AwBxC+MhtJ6dnuaFZLO4hI/6j9pPTs9zQrLk6SyTd2H8FP5YUfmv3294qucjcnC74vmL9dyf1sONx8Lvi+4v13J/WjXSFuuPHHKW82N+/wA+GecLnAUktQAAAAAAAAAAAAAAAAAAAAYo4n/Dzc9X4/7m12KOJ7w81+r8f9yc9H29J8M84RHbXd34o81MpBd6o2veEzwX6z60nuqF/qA4TfBhrPrSe6oX+552s3viOPlC7tm92WeHnIAjreAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABPYE9gMBcQnjHbS+nZ7mhWSzuITxjtpPTs9zQrF0lkm7sP4Kfywo7Nfvt7xVc5G4+F3xfcX69k/rYdbi4XvF9xfruT+tGukLdceOOUt7sZ9/nwzzhc4CklqAAAAAAAAAAAAAAAAAAAADFHE94ea/V+P+5tdinie8PFz1fj/vTno93pPhnnCIbbbu/FHmpkSLvVHq17wm+C/WfWk91Qv5QPCd4MNZ9aT3VC/nPO1m98Rx8oXfs1uyzw85AEdbwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJ7AnsBgPiE8Y7aT07Pc0KyWbxB+MdtJ6dnuaFZuksk3dh/BT+WFG5rP8AG3vFVzk5NxcL3i+4v13J/Ww63FwveL9i/Xcn9aNdIW648ccpb3Yz7/PhnnC5gFJLVAAAAAAAAAAAAAAAAAAAAGKeJ7w8V+r8f9zazFXE74eLnq/H/cnPR7vSfDPOEQ223d+KPNTKRK8FRNd8J3gw1n1pPdUL+UDwn+DDWfWk91Qv5zxtZvfEcfKF4bNbss8POQBHW8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACewJ7AYE4g/GO2k9Oz3NCslm8QfjG7SenZ7mhWbpPJN3YfwU/lhRma/fb3iq5yNw8L/i/Yv13J/Ww9ybh4X/F+xfruT+tGekLdceOOUt9sZ9/nwzzhcwCklqgAAAAAAAAAAAAAAAAAAADFXE74eLnq/H/c2qxXxOeHi56vx/3Jz0e71nwTzhENtt3fijzU0kF4Kha74T/BhrPrSe6oX6oLhP8ABjrPrSe6oX6542s3viOPlC8Nmt2WeHnIAjregAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABPYE9gMC8QXjG7SenZ7mhWazeILxjdpPTs9zQrOIdJ5Ju7D+Cn8sKLzaf4294qucobg4X/F/xfruT+tiFt/hg8X/ABfruR+tGekLdceOOUt9sX9/nwzzhcoCklrAAAAAAAAAAAAAAAAAAAADFfE54d7nq/H/AHNqMWcTnh3r9X4/7k56Pd6z4Z5wh+2+7vxR5qaSJXgqFrnhQ8GOses57qhfqg+FDwY6x6znuqF+OeNrN74jj5QvHZrdlnh5yAI63oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAT2BPYDA3ED4xm0np2e5oVosziB8YzaT07Pc0KzdJ5Ju7D+Cn8sKLzb77e8VXORt/hg8X/F+u5H62IG3+GDxf8AF+u5H60Z6Qt1x445S32xf3+fDPOFygKSWsAAAAAAAAAAAAAAAAAAAAMWcTfXv3ucv/t+P+5tNhjiD1Szqm//AFn4CqKqMWm1ic4/qoojpR7Kqpj2J50d0TVmdVUdkUTzhDdua4jL4ifXVHKVYCeSV3Ki1a44UfBjrHrOe6oX4oPhR8GOses57qhfjnfa3e+I4+ULy2a3ZZ4ecgCOt6AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE9gT2AwPxA+MZtJ6dnuaFZrN4gfGL2k9Oz3NCs3SeSbuw/gp/LCis2n+NveKrnI29ww+ADF+u5H62Im3eGHwAYv13I/WjXSFuuPHHKW+2K3hPhnnC5QFIrXAAAAAAAAAAAAAAAAB8HWNttkNn6Kp1rabSsGY7aL2TRFf4efOfudA1jiS3X6ZNVOLqObqtceTCxauX4q+jH3NjhcoxuK/kWaquETp8ex8OIzPCYb+ddpjjMa/DtW6Mx6xxazymjQNjvou5+V+yiP3K81/iJ3na5brs2dUx9Is1dtOnWYoq5enV0qo9kwkeE2CzW/p6dMUR3z5Rq0WJ2zy2z9iqa57o/XRpjevvZ0bdzs9doov2snXr1ExiYMTzmJnsuXI+TRHb8/ZHzYXy8rJz8+/m5l6q9kX7lV27cq7a6qp5zM/TMyjJycjMy7mVl5F3Iv3J6Vy7drmuqufPMz1zL+a1NndnLOS2Zppn0q6u2fKPZCuM9z67m12Kqo9GmnsjznvASkTQtb8KPgx1j1nPdUL8UJwpeDLWPWc91QvtzvtbvfEcfKF57M7ss8POQBHW9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACewJ7AYI4gfGL2k9Oz3NCtFmcQHjFbR+nZ7mhWjpTI93YfwU/lhRObffr3iq5yNu8MXgAxfruR+tiNtzhi8AOL9dyP1oz0hbrjxxylvtit4T4Z5wuQBSK2AAAAAAAAAAAFO70t/2gbCXb2jaNRb1jXqOqq1TV/s40/8AuVR2z/ZHX55h9uAy7EZhdixhqPSq5d8z6ofJjcdYwVubuIq9GP32e1bmXmYmBh15edlWcbHtxzrvXq4oopjzzM9UKi2q4lN3ugVV2NLu5Gv5NPVywqeVrn892rlE/ZiWT9r9v9rdudQnJ2k1i9lUxPO3jUz0LFr0bcdUfT1z87rS0Mr6OrNERXj6/Sn2U9UfHtn5K8zHbq7VM04Oj0Y9s9c/Dsj5r02g4pdudRqqt6Fgabo1qf5auhORdj21cqf8VZa3vF262imqNZ2s1XJonttfGJot/gp5U+51kTfB5HgMHp9BZpjv01n4z1/NEcVnGNxX867M92ukfCOpPbVNU9cz1zPlBLbNbMgnkDzqJEghIDGrW/Cl4MtY9Zz3VC+1CcKfgy1j1nPdUL7c77W73xHHyhemzO67PDzkAR1vQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAnsHx9qdpNM2R2Rz9otXvRbxcO1Nyrr665+TRT56qp5REeeXu3bquVxRRGsz1RHe811026ZrrnSIYa365FGVxDbT10TzinIotdXnptURPvhXjna1quVru0mfrWbPPJzci5k3fSrqmqY97gumsBYnDYa1YntppiPhEQoPG34v4i5dj+qZn4zqNucMXgBxfruR+tiNt3hj8AOL9dyP1oh0hbrjxxylJdid4T4Z5wuMBSK2QAAAAAAAAFe75N4VO7vdvfz8aun/AFXLmcbAoq6/9yY665jzUx1/TyjyvpweEuYy/Rh7Ma1VTpD8MVibeGtVXrs6U0xrKut/m+67oNd7YnZDL6OpTT0c7OtT140TH/HRP/1Jjtn5MfP2ZPqqqrqmqqZmZnnMzPOZnzv3fv3snJuZGRdru3rlU113K551V1TPOZmfLMz1v5uh8kyWxlOGixajr/qn1zP77I9Sjc3ze9md+btyer1R7I/fbIkS3LVAkZY1EiRhCRIAAxqJEjDWvCn4MtY9Zz3VC+1C8Kfgy1j1nPdUL6c77W73xHHyheuzO67HDzkAR1vQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfmu5RbtzcuV00UUxzmqqeURH0uh7Q76t2WzU128/azCvX6f/QwpnJr5+b+DnEe2YfRhsJfxNXoWKJqnuiZ5Pwv4mzYj0r1cUx3zo78M565xb7O4/Tt7PbL6jnVdlNzLu049P08o6U/krrWeKfeNqEzTpePpGkUT2TasTerj21zMf4pLhdiM2xHXNuKI/ymI+Uaz8mixG1mW2eqK/Snuj/8j5to83y9V2k2e0O3NzWdc07T6Y8uVk0W/wA5YB1nenvF1+KqdU2y1e5bq7bVu/Nmifs0codTuV13bs3LtdVyue2uuelM+2UjwvRtXPXiL8R3Uxr8505NHiNu6I6rFmZ4zp8o15tw7ScSO7LQrFcYOp3tbyYjqs6famaZn57lXKmI+iZZe3n73to95uo0U50U4OlWKulj6dZqmaaZ7OlXV8url5eyPJEdavRMcn2SwGV1xdtxNVftq69OHZEc+9F8z2lxmYU/R1zFNPsj18fX5AJhJ0fG3OGPwA4v13I/WxJybb4Y/AFi/Xcj9SC9IW648ccpS/YneE+GecLjAUitkAAAAAAAAYl4jNrq9pN8eRplq70sLRqfidumJ6pudt2r6elyp+w2jqGZb0/SMrPuzyt49mu9V9FNMzP5PNnPzb2patk6jk1TVeyrtd+5Mz1zVVVNU++VkdHGBi5ibuKqj7EREcav9Rp70D27xk28Pbw9P9U6zwj/AHPyccSLh0VaJEssagJGBPIAAB51EieQHJIkY1a24VaZjdfq9Xn1SruqF8KT4XcebW5jJvVRy+G1S9VE+eIot0/nErsc67VVelm2In/Je+zdPo5ZYifYAI+3gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADom9DenoW7HZuMzPn4zqN+JjD0+irlXeqjyz/AE0R5avZHOX0YXC3cVdpsWKfSqnsh+OIxFvD25u3Z0pjtl2rW9e0bZvRrura9qWPp+Fa/nvX6+jH0R55+aOuWcdueK+mmu5g7AaRFyOun/UtRpmIn56LUTz9tU+xQW2+3+0+8HX6tU2iz6rvKZ+AxqP4bOPT5qKfJ9PbPll1lbuSbA4bD0xcx/16/Z/TH6+/q7laZttjfvTNGD+pT7fXP6c+92TafeBtntjeqr2j2izs2iZ5/ATc6Fmn6LdPKmPudbjs5QJT6zYt2KIotUxTEeqI0hDrt65dq9O5VMz7Z6wSP1fmADyJE8gQ/RySMaoba4ZPAFi/Xcj9bEzbPDJ4AsX67kfrQXpC3XHjjlKX7E7wnwzzhcYCkVtAAAAAAAAOr7yb1ePue2ou0dVUaVkxHtt1R/3eeMdkPRnbXBq1Pdtr+nUU9KvI07ItUx/dNuqI9/J5zR/LE/Mt7o1qj/j36fX6UclYbfRP09mfVpPNIkWYr/USHIYEgMagJGATyTyBEJSDGoR2jlaZp+Tq2tYmlYdE15GXeox7VMeWqqqKY/NiqqKYmqrsgppmqYpjtltvcLplWmbgtCprpmK8im5lVc4/ruVTHu5LJcLR9Ns6Ps/g6TjREWcPHt49HKPk0UxTH5Oa5izHE/8AKxV3Ef3VTPxnV0TgcP8A8bDW7P8AbER8IAHxvqAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdf212u0vYbYjO2l1eqfgMajnTapnlVernqpt0/PM9Xzdc+R587YbW6xtvtfl7Ra5f+Eycirqoif4LNEfy26I8lMf/uZ65XBxR7dV61t9Z2Nw73/kdIiK78Uz1V5Ncc+v0aZiPpqqUHyXdsPkVODwkYu5H/ZcjXhT6o9/bPu9iqNrc3qxWInDUT9Sj5z6/h2fEOSROkQEgMagJGAIhIEQk8qRjUAGBtrhk8AeL9dyP1sSw23wyxMbgsX58zIn/NBekLdceOOUphsTvCfDPOFwgKRW0AAAAAAAAiqIqpmmqImJjlMS879vdnrmyu8zW9AuUTTTi5dcWuccuduZ6VE/hmHoizNxS7C11fEdvsCzzppiMPP6Mdkc/wDauT980zPz0p3sBmdOFx84eudIuRp+KOzzjjMIdtrl84nBReojrtzr7p7fKWZEiV3qgABjUEgwJiBPlASA8gAC7+GnYuvW94dzanKs88LR6eduZjqryK45Ux9mnnV9PRVFoWh6ntJtHiaHo+PN/Ny7kW7dEdnPyzM+SIjnMz5IhvfYLY3A2D2EwtncHlXNqnp37/LlN67PXXXP0z2eaIiPIhG3Gd04HBThrc/9lyNOFPrn39kf6TDY7J6sZi4xFcfUt9fGfVHu7Z/27KAoxcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4upZ1nTNGy9SyZ5WcWzXfuT/bTTNU+6HKdD31Z1enbgdqsiiZiZwarPOP8A3Ji3+59OCsf8jEW7P91UR8Z0fhir30Nmu7/bEz8IYG1jVMnW9oM7WcyqasjNyK8m5M/1V1TVP5uGeXkl07RTFFMU0x1QoKqqapmqe2Uckg9PGoCRgTyEgCQeQABJySMajcXDhjzZ4edIrmP+W9kXI/8AzVR/2Yeh6Abm9Pq0zcPsti109GqcGm9MfPcma/3K/wCka5FOX26PbXHyiU12Ft642uv2U85h3kBS61gAAAAAAABwtX0rA1zQsvR9Ux6cjDy7VVm9aq7KqZjlPt+fyOaPVNU0VRVTOkw81UxVE01RrEvP/eXu91Pdztrd0jLiu7h3OdzCy5jqv2uf6o7Ko8/X2TDpr0P222J0Lb3Za7oeu4/Tt1fxWr1HVcsV8uquifJPumOqWKN4u6zaXdzq029SsTkabXVyx9Ss0z8FcjyRV/RV/bPs5r02V2stZnbixiJ0vR/7d8d/tj4dXZTu0mzVzL7k3rEa2p/9e6e72S6OkSmiIo5P1ECRjVCQGAEgcnL0zTNQ1nVsfS9Kw7uXmZFcUWrFmnpVVz//AHl7Id22E3Obabd3bd7DwKsDTKp/i1HMpmi3y/sjtrn6Or54az3ebqtmd3OnTTplmcrUblPK/qN+mPhbnzR/RT/bHtmUSz/a/CZXTNFE+nd/tj1eKfVw7eaT5JstisyqiuuPQt+2fXwj18ex8Tc5ugxN3ejzqGpfB5O0OVREX71PXTj09vwVE/nV5ZjzRC1AUdj8ffx9+rEYirWqf3pHdC48FgrOCs02LEaUx+9eIA+N9QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAArjf3bqu8Om1FFEc5jHoq9kXqJn3Qsd1/brR52g3Z6/otNM1V5eBetURH9U0T0ffyfbll6LOMs3auymqmfhMS+XH25u4a5bjtmmY+MPN+e2QmJieUxynyx5pHTagpEieQwjkmISDGokBgBIHIEjGokGWHJ07Av6pq+JpmNTNV7KvUWLccu2quqKY/N6TadhWtN0fE06xHK1jWaLFEf200xTH5MYcOOydW0W+XH1O7a6WHo1E5ldU9nwn8tqPp586vsNsqe6R8fFzE2sJTP2I1njV/qPmtHYXBzbw9zE1f1TpHCP8Ac/IAVunYAAAAAAAAAA4+dg4WpafdwdQxbOVi3qehcs3qIrorjzTE9UuQM01TTOsdrExExpKgNtOF7QdTu3M3Y3UqtHvVc5+J5ETdx5n+2f5qP8o+ZS2ubid5+hXKuls3c1G1HZd06uL8VfZj+L3N0CY5dt1meDpiiuYuR/l2/GNJ+OqK4/Y7L8VM1UxNE/49nw7Pho85cnZraLCuTRmaBqmPVHbF3EuU8vvh/CjR9XuVdG3pWdXPmpx65/7PSHkN/HSZc068PGvi/wDq0s9HtvXqvz/8f9vPbA3ebd6nMfEdjtbvRPyow66afvmIh27S+HnejqXRm7ouPp9E/Kzcqinl7KelPubbHxX+kjHV9Vq1TTx1nzjk+qzsDg6eu7cqq+EeUsx6JwoZM1U17R7WWqI6ula06xNUz83Tr5fpWxstuR3dbKV0X8bQ6c7Lo64ytRn4eqJ88RP8MT9ELEEbx21GaY2Jpu3p09kdUfLTX3pBg9nMuwk+latRr7Z65+fkiIimIiIiIjqiISCPt2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8/d8uyNexm+TWNNptdDEv3ZzcSeXVNq5M1co9GelT9l0JtniJ3bXNtNgqdb0nHm5rGjxVdooojnVfsz112488xy6UR80x5WJ+ToPZTN6czwFFUz9en6tXGPX746/j7FK7R5ZOAxlVMR9WrrjhPq9xEJ5CUlaDUAGAEgckgPIkSyCaKKq7lNFFNVVVU8oppjnMz5ohDSHDtueuZeZj7wdpsWaca1PwmmY1yP+WryX6o/pj5Pnnr7Ijnq84zazleGqxN6ezsj1zPqiP31R1thleW3cxxFNi1759ke1b+5Ld9O7/dlYxs21FGrZ0xlZ3npqmP4bf2aer6ZqWSDnTG4y5jL9eIvTrVVOs/vuXphMLbwtmmxaj6tMaAD5X0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADJ2/3cfe0zNytuNkMOa9PuzN3PwbNPXj1T1zdoiPkT2zHyZ6+zs1iiYiYmJjnE+SW4yTOr+U4iL9nrj1x6pj99k+prM2yqzmVibN33T64n99sPMQa73o8Nena/fv65sNXY0vUK5mu5gV/w496e2Zp5f8dU/h+jtZc2i2U2i2S1SdP2j0fK06/E8oi9Rypr+emr+WqPniZXpk+0OCzWiJsVaVeume2P14wp/NMkxWXV6XadafVVHZP6cJfHScuSW8afVCRLLAJ5dXOX0NK0LWtdyoxtF0nN1G9M8uhi2Krs+6Op5rrpoj0qp0h6poqrn0aY1l89+7Vq7fv0WbNuu5crqimiiimaqqpnsiIjtldWyXDJtzrdy3f2guY+z+JPKZi7MXr8x81FM8o9tUfQ0bsHuf2K3f0U39L0/wCNaly5Vajmcrl75+j5KI9GI+fmiGbbbZfgYmm1V9JX7Kez31dnw1SbLdksdjJiq5H0dPtnt90dvx0U3uh4c71y9Y2k3h43wdqmYrsaNX/NXPbFV7zR/Z5fL5moKKKLdumi3TFNNMcoppjlER5n6FO5xnWJza99NiJ4RHZHD9e1aWV5Th8ttfRWI4z654gDUtkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOJqOl6bq+BXhargY2bjV/zWcm1FyifZMcnLGaappn0qZ0liqmKo0mOpU2t8OO63WLlV2zpORpVyrtnT8iqinn6FXSpj2RDqORwlbM11zOLtZq9qnzXbVq5+UQ0ON7Y2ozWxHo0YirTv6+erUXtn8uvTrXZj3dXLRnWzwk7PU1f7+1+q1x5rdi3RPv5vu6fwubt8Xozl39az5jti7lRRE+yimF2j3c2sze5GlWIn3aRyiHi3s3llE6xZj36zzdF0nc1uw0WqmrC2M02qunsryqZyKvvuTU7pjYmLhY9OPh41nHtU9UW7VEUUx7If2GnxGMv4mdb9yauMzPNtLOFs2I0tURTwiI5AD5n7gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//Z';
 
 const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
 
@@ -169,22 +162,6 @@ export default {
     } catch {
       return new Response('bad request', { status: 400 });
     }
-    // 记一笔「最近收到更新」，方便事后判断是没收到还是没处理。
-    // KV 免费额度每天只有 1000 次写，这里最多 10 分钟写一次，别把额度烧光。
-    ctx.waitUntil((async () => {
-      try {
-        if (await cached('last-update-mark')) return;
-        await remember('last-update-mark', 600);
-        const kind = update.callback_query ? 'callback'
-          : update.chat_member ? 'chat_member'
-            : update.message ? 'message' : 'other';
-        if (kind === 'callback') return; // 按钮点击太频繁，不记，省额度
-        await env.STATS.put('meta:last_update', JSON.stringify({
-          at: Math.floor(Date.now() / 1000), kind,
-          chat: (update.message && update.message.chat && update.message.chat.id) || null,
-        }), { expirationTtl: 60 * 60 * 24 });
-      } catch { /* 记不住不影响回复 */ }
-    })());
     ctx.waitUntil(route(update, env, ctx).catch((error) => {
       console.error('处理失败', error && error.stack ? error.stack : error);
     }));
@@ -193,9 +170,9 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      await applyBranding(env);
       await rescueWebhook(env);
       await reportHeal(env);
+      await syncCommandMenu(env);
     })());
   },
 };
@@ -235,8 +212,6 @@ async function route(update, env, ctx) {
     } else {
       const decision = await decideAsk(message, env);
       if (decision.rule) {
-        // 统计写进 KV，只有管理员私聊能看，不会出现在群里，也不进公开仓库
-        ctx.waitUntil(logAsk(env, message, decision));
         if (decision.final) await answerSourceAsk(message, env, decision.final);
       }
     }
@@ -293,8 +268,6 @@ async function handlePrivate(message, env) {
     const arg = text.replace(/^\/?log(@\w+)?/i, '').replace(/^日志/, '').trim();
     const parts = await logText(env, arg);
     for (const part of parts) await sendMessage(env, chatId, part, false, null, LOG_KEYBOARD);
-  } else if (command === '/stats' || command === '/统计') {
-    await sendMessage(env, chatId, await statsText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
@@ -372,15 +345,6 @@ async function diagText(env) {
       lines.push('　✅ 近期没有投递失败');
     }
     if (pending > 0) lines.push('　⚠️ 有积压：值守会自己处理，等一分钟再点「🔍 再检一次」看数字降没降');
-    try {
-      const lastRaw = await env.STATS.get('meta:last_update');
-      if (lastRaw) {
-        const last = JSON.parse(lastRaw);
-        const ago = Math.max(0, Math.round(Date.now() / 1000 - last.at));
-        const when = ago < 90 ? `${ago} 秒前` : `${Math.round(ago / 60)} 分钟前`;
-        lines.push(`　最近收到消息：${when}（${last.kind === 'message' ? '消息' : last.kind === 'callback' ? '按钮' : last.kind}）`);
-      }
-    } catch { /* 读不到就不显示 */ }
   } else {
     lines.push(`❌ 读不到 webhook 状态 ${hook.ms}ms`);
   }
@@ -419,7 +383,7 @@ async function diagText(env) {
   if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 ${mirror.ms}ms`);
   else lines.push(`⚠️ 清单镜像读不到（jsDelivr 抽风时群友走主地址也行）`);
 
-  // 5) KV 读写（统计、进群记录、去重都靠它）
+  // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
   const kv = await timed(async () => {
     if (!env.STATS) throw new Error('没绑 KV');
     const key = `diag:${Date.now()}`;
@@ -431,7 +395,7 @@ async function diagText(env) {
   if (kv.value === 'ok') lines.push(`✅ KV 读写正常 ${kv.ms}ms`);
   else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
     lines.push('⚠️ KV 写入额度今天用完了（免费版每天 1000 次写，UTC 0 点重置）');
-    lines.push('　读不受影响；统计和进群记录今天先记不上，机器人照常回消息');
+    lines.push('　读不受影响；钩子状态等少量记账写不进，机器人照常回消息');
   } else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
 
   // 6) Workers AI（弱命中复核用）
@@ -645,9 +609,8 @@ async function logText(env, arg) {
 
   // 不带参数：只给汇总，明细点按钮或再发一类
   if (!want) {
-    const { todayCount, monthCount } = await joinCounts(env);
     if (!results.length) {
-      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人\n看全量点下面「📄 全部」`];
+      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n看全量点下面「📄 全部」`];
     }
     const lines = [`📄 上轮 ${when}（${kind}）· 共 ${results.length} 条`, ''];
     for (const section of LOG_SECTIONS) {
@@ -657,7 +620,6 @@ async function logText(env, arg) {
     }
     lines.push(
       '',
-      `👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人`,
       '',
       '看哪一类，点下面按钮就行',
     );
@@ -830,7 +792,6 @@ const PREVIEWS = [
   { id: 'hello', label: '👋 私聊开场', where: 'private', text: async () => PRIVATE_HELLO, kb: 'panel' },
   { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
   { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(403), kb: 'admin' },
-  { id: 'milestone', label: '📈 问答里程碑提醒', where: 'private', text: async () => milestoneText(5), kb: 'admin' },
 ];
 
 const PREVIEW_BY_ID = Object.fromEntries(PREVIEWS.map((item) => [item.id, item]));
@@ -886,20 +847,6 @@ async function handleCallback(cq, env) {
       const remembered = await env.STATS.get('meta:group');
       if (remembered) chat = { id: Number(remembered), type: 'supergroup' };
     } catch { /* 读不到就只能提示他重新发菜单 */ }
-  }
-
-  // 留一条诊断（KV，10 分钟过期），排查「点了没反应」时看这个
-  if (env.STATS) {
-    try {
-      await env.STATS.put('debug:last_cb', JSON.stringify({
-        data,
-        chatId: chat && chat.id,
-        chatType: chat && chat.type,
-        hasMessage: Boolean(cq.message),
-        messageId: cq.message && cq.message.message_id,
-        userId,
-      }), { expirationTtl: 900 });
-    } catch { /* 诊断失败不影响按钮 */ }
   }
 
   // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
@@ -986,7 +933,6 @@ async function handleCallback(cq, env) {
     else if (action === 'source') body = await sourceText();
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
-    else if (action === 'stats') body = await statsText(env);
     else if (action === 'diag') {
       await sendMessage(env, adminChat, await diagText(env), false, null, DIAG_KEYBOARD);
       await answerCallback(env, cq.id, null);
@@ -1003,7 +949,6 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '清空积压并重挂完成');
       return;
     }
-    else if (action === 'joins') body = await joinsText(env);
     else if (action === 'donate') {
       const sent = await sendDonate(env, adminChat);
       if (!sent) await sendMessage(env, adminChat, '二维码没发出去，图床可能抽风，稍后再点一次。');
@@ -1194,7 +1139,6 @@ function matchSourceAsk(message) {
  */
 const INTENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 // 一天里问到第几次，私聊提你一句「该把入口加进置顶了」
-const ASK_MILESTONES = [5, 10, 20];
 
 const INTENT_SYSTEM = [
   '你在看一个 Coda 音乐播放器插件群的聊天。判断这条消息是不是「想要插件源地址 / 想知道插件源在哪找、怎么添加」。',
@@ -1247,8 +1191,6 @@ async function decideAsk(message, env) {
   return { rule, final: verdict.yes ? 'weak' : null, ai: verdict.raw || null, aiError: verdict.error || null };
 }
 
-// ---------------- 统计（KV，只有管理员私聊可见） ----------------
-
 function jstDay(stamp) {
   const base = stamp === undefined ? Date.now() : Number(stamp);
   return new Date(base + 9 * 3600 * 1000).toISOString().slice(0, 10);
@@ -1256,105 +1198,6 @@ function jstDay(stamp) {
 
 function jstClock() {
   return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(11, 16);
-}
-
-async function logAsk(env, message, decision) {
-  if (!env.STATS) return;
-  const day = jstDay();
-  try {
-    const key = `stats:${day}`;
-    const stats = JSON.parse((await env.STATS.get(key)) || '{}');
-    stats.total = (stats.total || 0) + 1;                     // 命中「像在问插件源」的次数
-    if (decision.rule === 'strong') stats.strong = (stats.strong || 0) + 1;
-    if (decision.rule === 'weak') stats.weak = (stats.weak || 0) + 1;
-    if (decision.final) stats.answered = (stats.answered || 0) + 1;
-    if (decision.rule === 'weak' && !decision.final) stats.ai_no = (stats.ai_no || 0) + 1;
-    if (decision.aiError) stats.ai_error = (stats.ai_error || 0) + 1;
-    await env.STATS.put(key, JSON.stringify(stats), { expirationTtl: 60 * 60 * 24 * 60 });
-
-    const sampleKey = `samples:${day}`;
-    const list = JSON.parse((await env.STATS.get(sampleKey)) || '[]');
-    list.unshift({
-      at: jstClock(),
-      text: String(message.text || '').replace(/\s+/g, ' ').slice(0, 40),
-      rule: decision.rule,
-      ai: decision.ai,
-      final: decision.final || 'no',
-    });
-    await env.STATS.put(sampleKey, JSON.stringify(list.slice(0, 30)), { expirationTtl: 60 * 60 * 24 * 60 });
-
-    if (ASK_MILESTONES.includes(stats.total)) await remindAdmin(env, stats);
-  } catch (error) {
-    console.error('写统计失败', error && error.message);
-  }
-}
-
-/** 一天里问的人多了，私聊提你一句（群里一句话都不说） */
-/** 一天里问到第 N 次时提醒管理员（预览面板也用这条，保证看到的就是真实那条） */
-function milestoneText(total) {
-  return [
-    `📈 今天第 ${total} 次有人问插件源了。`,
-    '',
-    '说明入口还是不好找。可以考虑在置顶消息里加一句：',
-    '「想看插件源，直接在群里发『插件源』三个字，机器人只回你一个人。」',
-    '',
-    '点「📈 问答统计」能看今天都是谁在问什么（只有你能看）。',
-  ].join('\n');
-}
-
-async function remindAdmin(env, stats) {
-  const admin = env.ADMIN_CHAT_ID;
-  if (!admin) return;
-  await sendMessage(env, String(admin), milestoneText(stats.total));
-}
-
-async function statsText(env) {
-  if (!env.STATS) return '📈 统计没打开（缺 KV 绑定）。';
-  const day = jstDay();
-  const stats = JSON.parse((await env.STATS.get(`stats:${day}`)) || '{}');
-  if (!stats.total) return `📈 今天（${day}）还没有人问插件源。`;
-  const lines = [
-    `📈 ${day} 插件源问答（JST）`,
-    '',
-    `像在问的：${stats.total} 次`,
-    `　其中确定要（强命中）：${stats.strong || 0}`,
-    `　拿不准交给模型：${stats.weak || 0}`,
-    `判定要回：${stats.answered || 0} 次`,
-    `模型否掉：${stats.ai_no || 0} 次`,
-  ];
-  if (stats.ai_error) lines.push(`模型出错：${stats.ai_error} 次（已静默）`);
-
-  try {
-    const keys = [];
-    let cursor;
-    do {
-      const page = await env.STATS.list({ prefix: 'stats:', cursor });
-      keys.push(...page.keys.map((item) => item.name));
-      cursor = page.list_complete ? null : page.cursor;
-    } while (cursor);
-    if (keys.length > 1) {
-      const recent = keys.sort().slice(-7);
-      const rows = [];
-      for (const key of recent) {
-        const day = JSON.parse((await env.STATS.get(key)) || '{}');
-        rows.push(`${key.slice(11)} ${day.total || 0}`);
-      }
-      lines.push('', `近 7 天：${rows.join(' · ')}`);
-    }
-  } catch (error) {
-    // 趋势只是锦上添花，列不出来就算了
-  }
-
-  const list = JSON.parse((await env.STATS.get(`samples:${day}`)) || '[]');
-  if (list.length) {
-    lines.push('', '最近几条：');
-    for (const item of list.slice(0, 10)) {
-      const verdict = item.final === 'strong' ? '回' : item.final === 'weak' ? '模型确认后回' : '没回';
-      lines.push(`${item.at}　${item.text}　→ ${verdict}`);
-    }
-  }
-  lines.push('', '这份只有你能看到；群里不显示，也不进公开仓库。');
-  return lines.join('\n');
 }
 
 /**
@@ -1401,7 +1244,7 @@ function welcomeText() {
   ].join('\n');
 }
 
-/** 有人进群：只给他本人发，群里不留痕；后台静默，只落一条进群日志 */
+/** 有人进群：只给他本人发一张欢迎卡，群里不留痕，也不记账 */
 async function handleChatMember(change, env) {
   const chat = change.chat || {};
   const member = change.new_chat_member || {};
@@ -1417,78 +1260,6 @@ async function handleChatMember(change, env) {
     await sendMessage(env, String(user.id), welcomeText(), false, null, PANEL_KEYBOARD);
   }
 
-  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || String(user.id);
-  const from = change.from || {};
-  const selfJoin = !from.id || String(from.id) === String(user.id);
-  const inviter = selfJoin
-    ? '自己点链接进来的'
-    : ([from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || String(from.id));
-
-  await recordJoin(env, { id: String(user.id), name, inviter, delivered });
-}
-
-/** 进群只记一条（KV，90 天自动过期），管理员想看再点按钮，不主动发消息 */
-async function recordJoin(env, entry) {
-  if (!env.STATS) return;
-  try {
-    const key = `join:${String(Date.now()).padStart(14, '0')}:${entry.id}`;
-    await env.STATS.put(key, JSON.stringify({ t: Date.now(), ...entry }), {
-      expirationTtl: 60 * 60 * 24 * 90,
-      metadata: { name: entry.name, inviter: entry.inviter, delivered: entry.delivered },
-    });
-  } catch (err) {
-    console.error('进群记录失败', err);
-  }
-}
-
-/** 近 30 天进群记录：名单和计数共用一次读取 */
-async function joinRows(env) {
-  if (!env.STATS) return { rows: [], todayCount: 0, monthCount: 0 };
-  let keys = [];
-  try {
-    const list = await env.STATS.list({ prefix: 'join:', limit: 1000 });
-    keys = list.keys || [];
-  } catch { /* 读失败就当没有 */ }
-  const since = Date.now() - 30 * 24 * 3600 * 1000;
-  const rows = [];
-  for (const key of keys) {
-    const stamp = Number(String(key.name).split(':')[1]);
-    if (!stamp || stamp < since) continue;
-    let info = null;
-    if (key.metadata) {
-      info = key.metadata;
-    } else {
-      try { info = JSON.parse((await env.STATS.get(key.name)) || 'null'); } catch { info = null; }
-    }
-    if (info) rows.push({ stamp, ...info });
-  }
-  rows.sort((a, b) => b.stamp - a.stamp);
-  const day = jstDay();
-  const todayCount = rows.filter((r) => jstDay(r.stamp) === day).length;
-  return { rows, todayCount, monthCount: rows.length };
-}
-
-async function joinCounts(env) {
-  const { todayCount, monthCount } = await joinRows(env);
-  return { todayCount, monthCount };
-}
-
-/** 近 30 天进群名单：只在管理员点「进群记录」时生成 */
-async function joinsText(env) {
-  const head = '👥 进群记录（近 30 天）';
-  if (!env.STATS) return `${head}\n\nKV 没绑上，读不了记录。`;
-  const { rows, todayCount } = await joinRows(env);
-  if (!rows.length) return `${head}\n\n这 30 天没人进群。`;
-
-  const lines = [head, '', `共 ${rows.length} 人，今天 ${todayCount} 人`, ''];
-  rows.slice(0, 20).forEach((row, index) => {
-    const clock = jst(Math.floor(row.stamp / 1000)).slice(6, 11);
-    const flag = row.delivered ? '' : ' · ⚠️ 欢迎卡没送到';
-    lines.push(`${index + 1}. ${clock} ${row.name}`);
-    lines.push(`   ${row.inviter}${flag}`);
-  });
-  if (rows.length > 20) lines.push('', '（只列最近 20 条，更早的已省略）');
-  return lines.join('\n');
 }
 
 // ---------------- 群里的投稿 ----------------
@@ -1565,52 +1336,43 @@ async function fetchJson(url) {
   }
 }
 
-/** 改机器人名字 + 头像；成功一次就记进 KV，之后每次都直接返回 */
-async function applyBranding(env) {
-  if (!env.STATS || !env.TG_BOT_TOKEN) return 'no-env';
-  const done = await env.STATS.get('meta:branding');
-  if (done === 'done') return 'done';
+/** 一次性动作：把私聊指令菜单里已删除的 /stats 清掉（跑成功后落一个标记，不再重复） */
+async function syncCommandMenu(env) {
+  if (!env.STATS || !env.TG_BOT_TOKEN) return;
+  const KEY = 'meta:cmd_menu_v2';
+  if (await env.STATS.get(KEY)) return;
 
-  const result = {};
-
-  // 1) 显示名
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/setMyName`, {
+  const call = async (payload) => {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/setMyCommands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: BOT_DISPLAY_NAME }),
+      body: JSON.stringify(payload),
     });
-    const payload = await response.json();
-    result.name = payload.ok ? 'ok' : `fail:${payload.description}`;
-  } catch (error) {
-    result.name = `error:${error && error.message}`;
-  }
+    const body = await response.json().catch(() => ({}));
+    return Boolean(body && body.ok);
+  };
 
-  // 2) 头像：multipart 上传，photo 传 InputProfilePhotoStatic
-  try {
-    const binary = atob(BOT_ICON_JPG_B64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    const form = new FormData();
-    form.append('photo', JSON.stringify({ type: 'static', photo: 'attach://icon' }));
-    form.append('icon', new Blob([bytes], { type: 'image/jpeg' }), 'coda.jpg');
-    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/setMyProfilePhoto`, {
-      method: 'POST',
-      body: form,
-    });
-    const payload = await response.json();
-    result.photo = payload.ok ? 'ok' : `fail:${payload.description}`;
-  } catch (error) {
-    result.photo = `error:${error && error.message}`;
+  const privateOk = await call({
+    commands: [
+      { command: 'start', description: '打开面板（按钮都在这里）' },
+      { command: 'source', description: '插件源地址' },
+      { command: 'plugins', description: '插件清单和版本' },
+      { command: 'install', description: '文件后缀名对照' },
+      { command: 'log', description: '同步日志（管理员）' },
+    ],
+  });
+  const groupOk = await call({
+    scope: { type: 'all_group_chats' },
+    commands: [
+      { command: 'source', description: '插件源地址（只回你一人）', is_ephemeral: true },
+      { command: 'plugins', description: '所有插件和版本', is_ephemeral: true },
+      { command: 'install', description: '文件使用说明', is_ephemeral: true },
+      { command: 'help', description: '再看一遍面板', is_ephemeral: true },
+    ],
+  });
+  if (privateOk && groupOk) {
+    await env.STATS.put(KEY, String(Date.now()), { expirationTtl: 2592000 });
   }
-
-  const ok = result.name === 'ok' && result.photo === 'ok';
-  try {
-    await env.STATS.put('meta:branding', ok ? 'done' : 'failed');
-    await env.STATS.put('meta:branding_result', JSON.stringify(result), { expirationTtl: 60 * 60 * 24 * 7 });
-  } catch { /* 记不住下次再试 */ }
-  console.log('品牌设置', JSON.stringify(result));
-  return result;
 }
 
 /** 值守：定时看一眼钩子状态，卡住就自己重挂；状态只用一个键，省 KV 写入额度 */

@@ -32,7 +32,6 @@ PRIVATE_COMMANDS = [
     {"command": "plugins", "description": "插件清单和版本"},
     {"command": "install", "description": "文件后缀名对照"},
     {"command": "log", "description": "同步日志（管理员）"},
-    {"command": "stats", "description": "问答统计（管理员）"},
 ]
 
 
