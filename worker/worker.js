@@ -644,26 +644,6 @@ async function handlePrivate(message, env) {
       : '⚠️ 没启动成功（令牌或工作流有问题），点「🩺 自检」看一眼。');
   } else if (command === '/welcome' || command === '/hello' || command === '重新欢迎我' || command === '欢迎我' || command === '再看欢迎卡') {
     await sendMessage(env, chatId, welcomeText(), false, null, PANEL_KEYBOARD);
-  } else if (command === '/下架' || command === '/del' || command === '下架') {
-    const pid = text.split(/\s+/)[1] || '';
-    const clean = safePid(pid);
-    if (!clean) {
-      await sendMessage(env, chatId, '用法：/下架 插件id\n比如「/下架 bilibili」。发 /plugins 能看到现有的 id。', false, null, ADMIN_KEYBOARD);
-    } else {
-      const known = await pluginIndexMap();
-      if (known && !known.has(clean)) {
-        await sendMessage(env, chatId, `源里没有 id 为「${clean}」的插件，先发 /plugins 对一下名字。`, false, null, ADMIN_KEYBOARD);
-      } else {
-        const info = known ? known.get(clean) : null;
-        await sendMessage(env, chatId,
-          `🗑 要下架「${(info && info.name) || clean}」${info && info.version ? ` v${info.version}` : ''}（id ${clean}）吗？\n\n`
-          + '我会先从清单里摘掉，再删仓库里的包。删完群友那边再刷新就看不到了；想恢复只能重新投稿。',
-          false, null, { inline_keyboard: [[
-            { text: '🗑 确认下架', callback_data: `x:del:${clean}` },
-            { text: '算了', callback_data: 'x:no' },
-          ]] });
-      }
-    }
   } else if (command === '/待审' || command === '待审' || command === '/pending' || command === '收件箱') {
     const inbox = await reviewInbox(env);
     await sendMessage(env, chatId, inbox.text, false, null, inbox.keyboard);
@@ -1603,36 +1583,6 @@ async function handleCallback(cq, env) {
       const edited = await editCard(env, cardChat, cardId, failText, null);
       if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), failText.replace(base, `「${item.name}」通知 GitHub 失败。`), false, null, null);
     }
-    return;
-  }
-
-  // 下架确认：只有管理员能点，点完才真的动仓库
-  if (data.startsWith('x:')) {
-    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
-      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
-      return;
-    }
-    const card = cq.message || {};
-    const cardChat = String((card.chat || {}).id || userId);
-    const cardId = card.message_id;
-    const base = String(card.text || '').split(/\n/).filter((line) => !line.startsWith('#r')).join('\n').trim();
-    if (data === 'x:no') {
-      await answerCallback(env, cq.id, '已取消');
-      await editCard(env, cardChat, cardId, `${base}\n\n🚫 已取消，源没动。`, { inline_keyboard: [] });
-      return;
-    }
-    const pid = safePid(data.split(':').slice(2).join(':'));
-    if (!pid) {
-      await answerCallback(env, cq.id, 'id 不对');
-      return;
-    }
-    await answerCallback(env, cq.id, '正在下架');
-    const res = await removePlugin(env, pid);
-    const done = res.ok
-      ? `${base}\n\n✅ 「${pid}」已从源里下架${res.removedFromIndex ? '，清单也一起改了' : '（注意：清单没改成功，得手动看一眼 index.json）'}。`
-      : `${base}\n\n⚠️ 下架失败：${res.detail || '未知原因'}`;
-    const edited = await editCard(env, cardChat, cardId, done, { inline_keyboard: [] });
-    if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), done, false, null, ADMIN_KEYBOARD);
     return;
   }
 
@@ -2683,82 +2633,6 @@ const PENDING_KEY = 'meta:dispatch_pending';
 const PENDING_TTL = 24 * 3600;
 const PENDING_MAX = 20;
 const PENDING_TRYS = 12;
-
-function b64encode(text) {
-  const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-}
-
-function b64decode(text) {
-  const bin = atob(String(text).replace(/\s+/g, ''));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
-}
-
-async function ghContents(env, method, path, body) {
-  const res = await fetch(`https://api.github.com${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'coda-plugins-bot',
-      'Content-Type': 'application/json',
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* 非 JSON 就留原文 */ }
-  return { ok: res.ok, status: res.status, json, text };
-}
-
-/**
- * 下架一个插件：先从清单里摘掉，再删包。顺序反了的话中途失败会留下指向 404 的清单项。
- */
-async function removePlugin(env, pid) {
-  const clean = safePid(pid);
-  if (!clean) return { ok: false, detail: 'id 不合法' };
-  if (!env.GITHUB_TOKEN) return { ok: false, detail: '没配 GITHUB_TOKEN' };
-  const repo = env.REPO || 'GJY1026/coda-plugins';
-  const filePath = `plugins/${clean}.codaplugin`;
-
-  const fileHead = await ghContents(env, 'GET', `/repos/${repo}/contents/${filePath}?ref=main`);
-  if (!fileHead.ok) return { ok: false, detail: `仓库里找不到 ${filePath}（HTTP ${fileHead.status}）` };
-
-  let removedFromIndex = false;
-  const idxHead = await ghContents(env, 'GET', `/repos/${repo}/contents/index.json?ref=main`);
-  if (idxHead.ok && idxHead.json && idxHead.json.content) {
-    try {
-      const index = JSON.parse(b64decode(idxHead.json.content));
-      const before = Array.isArray(index.plugins) ? index.plugins.length : 0;
-      if (before) {
-        index.plugins = index.plugins.filter((item) => String((item && item.id) || '') !== clean);
-        if (index.plugins.length !== before) {
-          const put = await ghContents(env, 'PUT', `/repos/${repo}/contents/index.json`, {
-            message: `下架插件 ${clean}`,
-            content: b64encode(`${JSON.stringify(index, null, 2)}\n`),
-            sha: idxHead.json.sha,
-            branch: 'main',
-          });
-          removedFromIndex = put.ok;
-        }
-      }
-    } catch (error) {
-      console.error('改清单失败', String((error && error.message) || error));
-    }
-  }
-
-  const del = await ghContents(env, 'DELETE', `/repos/${repo}/contents/${filePath}`, {
-    message: `下架插件 ${clean}`,
-    sha: fileHead.json && fileHead.json.sha,
-    branch: 'main',
-  });
-  if (!del.ok) return { ok: false, detail: `删包失败 HTTP ${del.status}` };
-  return { ok: true, removedFromIndex };
-}
 
 /** 真的去敲 GitHub 的 dispatch 口：网络错/5xx/429 重试，4xx 直接放弃（重试没意义） */
 async function pushUpdateToGitHub(env, update, extra = null) {
