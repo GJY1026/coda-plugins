@@ -256,7 +256,7 @@ def _source_text():
         "",
         "GitHub 直链（推荐，更新最快）：",
         "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
-        "jsDelivr 镜像（国内更快，有缓存）：",
+        "jsDelivr 镜像（国内更快；有缓存，可能滞后几十分钟）：",
         "https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json",
         "",
         "在 Coda 的「添加插件源」里填上面任意一条即可。",

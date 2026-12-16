@@ -142,7 +142,7 @@ async function sourceText() {
     '',
     'GitHub 直链（推荐，更新最快）：',
     INDEX_URL,
-    'jsDelivr 镜像（国内更快，有缓存）：',
+    'jsDelivr 镜像（国内更快；有缓存，可能滞后几十分钟）：',
     INDEX_MIRROR,
     '',
     '在 Coda 的「添加插件源」里填上面任意一条即可。',
