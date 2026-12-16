@@ -573,15 +573,9 @@ const LOG_ALIASES = (() => {
   return map;
 })();
 
-/** 键盘由登记表生成：分类增删自动同步，不用再手工改按钮 */
-function logKeyboard() {
-  const items = LOG_SECTIONS.map((item) => ({ text: item.label, callback_data: `l:${item.id}` }));
-  const rows = [];
-  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
-  return { inline_keyboard: rows };
-}
-
-const LOG_KEYBOARD = logKeyboard();
+/** 只有一个按钮：需要翻细节时才点，平时一条汇总就够 */
+const LOG_KEYBOARD = { inline_keyboard: [[{ text: '📄 逐条明细', callback_data: 'l:all' }]] };
+const LOG_BACK_KEYBOARD = { inline_keyboard: [[{ text: '↩️ 只看汇总', callback_data: 'l:refresh' }]] };
 
 /** 按行切，单条消息不超 Telegram 的 4096 上限 */
 function splitText(text, limit = 3500) {
@@ -595,41 +589,84 @@ function splitText(text, limit = 3500) {
   return out;
 }
 
+/** 日志里把内部 id（bilibili）换成人看得懂的名字；取不到就原样 */
+let PLUGIN_NAME_CACHE = { at: 0, map: {} };
+async function pluginNames() {
+  const fresh = Date.now() - PLUGIN_NAME_CACHE.at < 30 * 60 * 1000;
+  if (fresh && Object.keys(PLUGIN_NAME_CACHE.map).length) return PLUGIN_NAME_CACHE.map;
+  try {
+    const index = await fetchJson(INDEX_URL);
+    const map = {};
+    for (const item of (index && index.plugins) || []) {
+      if (item && item.id && item.name) map[String(item.id).toLowerCase()] = String(item.name);
+    }
+    PLUGIN_NAME_CACHE = { at: Date.now(), map };
+  } catch { /* 名字不重要，取不到就显示 id */ }
+  return PLUGIN_NAME_CACHE.map;
+}
+
+function prettyDetail(detail, names) {
+  const text = String(detail);
+  const head = text.match(/^([A-Za-z0-9._-]+)(\s|，)/);
+  if (!head) return text;
+  const cn = names[head[1].toLowerCase()];
+  return cn ? `${cn}${text.slice(head[1].length)}` : text;
+}
+
 async function logText(env, arg) {
   const state = await stateJson(env, 'telegram');
   const last = (state && state.last_run) || null;
   if (!last || !last.at) return ['还没有运行记录，等下一条投稿进来就有了。'];
 
   const when = jst(last.at);
-  const kind = last.kind === 'sync' ? '巡检' : '收件';
-  const results = (last.results || []).filter((r) => Array.isArray(r) && r.length === 2);
-  const raw = String(arg || '').trim();
-  const want = LOG_ALIASES[raw.toLowerCase()] || null;
-  const unknown = raw && !want ? `⚠️ 没有「${raw}」这个分类，先给你汇总：\n\n` : '';
+  const kind = last.kind === 'sync' ? '定时巡检' : '收到投稿';
+  const names = await pluginNames();
+  const results = (last.results || [])
+    .filter((r) => Array.isArray(r) && r.length === 2)
+    .map(([a, d]) => [a, prettyDetail(d, names)]);
+  const raw = String(arg || '').trim().toLowerCase();
+  const want = raw === 'refresh' ? null : LOG_ALIASES[raw] || null;
+  const unknown = raw && raw !== 'refresh' && !want ? `⚠️ 没有「${arg}」这个分类，先给你汇总：\n\n` : '';
+  const countOf = (section) => results.filter(([a]) => section.actions && section.actions.includes(a)).length;
 
-  // 不带参数：只给汇总，明细点按钮或再发一类
+  // 不带参数：一条汇总，只说人真正关心的三件事：动没动、失败没失败、什么时候
   if (!want) {
-    if (!results.length) {
-      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n看全量点下面「📄 全部」`];
+    if (!results.length) return [`${unknown}🧾 上一轮：${kind} · ${when}（${agoText(last.at)}）\n\n这一轮没有收到包。`];
+    const lines = [`🧾 上一轮：${kind} · ${when}（${agoText(last.at)}）· 共 ${results.length} 条`];
+
+    const quiet = ['skip', 'latest'].map((id) => LOG_BY_ID[id]).filter((sec) => countOf(sec) > 0);
+    if (quiet.length) {
+      lines.push(quiet.map((sec) => `${sec.label} ${countOf(sec)}`).join(' · '));
+      const skipped = results.filter(([a]) => a === '跳过' || a === '最新').map(([, d]) => String(d));
+      const sameVersion = skipped.length > 0 && skipped.every((d) => /已在|同版本|已是最新|源为/.test(d));
+      if (sameVersion) {
+        const names = [...new Set(skipped.map((d) => d.split(/[ 　，]/)[0]).filter(Boolean))];
+        const brief = names.slice(0, 8).join('、') + (names.length > 8 ? ` 等 ${names.length} 个` : '');
+        lines.push(`（${brief}：版本和仓库里的一样，不用动）`);
+      }
     }
-    const lines = [`📄 上轮 ${when}（${kind}）· 共 ${results.length} 条`, ''];
-    for (const section of LOG_SECTIONS) {
-      if (!section.actions) continue;
-      const n = results.filter(([a]) => section.actions.includes(a)).length;
-      if (n) lines.push(`${section.label} ${n}`);
+    const notable = ['update', 'add', 'fail', 'deny', 'note'].map((id) => LOG_BY_ID[id]).filter((sec) => countOf(sec) > 0);
+    if (!notable.length) {
+      lines.push('', '这一轮没动任何文件。');
+      return [`${unknown}${lines.join('\n')}`];
     }
-    lines.push(
-      '',
-      '',
-      '看哪一类，点下面按钮就行',
-    );
-    return [lines.join('\n')];
+    for (const sec of notable) {
+      lines.push('', `${sec.label} ${countOf(sec)}`);
+      const list = results.filter(([a]) => sec.actions.includes(a));
+      let shown = list;
+      let tail = 0;
+      if (sec.id === 'note' && list.length > 5) { shown = list.slice(0, 5); tail = list.length - 5; }
+      for (const [a, d] of shown) lines.push(`${ICON[a] || '•'} ${d}`);
+      if (tail) lines.push(`…还有 ${tail} 条，点「📄 逐条明细」看全`);
+    }
+    return [`${unknown}${lines.join('\n')}`];
   }
 
+  // 指定分类（只支持 /log 更新 这类手动用法，界面上不再给按钮）
   const section = LOG_BY_ID[want];
   const list = section.actions ? results.filter(([a]) => section.actions.includes(a)) : results;
-  const head = `${section.label} · ${list.length} 条（上轮 ${when}）`;
-  if (!list.length) return [`${head}\n\n这一类是空的。`];
+  const head = `${section.label} · ${list.length} 条（上一轮 ${when}，${agoText(last.at)}）`;
+  if (!list.length) return [`${head}\n\n上一轮没有这一类，说明没发生过。`];
 
   const body = `${head}\n\n${list.map(([a, d]) => `${ICON[a] || '•'} ${d}`).join('\n')}`;
   const parts = splitText(body);
@@ -917,8 +954,10 @@ async function handleCallback(cq, env) {
 
     await answerCallback(env, cq.id, null);
     if (data.startsWith('l:')) {
-      for (const part of await logText(env, data.slice(2))) {
-        await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
+      const view = data.slice(2);
+      const kb = view === 'all' ? LOG_BACK_KEYBOARD : LOG_KEYBOARD;
+      for (const part of await logText(env, view)) {
+        await sendMessage(env, adminChat, part, false, null, kb);
       }
       return;
     }
@@ -1615,11 +1654,21 @@ function commandEntities(text) {
   return entities;
 }
 
+/** 一律按北京时间显示（服务器和定时任务是 UTC，别再把 JST 混进来） */
 function jst(seconds) {
-  const date = new Date((seconds + 9 * 3600) * 1000);
+  const date = new Date((Number(seconds) + 8 * 3600) * 1000);
   const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(date.getUTCDate()).padStart(2, '0');
   const hh = String(date.getUTCHours()).padStart(2, '0');
   const mi = String(date.getUTCMinutes()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi} JST`;
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function agoText(seconds) {
+  const mins = Math.max(0, Math.round((Date.now() / 1000 - Number(seconds)) / 60));
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return `${mins} 分钟前`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.round(hours / 24)} 天前`;
 }
