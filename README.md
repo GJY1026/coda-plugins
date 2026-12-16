@@ -62,6 +62,34 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 
 > 手机端重新进入插件源即可看到最新内容；GitHub 直链推送后刷新即最新，jsdelivr 镜像由工作流自动清缓存同步。
 
+## 从 Telegram 群自动收插件
+
+在群里发 `.codaplugin`，仓库自己比对版本、换包、重建清单并推送，不用手动下载再拖进 `plugins/`。
+
+**一次性配置**
+
+1. 找 @BotFather 建机器人，拿到 Token。
+2. 把机器人拉进目标群；群设置里把它的 **Group Privacy 关掉**（BotFather → `/setprivacy` → Disable），否则它看不到群里的文件消息。
+3. 仓库 Settings → Secrets and variables → Actions 里加：
+   - `TG_BOT_TOKEN`：机器人 Token（必填）
+   - `TG_CHAT_ID`：只接受这个群的消息，例如 `-1001234567890`（必填，防止别的群投稿）
+   - `TG_ALLOWED_USERS`：可选，逗号分隔的发送者 user id，填了就只认这些人
+   - `TG_ALLOW_NEW_IDS`：可选，设为 `1` 才允许引入仓库里还没有的插件 id
+4. 之后 `.github/workflows/tg-ingest.yml` 每 10 分钟拉一次消息。
+
+**收件规则（都会在 Actions 日志里写明原因）**
+
+| 情况 | 处理 |
+| --- | --- |
+| 版本高于仓库里的 | 覆盖 `plugins/` 下的包，重建清单并推送 |
+| 版本相同/更低 | 跳过，只在日志里记一笔（同版本不同内容会特别标注） |
+| `plugin.json` 里的 id 不在本仓库 | 跳过（除非显式开了 `TG_ALLOW_NEW_IDS`） |
+| 发送者不在白名单 / 不是指定群 | 跳过 |
+| 不是合法 ZIP、缺 `plugin.json`、超过 8 MB | 跳过 |
+
+> Bot API 的下载上限是 20 MB，本仓库这些插件包都在几十 KB，不受影响。
+> 机器人只能拿到它入群之后的消息，历史文件需要重新发一次。
+
 ## 工作原理
 
 - `build_index.py` 会读取每个 `.codaplugin`（本质是 ZIP）内的 `plugin.json`，

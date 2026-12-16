@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Telegram 群内 .codaplugin 自动收件
+
+作用：拉取机器人收到的消息，挑出群里发来的 .codaplugin，校验是合法插件包、
+      且版本比本仓库里的高，才覆盖 plugins/ 下的包；随后由 build_index.py
+      重建清单并提交推送。
+
+需要的环境变量（GitHub Actions 里配成仓库 Secrets）：
+    TG_BOT_TOKEN     机器人 Token（@BotFather 拿）
+    TG_CHAT_ID       只接受这个群/频道的消息（必填，避免任意群都能投稿）
+    TG_ALLOWED_USERS 可选，逗号分隔的发送者 user id；填了就只认这些人
+    TG_ALLOW_NEW_IDS 可选，设为 1 允许引入仓库里还没有的插件 id
+
+用法：
+    python3 tools/tg_ingest.py            # 正常收件
+    python3 tools/tg_ingest.py --selftest # 只跑内置自检，不联网、不写文件
+"""
+import hashlib
+import io
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+import zipfile
+
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TOOLS_DIR)
+PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
+STATE_PATH = os.path.join(ROOT_DIR, "state", "telegram.json")
+
+MAX_BYTES = 8 * 1024 * 1024      # 8 MB：插件包通常几十 KB，超限基本是发错了
+TIMEOUT = 60
+
+
+# ---------------- 基础工具 ----------------
+
+def version_tuple(text):
+    parts = []
+    for chunk in str(text).strip().split("."):
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def sha256_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_manifest(data):
+    """从 .codaplugin（ZIP）里读 plugin.json；不是合法包就抛 ValueError。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if "plugin.json" not in archive.namelist():
+                raise ValueError("包内缺少 plugin.json")
+            info = archive.getinfo("plugin.json")
+            if info.file_size > 512 * 1024:
+                raise ValueError("plugin.json 过大")
+            manifest = json.loads(archive.read("plugin.json").decode("utf-8"))
+    except zipfile.BadZipFile:
+        raise ValueError("不是有效的 ZIP/.codaplugin")
+    if not isinstance(manifest, dict) or not manifest.get("id") or not manifest.get("version"):
+        raise ValueError("plugin.json 缺少 id 或 version")
+    return manifest
+
+
+def local_plugin_paths():
+    """仓库里已有的插件：id -> (路径, 版本)。"""
+    found = {}
+    if not os.path.isdir(PLUGINS_DIR):
+        return found
+    for name in sorted(os.listdir(PLUGINS_DIR)):
+        if not name.lower().endswith(".codaplugin"):
+            continue
+        path = os.path.join(PLUGINS_DIR, name)
+        try:
+            with open(path, "rb") as handle:
+                manifest = read_manifest(handle.read())
+        except (ValueError, OSError):
+            continue
+        found[str(manifest["id"])] = (path, str(manifest["version"]))
+    return found
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {"offset": 0, "seen": []}
+    state.setdefault("offset", 0)
+    state.setdefault("seen", [])
+    return state
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    state["seen"] = state["seen"][-500:]
+    with open(STATE_PATH, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+# ---------------- Telegram API ----------------
+
+def api(method, **params):
+    if not TOKEN:
+        raise RuntimeError("缺少 TG_BOT_TOKEN")
+    query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    if query:
+        url = f"{url}?{query}"
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not payload.get("ok"):
+        raise RuntimeError(f"{method} 失败：{payload.get('description')}")
+    return payload["result"]
+
+
+def download_file(file_id):
+    info = api("getFile", file_id=file_id)
+    path = info.get("file_path")
+    if not path:
+        raise RuntimeError("getFile 没有返回 file_path")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{path}"
+    with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+# ---------------- 主流程 ----------------
+
+def process_documents(updates, state):
+    """处理一批 update，返回 (改写结果列表, 是否动了插件目录)。"""
+    local = local_plugin_paths()
+    allow_ids = {x.strip() for x in os.environ.get("TG_ALLOW_NEW_IDS", "").split(",") if x.strip()}
+    allow_new = os.environ.get("TG_ALLOW_NEW_IDS", "").strip() == "1"
+    results = []
+    for update in updates:
+        state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
+        message = update.get("message") or update.get("channel_post") or {}
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
+            continue
+        sender = str((message.get("from") or {}).get("id", ""))
+        if ALLOWED_USERS and sender not in ALLOWED_USERS:
+            results.append(("跳过", f"发送者 {sender} 不在白名单", None))
+            continue
+        document = message.get("document")
+        if not document:
+            continue
+        name = str(document.get("file_name") or "")
+        if not name.lower().endswith(".codaplugin"):
+            continue
+        unique = str(document.get("file_unique_id") or document.get("file_id"))
+        if unique in state["seen"]:
+            continue
+        state["seen"].append(unique)
+
+        size = int(document.get("file_size") or 0)
+        if size > MAX_BYTES:
+            results.append(("跳过", f"{name} 超过 {MAX_BYTES // 1024 // 1024} MB", name))
+            continue
+        try:
+            data = download_file(document["file_id"])
+            manifest = read_manifest(data)
+        except Exception as error:
+            results.append(("跳过", f"{name} 无法解析：{error}", name))
+            continue
+
+        pid = str(manifest["id"])
+        offered = str(manifest["version"])
+        if pid not in local:
+            if not (allow_new or pid in allow_ids):
+                results.append(("跳过", f"{name} 的 id {pid} 不在本仓库，未允许新增", name))
+                continue
+            target = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin")
+            installed = None
+        else:
+            target, installed = local[pid]
+
+        if installed and version_tuple(offered) <= version_tuple(installed):
+            note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
+            results.append(("跳过", f"{pid} 已在 {installed}，收到 {offered}（{note}）", name))
+            continue
+
+        with open(target, "wb") as handle:
+            handle.write(data)
+        local[pid] = (target, offered)
+        results.append(("更新", f"{pid}：{installed or '（新插件）'} -> {offered}", os.path.basename(target)))
+    return results
+
+
+def selftest():
+    """离线自检：版本比大小、包校验、id 识别。"""
+    assert version_tuple("0.2.19") > version_tuple("0.2.18")
+    assert version_tuple("1.2.10") > version_tuple("1.2.9"), "多位数版本号要按数值比"
+    assert version_tuple("1.2") == version_tuple("1.2.0")
+    local = local_plugin_paths()
+    assert local, "plugins/ 目录里没有可读的插件包"
+    sample_id, (path, version) = next(iter(sorted(local.items())))
+    with open(path, "rb") as handle:
+        data = handle.read()
+    manifest = read_manifest(data)
+    assert manifest["id"] == sample_id and manifest["version"] == version
+    try:
+        read_manifest(b"not a zip")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("非 ZIP 内容应当被拒绝")
+    print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}")
+    return 0
+
+
+def main():
+    if "--selftest" in sys.argv:
+        return selftest()
+    if not TOKEN:
+        print("[错误] 缺少 TG_BOT_TOKEN")
+        return 1
+    if not CHAT_ID:
+        print("[错误] 缺少 TG_CHAT_ID：为避免任意群都能投稿，必须指定接收的群/频道")
+        return 1
+
+    state = load_state()
+    updates = api("getUpdates", offset=state["offset"], timeout=0, limit=100,
+                  allowed_updates=json.dumps(["message", "channel_post"]))
+    if not updates:
+        print("没有新消息")
+        save_state(state)
+        return 0
+
+    results = process_documents(updates, state)
+    save_state(state)
+    if not results:
+        print(f"处理 {len(updates)} 条消息，没有 .codaplugin")
+        return 0
+    for action, detail, file_name in results:
+        print(f"[{action}] {detail}")
+    updated = sum(1 for action, _, _ in results if action == "更新")
+    print(f"完成：{updated} 个插件已更新")
+    return 0
+
+
+TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+ALLOWED_USERS = {x.strip() for x in os.environ.get("TG_ALLOWED_USERS", "").split(",") if x.strip()}
+
+if __name__ == "__main__":
+    sys.exit(main())
