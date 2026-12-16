@@ -1,59 +1,14 @@
 {
-  "offset": 961263056,
+  "offset": 961263250,
   "seen": [
     "url:https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json",
     "AgAD8SEAAkrJEVU",
     "url:https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
   ],
   "last_run": {
-    "at": 1797393751,
+    "at": 1797396498,
     "kind": "ingest",
     "messages": 1,
-    "results": [
-      [
-        "跳过",
-        "applemusic 已在 0.2.19，源为 0.2.19"
-      ],
-      [
-        "跳过",
-        "bilibili 已在 1.2.1，源为 1.2.1"
-      ],
-      [
-        "跳过",
-        "bodian 已在 1.0.1，源为 1.0.1"
-      ],
-      [
-        "跳过",
-        "kugou 已在 1.1.0，源为 1.1.0"
-      ],
-      [
-        "跳过",
-        "kuwo 已在 1.20.1，源为 1.20.1"
-      ],
-      [
-        "跳过",
-        "migu 已在 0.9.2，源为 0.9.2"
-      ],
-      [
-        "跳过",
-        "netease 已在 1.1.0，源为 1.1.0"
-      ],
-      [
-        "跳过",
-        "qishui 已在 1.1.1，源为 1.1.1"
-      ],
-      [
-        "跳过",
-        "qq 已在 1.1.0，源为 1.1.0"
-      ],
-      [
-        "跳过",
-        "spotify 已在 1.0.0，源为 1.0.0"
-      ],
-      [
-        "跳过",
-        "youtube-music 已在 1.2.9，源为 1.2.9"
-      ]
-    ]
+    "results": []
   }
 }
