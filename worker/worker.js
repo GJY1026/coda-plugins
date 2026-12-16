@@ -36,7 +36,7 @@ const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method !== 'POST') return new Response('coda-bot ok');
 
     const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
@@ -58,7 +58,7 @@ export default {
       if ((message.chat || {}).type === 'private') {
         await handlePrivate(message, env);
       } else if (groupCommand(message.text)) {
-        await handleGroupCommand(message, env);
+        await handleGroupCommand(message, env, ctx);
       } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
       }
@@ -195,9 +195,10 @@ function groupCommand(text) {
  * 群里有人发「插件源」或点了 /start：
  *   1. 先私发内容给他；
  *   2. 私发成功就把群里那条命令消息删掉（机器人已是管理员，有删除权限）；
- *   3. 私发失败（对方从没私聊过机器人）就回一条提示让他先 /start，每人每天一次。
+ *   3. 私发失败（对方从没私聊过机器人）就回一条提示，提示本身也会自动撤掉，
+ *      不给群里留垃圾（提示先停留 HINT_LINGER 秒让人看见，然后自己删）。
  */
-async function handleGroupCommand(message, env) {
+async function handleGroupCommand(message, env, ctx) {
   const chat = message.chat || {};
   const from = message.from || {};
   const userId = from.id;
@@ -210,6 +211,9 @@ async function handleGroupCommand(message, env) {
   if (sent) {
     // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
     await deleteMessage(env, chat.id, message.message_id);
+    // 之前如果给他留过「先点 /start」的提示，也一起收掉
+    const stale = await recall(`hint-msg:${chat.id}:${userId}`);
+    if (stale) await deleteMessage(env, chat.id, Number(stale));
     return;
   }
 
@@ -218,14 +222,26 @@ async function handleGroupCommand(message, env) {
   await remember(key, 86400);
 
   const who = from.username ? `@${from.username}` : (from.first_name || '你');
-  await sendMessage(
+  const hintId = await sendMessage(
     env,
     chat.id,
-    `${who} 私发发不过去 —— 先点我头像发一句 /start，之后在这儿发「插件源」我就能私聊发给你。`,
+    `${who} 私发发不过去，删掉了 —— 先点我头像发一句 /start，之后在这儿发「插件源」我就能私聊发给你。`,
     false,
     message.message_id,
   );
+  if (!hintId) return;
+
+  await rememberValue(`hint-msg:${chat.id}:${userId}`, hintId, 86400);
+  // 提示先留 HINT_LINGER 秒，随后自动删除（借 waitUntil 撑住这次请求）
+  ctx.waitUntil(
+    (async () => {
+      await sleep(HINT_LINGER * 1000);
+      await deleteMessage(env, chat.id, hintId);
+    })(),
+  );
 }
+
+const HINT_LINGER = 20;
 
 /** 删掉群里的一条消息（需要机器人是管理员且有删除消息权限） */
 async function deleteMessage(env, chatId, messageId) {
@@ -323,8 +339,17 @@ async function sendMessage(env, chatId, text, withCommands = false, replyTo = nu
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!response.ok) console.error('sendMessage 失败', response.status, await response.text());
-  return response.ok;
+  if (!response.ok) {
+    console.error('sendMessage 失败', response.status, await response.text());
+    return false;
+  }
+  // 返回消息 id（真值），调用方拿它去撤自己的话；失败返回 false
+  try {
+    const data = await response.json();
+    return (data && data.result && data.result.message_id) || true;
+  } catch {
+    return true;
+  }
 }
 
 /** 轻量去重：借边缘缓存记一笔，不必额外建 KV */
@@ -346,6 +371,33 @@ async function remember(key, ttl) {
   } catch {
     // 缓存不可用就退化成每次都提示，不影响主流程
   }
+}
+
+/** 存一个具体值（比如提示消息的 id），用来事后把它撤掉 */
+async function rememberValue(key, value, ttl) {
+  try {
+    await caches.default.put(
+      new Request(`https://coda-bot.internal/${encodeURIComponent(key)}`),
+      new Response(String(value), { headers: { 'Cache-Control': `max-age=${ttl}` } }),
+    );
+  } catch {
+    // 同上，缓存不可用就当没记
+  }
+}
+
+async function recall(key) {
+  try {
+    const hit = await caches.default.match(new Request(`https://coda-bot.internal/${encodeURIComponent(key)}`));
+    if (!hit) return null;
+    const value = (await hit.text()).trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** 行首的 /cmd 标成可点指令；JS 字符串本身就是 UTF-16，偏移直接可用 */
