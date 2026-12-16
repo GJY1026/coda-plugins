@@ -82,8 +82,27 @@ def upload():
               {"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
 
+def deploy_latest():
+    """PUT 脚本只是上传，要让新代码真的生效必须再建一个 deployment。"""
+    versions = cf("GET", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/versions")
+    items = (versions.get("items") or []) if isinstance(versions, dict) else []
+    if not items:
+        return None
+    newest = sorted(items, key=lambda v: v.get("number", 0))[-1]
+    body = json.dumps({"strategy": "percentage",
+                       "versions": [{"version_id": newest["id"], "percentage": 100}]}).encode()
+    return cf("POST", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/deployments", body,
+              {"Content-Type": "application/json"})
+
+
+def enable_workers_dev():
+    body = json.dumps({"enabled": True, "previews_enabled": False}).encode()
+    return cf("POST", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/subdomain", body,
+              {"Content-Type": "application/json"})
+
+
 def put_secret(name, value):
-    body = json.dumps({"name": name, "text": value, "type": "secret"}).encode()
+    body = json.dumps({"name": name, "text": value, "type": "secret_text"}).encode()
     return cf("PUT", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/secrets", body,
               {"Content-Type": "application/json"})
 
@@ -139,8 +158,9 @@ def webhook_info():
 
 
 def status():
-    print("Worker:", json.dumps(cf("GET", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}"),
-                               ensure_ascii=False)[:200])
+    scripts = cf("GET", f"/accounts/{account_id()}/workers/scripts")
+    mine = [s for s in scripts if s.get("id") == SCRIPT_NAME]
+    print("Worker:", json.dumps(mine[0] if mine else scripts, ensure_ascii=False)[:300])
     info = webhook_info()
     print("Webhook:", info.get("url") or "（没设）")
     print("待处理:", info.get("pending_update_count"), "最近错误:", info.get("last_error_message") or "无")
@@ -151,23 +171,26 @@ def main():
         status()
         return 0
 
-    print("[1/4] 上传 worker.js")
+    print("[1/5] 上传 worker.js")
     upload()
-    print("[2/4] 写入 secrets")
+    print("[2/5] 发布版本")
+    deploy_latest()
+    print("[3/5] 写入 secrets")
     secret = os.environ.get("WEBHOOK_SECRET") or secrets.token_urlsafe(24)
     put_secret("TG_BOT_TOKEN", os.environ.get("TG_BOT_TOKEN", "").strip())
     put_secret("ADMIN_CHAT_ID", admin_chat_id())
     put_secret("WEBHOOK_SECRET", secret)
     put_secret("GITHUB_TOKEN", gh_token())
     put_secret("REPO", "GJY1026/coda-plugins")
-    print("[3/4] 取 workers.dev 子域")
+    print("[4/5] 开通 workers.dev 并取子域")
     sub = workers_subdomain()
     if not sub:
         raise SystemExit("这个账号还没开 workers.dev 子域，去 Workers 页面点一下开通再跑")
+    enable_workers_dev()
     url = f"https://{SCRIPT_NAME}.{sub}.workers.dev/"
-    print("[4/4] 设置 webhook ->", url)
+    print("[5/5] 设置 webhook ->", url)
     set_webhook(url, secret)
-    print("[完成] 机器人已经改成实时模式")
+    print("[完成] 机器人已经改成实时模式（webhook 已挂）")
     status()
     return 0
 
