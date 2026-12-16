@@ -316,9 +316,9 @@ async function handleGroupCommand(message, env, ctx) {
     : kind === 'plugins' ? await pluginsText()
     : kind === 'install' ? installText()
     : HELP_GROUP;
-  // 只删「明确在向机器人要东西」的那条：slash 命令、或单独一个「插件源」
-  const isCommand = String(message.text || '').trim().startsWith('/');
-  const removable = Boolean(message.message_id) && (isCommand || kind === 'source');
+  // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
+  // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
+  const removable = Boolean(message.message_id);
   const privateBody = `${body}\n\n（只有你能看到，过一会儿自动消失）`;
 
   // 1) 首选：群内只有他可见的临时消息
