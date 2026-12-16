@@ -23,8 +23,7 @@ const BOT_USERNAME = 'guoxiaoyangcodabot';
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
 const HELP_GROUP = `🗂 Coda 插件源
 
-点下面的按钮，结果只有你能看到
-懒得点，就复制这条地址：
+点下面的按钮，或直接复制这条地址
 ${INDEX_URL}`;
 
 // 按钮组：动能自己走，别让人记指令
@@ -327,7 +326,7 @@ async function handleGroupCommand(message, env, ctx) {
   // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
   // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
   const removable = Boolean(message.message_id);
-  const privateBody = `${body}\n\n（只有你能看到，过一会儿自动消失）`;
+  const privateBody = body;
 
   // 1) 首选：群内只有他可见的临时消息
   if (await sendEphemeral(env, chat.id, userId, privateBody, PANEL_KEYBOARD)) {
@@ -349,7 +348,7 @@ async function handleGroupCommand(message, env, ctx) {
   // 3) 兜底：先再试一次 ephemeral（上一次可能只是网络抖动），还是不行才公开发一条自我撤回的提示
   const who = from.username ? `@${from.username}` : (from.first_name || '你');
   const hintText = `${who} 我私发不过去 —— 先点我头像发一句 /start，回来发「菜单」就能收到。`;
-  if (await sendEphemeral(env, chat.id, userId, `${hintText}\n\n（这句只有你能看到）`)) return;
+  if (await sendEphemeral(env, chat.id, userId, hintText)) return;
 
   const key = `source-hint:${chat.id}:${userId}`;
   if (await cached(key)) return;
@@ -440,7 +439,7 @@ async function handleCallback(cq, env) {
     await answerCallback(env, cq.id, null);
     return;
   }
-  const ok = await sendEphemeral(env, chat.id, userId, `${body}\n\n（只有你能看到）`, PANEL_KEYBOARD);
+  const ok = await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD);
   if (!ok) await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD);
   await answerCallback(env, cq.id, null);
 }
@@ -722,7 +721,7 @@ async function answerSourceAsk(message, env, kind) {
   if (await cached(key)) return;
   await remember(key, 600);
 
-  const body = `${sourceBrief()}\n\n（这条只有你能看到，以后不用在群里问啦）`;
+  const body = sourceBrief();
   const delivered = (await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD))
     || (await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD)); // 私聊也算安静，发不出去就算了
 
