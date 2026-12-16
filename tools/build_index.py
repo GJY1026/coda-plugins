@@ -110,7 +110,8 @@ def main():
         try:
             meta = read_plugin_meta(full)
             pid = str(meta["id"])
-            name = local_text(meta["name"])
+            # 群友投的包不一定写了 name，缺了就让清单退化成 id，别整轮 KeyError 挂掉
+            name = local_text(meta.get("name") or pid)
             version = str(meta["version"])
             # 渠道分类：plugin.json 可选声明 "channel": "test"；缺省为正式版。
             channel = str(meta.get("channel", "stable")).lower()

@@ -319,6 +319,31 @@ export default {
         } catch (error) {
           out.pendingCacheError = String(error);
         }
+        // ?runs=1 + x-selftest-key：看最近几次收件工作流的真实耗时（判断同步快不快，只读）
+        const runsKey = request.headers.get('x-selftest-key') || '';
+        if (url.searchParams.has('runs') && runsKey && runsKey === env.WEBHOOK_SECRET) {
+          try {
+            const repo = env.REPO || 'GJY1026/coda-plugins';
+            const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/tg-ingest.yml/runs?per_page=5`, {
+              headers: {
+                Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'coda-plugins-worker',
+              },
+            });
+            const data = await res.json();
+            out.ingestRuns = (data.workflow_runs || []).map((run) => ({
+              at: run.created_at,
+              event: run.event,
+              status: run.status,
+              result: run.conclusion,
+              startDelaySec: run.run_started_at ? Math.round((Date.parse(run.run_started_at) - Date.parse(run.created_at)) / 1000) : null,
+              runSec: run.updated_at && run.run_started_at ? Math.round((Date.parse(run.updated_at) - Date.parse(run.run_started_at)) / 1000) : null,
+            }));
+          } catch (error) {
+            out.ingestRunsError = String(error);
+          }
+        }
         // 自测口的统一门槛：必须在请求头 x-selftest-key 里带 WEBHOOK_SECRET。
         // 以前是写进 URL（?seedpending=<密钥>），只要健康口地址泄露就能被别人触发假投稿，
         // 而且密钥会留在访问日志里，所以改成请求头。
@@ -362,6 +387,38 @@ export default {
               text: '同步自测（可忽略）',
             },
           });
+        }
+        // 自测口：?reviewdemo=1 + x-selftest-key 发一张「源里没有的插件」样例卡（按钮是真的，数据是假的）
+        if (out.selftest && url.searchParams.has('reviewdemo')) {
+          try {
+            const stamp = Math.floor(Date.now() / 1000);
+            const demo = {
+              uid: `demo${stamp}`,
+              pid: 'demo-plugin',
+              name: '示例插件',
+              version: '1.0.0',
+              author: '锅小洋',
+              desc: '这是一张样例卡：真有人发新插件的时候，你看到的就是这个样子。',
+              fileName: 'demo-plugin.codaplugin',
+              size: 512 * 1024,
+              fileId: 'demo',
+              sender: '示例群友（8839627849）',
+              senderId: '0',
+              chatId: await groupChatId(env),
+              messageId: 0,
+              threadId: 0,
+              at: stamp,
+            };
+            const sent = await sendReviewCard(env, demo);
+            out.reviewDemoUid = demo.uid;
+            out.reviewDemo = { messageId: sent.messageId, saved: sent.saved, text: sent.text };
+            if (sent.messageId) {
+              await sendMessage(env, String(env.ADMIN_CHAT_ID || ''),
+                '（上面那张是样例卡：数据是假的，点按钮会真的派发，后台会记一条「无法解析」，不会动插件源）');
+            }
+          } catch (error) {
+            out.reviewDemo = { ok: false, detail: String((error && error.stack) || error) };
+          }
         }
         // 自测口：?donate=1 + x-selftest-key 真的发一次赞助图给管理员，把 Telegram 的原文回给你
         if (out.selftest && url.searchParams.has('donate')) {
@@ -460,7 +517,9 @@ async function route(update, env, ctx) {
     } else if (groupCommand(message.text)) {
       await handleGroupCommand(message, env, ctx);
     } else if (looksLikeSubmission(message)) {
-      await forwardToGitHub(update, env);
+      // 源里没有的插件先拦下来私聊问管理员，别默默丢掉（见 holdUnknownPlugin）
+      const held = await holdUnknownPlugin(update, env);
+      if (!held) await forwardToGitHub(update, env);
     } else {
       const decision = await decideAsk(message, env);
       if (decision.rule) {
@@ -1395,6 +1454,63 @@ async function handleCallback(cq, env) {
     } catch { /* 读不到就只能提示他重新发菜单 */ }
   }
 
+  // 群里那张「源里没有的插件」卡片：收 / 不收，只有管理员能点
+  if (data.startsWith('q:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    const parts = data.split(':');
+    const act = parts[1] || '';
+    const uid = parts.slice(2).join(':');
+    const card = cq.message || {};
+    const cardChat = String((card.chat || {}).id || userId);
+    const cardId = card.message_id;
+    const rawCardText = String(card.text || '');
+    let item = null;
+    try {
+      item = await readReviewItem(env, uid, rawCardText);
+    } catch {
+      item = null;
+    }
+    // 回写卡片时把「凭据」那行去掉，免得越叠越长
+    const base = rawCardText.split(/\n/).filter((line) => !line.startsWith('#r')).join('\n').trim();
+
+    if (act === 'n') {
+      await answerCallback(env, cq.id, '已忽略，源没动');
+      await editCard(env, cardChat, cardId, `${base}\n\n🚫 已忽略，插件源没有变化。`, { inline_keyboard: [] });
+      return;
+    }
+
+    if (!item) {
+      await answerCallback(env, cq.id, '这条记录过期了');
+      await editCard(env, cardChat, cardId,
+        `${base}\n\n⌛ 这条记录过期了（超过 7 天，或者当时没存进 KV），让他再发一次。`,
+        { inline_keyboard: [] });
+      return;
+    }
+
+    await answerCallback(env, cq.id, '收到，正在处理');
+    const update = rebuildApprovedUpdate(item);
+    const res = await pushUpdateToGitHub(env, update);
+    // 收下之后按钮就撤掉（只留「打开原消息」），免得手抖点两下重复入库
+    const keepLink = messageLink(item.chatId, item.messageId, item.threadId);
+    const keepKeyboard = keepLink
+      ? { inline_keyboard: [[{ text: '🔗 打开原消息', url: keepLink }]] }
+      : { inline_keyboard: [] };
+    if (res.ok) {
+      await editCard(env, cardChat, cardId,
+        `${base}\n\n✅ 已交后台写进源，大约 20～30 秒清单就更新，写入结果会另外发一条给你。`, keepKeyboard);
+    } else {
+      const queued = await enqueuePendingDispatch(env, update);
+      await editCard(env, cardChat, cardId,
+        `${base}\n\n⚠️ 通知 GitHub 失败（${res.status || '网络'}）${queued
+          ? '，已排队，下一轮定时任务自动补交'
+          : '，也没排上队；点一下「🔄 现在核对上游」或让他重发一次'}。`, null);
+    }
+    return;
+  }
+
   // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
   if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:') || data.startsWith('v:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
@@ -1894,6 +2010,280 @@ async function forwardToGitHub(update, env) {
   return false;
 }
 
+// ---------------- 群里发来「源里没有」的插件：先拦下来问管理员 ----------------
+//
+// 默认策略是不给群里陌生人自动新增插件 id（TG_ALLOW_NEW_IDS 没配就是拒）。
+// 但「跳过」只落在日志里，管理员根本不知道有人投过东西，所以转发之前先自己看一眼包：
+//   id 已经在清单里 → 照常转发，走原来的版本比较
+//   id 是新的       → 不发 GitHub，改私聊一张卡片，等管理员点「收进插件源」
+//   解析不了（太大 / 不是 ZIP / 没 plugin.json）→ 原样交回 Actions 去记账
+
+const MAX_HOLD_BYTES = 8 * 1024 * 1024;
+const REVIEW_TTL = 7 * 24 * 3600;
+
+/** 读 Telegram 上的文件（cloud API 单文件 20MB，我们自己的上限是 8MB） */
+async function tgFileBytes(env, fileId) {
+  const meta = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`);
+  const info = await meta.json().catch(() => ({}));
+  const path = info && info.ok && info.result && info.result.file_path;
+  if (!path) throw new Error((info && info.description) || 'getFile 失败');
+  const file = await fetch(`https://api.telegram.org/file/bot${env.TG_BOT_TOKEN}/${path}`);
+  if (!file.ok) throw new Error(`下载失败 ${file.status}`);
+  return file.arrayBuffer();
+}
+
+/** 从 .codaplugin（就是个 ZIP）里只抽出 plugin.json：不落盘、不引库 */
+async function zipManifest(buffer) {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  let eocd = -1;
+  const floor = Math.max(0, buffer.byteLength - 66000);
+  for (let i = buffer.byteLength - 22; i >= floor; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是 ZIP');
+  const total = view.getUint16(eocd + 10, true);
+  let ptr = view.getUint32(eocd + 16, true);
+  for (let n = 0; n < total; n += 1) {
+    if (view.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOff = view.getUint32(ptr + 42, true);
+    const name = new TextDecoder().decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    if (name === 'plugin.json') {
+      if (view.getUint32(localOff, true) !== 0x04034b50) throw new Error('ZIP 本地头不对');
+      const start = localOff + 30 + view.getUint16(localOff + 26, true) + view.getUint16(localOff + 28, true);
+      const raw = bytes.subarray(start, start + compSize);
+      let plain = raw;
+      if (method === 8) {
+        const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        plain = new Uint8Array(await new Response(stream).arrayBuffer());
+      } else if (method !== 0) {
+        throw new Error(`压缩方式 ${method} 不支持`);
+      }
+      return JSON.parse(new TextDecoder().decode(plain));
+    }
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error('包内没有 plugin.json');
+}
+
+/** plugin.json 里的名字可能是多语言对象（{zh-Hans: 'Apple Music', en: …}），取一个能看的 */
+function manifestText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object') {
+    for (const key of ['zh-Hans', 'zh-Hant', 'zh', 'en', 'default']) {
+      if (typeof value[key] === 'string' && value[key]) return value[key];
+    }
+    const first = Object.values(value).find((v) => typeof v === 'string' && v);
+    return first || '';
+  }
+  return String(value);
+}
+
+/** 清单里现有的 id；读不到清单就返回 null —— 宁可放行，也别把正常更新全拦下来 */
+async function pluginIdSet() {
+  const index = await fetchJson(INDEX_URL);
+  if (!index || !Array.isArray(index.plugins)) return null;
+  return new Set(index.plugins.map((p) => String((p && p.id) || '')));
+}
+
+/** 私聊卡片的 id 用 file_unique_id 前 40 位，正好塞得进 callback_data（上限 64 字节） */
+function reviewUid(doc) {
+  return String(doc.file_unique_id || doc.file_id || '').slice(0, 40);
+}
+
+/** 私有群的 t.me/c/ 链接：-1005717500651 → 5717500651，话题里再带 ?thread= */
+function messageLink(chatId, messageId, threadId) {
+  if (!chatId || !messageId) return '';
+  const inner = String(chatId).replace(/^-100/, '');
+  const base = `https://t.me/c/${inner}/${messageId}`;
+  return threadId ? `${base}?thread=${threadId}` : base;
+}
+
+function bytesText(size) {
+  const n = Number(size || 0);
+  if (!n) return '大小未知';
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function reviewText(item) {
+  const lines = ['🆕 群里有人发了个源里没有的插件', ''];
+  lines.push(`📦 ${item.name}`);
+  lines.push(`🆔 ${item.pid}`);
+  if (item.version) lines.push(`🏷 版本 ${item.version}`);
+  if (item.author) lines.push(`👤 作者 ${item.author}`);
+  if (item.desc) lines.push(`📝 ${String(item.desc).replace(/\s+/g, ' ').slice(0, 200)}`);
+  lines.push(`📎 ${item.fileName} · ${bytesText(item.size)}`);
+  lines.push(`👥 发送者 ${item.sender}`);
+  lines.push(`🕒 ${dayKeyOf(item.at)} ${shortTime(item.at)}（北京时间）`);
+  lines.push('');
+  lines.push('点「✅ 收进插件源」才会真的写进去，写完约 20～30 秒清单就更新；点「🚫 不收」就当没发生，源一点不动。');
+  return lines.join('\n');
+}
+
+function reviewKeyboard(item) {
+  const rows = [[
+    { text: '✅ 收进插件源', callback_data: `q:y:${item.uid}` },
+    { text: '🚫 不收', callback_data: `q:n:${item.uid}` },
+  ]];
+  const link = messageLink(item.chatId, item.messageId, item.threadId);
+  if (link) rows.push([{ text: '🔗 打开原消息', url: link }]);
+  return { inline_keyboard: rows };
+}
+
+/** 把待审项压成一行凭据：KV 写额度用满时，靠卡片正文自己把信息带过去 */
+function encodeReview(item) {
+  const slim = {
+    p: item.pid, f: item.fileId, n: item.fileName, s: item.size,
+    c: item.chatId, m: item.messageId, t: item.threadId,
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(slim));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeReview(text) {
+  const hit = String(text || '').split('\n').reverse().find((line) => line.startsWith('#r'));
+  if (!hit) return null;
+  try {
+    const b64 = hit.slice(2).trim().replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const slim = JSON.parse(new TextDecoder().decode(bytes));
+    return {
+      fromCard: true,
+      pid: String(slim.p || ''),
+      fileId: String(slim.f || ''),
+      fileName: String(slim.n || ''),
+      size: Number(slim.s || 0),
+      chatId: String(slim.c || ''),
+      messageId: Number(slim.m || 0),
+      threadId: Number(slim.t || 0),
+    };
+  } catch (error) {
+    console.error('凭据解不开', error && error.message);
+    return null;
+  }
+}
+
+/**
+ * 发一张待审卡：先试 KV（7 天可查、跨机房都能读），写不进去就把凭据塞进正文，
+ * 这样即使当天 KV 写额度用完，按钮点下去照样能收。
+ */
+async function sendReviewCard(env, item) {
+  let saved = false;
+  try {
+    await env.STATS.put(`review:${item.uid}`, JSON.stringify(item), { expirationTtl: REVIEW_TTL });
+    saved = true;
+  } catch (error) {
+    console.error('待审项存不进 KV（写额度可能用完了）', error && error.message);
+  }
+  const text = reviewText(item) + (saved
+    ? ''
+    : `\n\n（今天 KV 写额度满了，这条靠下面这行找回，别删这张卡）\n#r${encodeReview(item)}`);
+  const messageId = await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, reviewKeyboard(item));
+  return { saved, messageId, text };
+}
+
+/** 取待审项：KV 优先，没有再退回卡片正文里的凭据 */
+async function readReviewItem(env, uid, cardText) {
+  try {
+    const raw = await env.STATS.get(`review:${uid}`);
+    if (raw) {
+      const item = JSON.parse(raw);
+      if (item && item.pid && item.fileId) return item;
+    }
+  } catch (error) {
+    console.error('读待审项失败', error && error.message);
+  }
+  const fallback = decodeReview(cardText);
+  if (fallback && fallback.pid && fallback.fileId) {
+    return { ...fallback, uid, name: fallback.pid, version: '', author: '', desc: '', sender: '（KV 额度满，仅凭卡片信息）', senderId: '0', at: 0 };
+  }
+  return null;
+}
+
+/** 批准后重放给 Actions 的那条「投稿」，字段够收件脚本用就行 */
+function rebuildApprovedUpdate(item) {
+  const message = {
+    message_id: Number(item.messageId || 0) || Math.floor(Date.now() / 1000),
+    date: Number(item.at || Math.floor(Date.now() / 1000)),
+    chat: { id: Number(item.chatId), type: 'supergroup', title: 'Coda Music' },
+    from: { id: Number(item.senderId) || 0, first_name: item.sender || '群友', is_bot: false },
+    document: {
+      file_id: item.fileId,
+      file_unique_id: item.uid,
+      file_name: item.fileName,
+      file_size: Number(item.size) || 0,
+    },
+  };
+  if (item.threadId) message.message_thread_id = Number(item.threadId);
+  return { update_id: Math.floor(Date.now() / 1000), approved: [item.pid], message };
+}
+
+/**
+ * 拦截判断：真的是「源里没有的新插件」就发卡片并返回 true（这条不转发了）；
+ * 其余情况一律返回 false，交回原来那条路，行为不变。
+ */
+async function holdUnknownPlugin(update, env) {
+  const message = update.message || update.channel_post || {};
+  const doc = message.document || {};
+  const fileName = String(doc.file_name || '');
+  if (!/\.codaplugin$/i.test(fileName)) return false;
+  if (!env.STATS || !env.TG_BOT_TOKEN || !env.ADMIN_CHAT_ID) return false;
+  const size = Number(doc.file_size || 0);
+  if (!doc.file_id || size > MAX_HOLD_BYTES) return false;
+
+  const uid = reviewUid(doc);
+  try {
+    if (await env.STATS.get(`review:${uid}`)) return false; // 已经问过一次了，别重复刷屏
+  } catch { /* 读不到就当没问过 */ }
+
+  let manifest = null;
+  try {
+    manifest = await zipManifest(await tgFileBytes(env, doc.file_id));
+  } catch (error) {
+    console.error('读包失败，交回 Actions 记录', String((error && error.message) || error));
+    return false;
+  }
+  const pid = String((manifest && manifest.id) || '').trim();
+  if (!pid) return false;
+
+  const ids = await pluginIdSet();
+  if (!ids) return false;          // 清单读不到，别乱拦
+  if (ids.has(pid)) return false;  // 已有插件的新版本，走原来的比较流程
+
+  const item = {
+    uid,
+    pid,
+    name: manifestText(manifest.name) || pid,
+    version: String(manifest.version || ''),
+    author: manifestText(manifest.author),
+    desc: manifestText(manifest.description),
+    fileName,
+    size,
+    fileId: String(doc.file_id),
+    sender: personName(message.from || {}),
+    senderId: String((message.from || {}).id || ''),
+    chatId: String((message.chat || {}).id || ''),
+    messageId: Number(message.message_id || 0),
+    threadId: Number(message.message_thread_id || 0),
+    at: Number(message.date || Math.floor(Date.now() / 1000)),
+  };
+
+  await sendReviewCard(env, item);
+  await recordSubmission(env, message);
+  return true;
+}
+
 // ---------------- 投稿转发：自带重试 + 本地排队补交 ----------------
 
 const PENDING_KEY = 'meta:dispatch_pending';
@@ -1902,8 +2292,12 @@ const PENDING_MAX = 20;
 const PENDING_TRYS = 12;
 
 /** 真的去敲 GitHub 的 dispatch 口：网络错/5xx/429 重试，4xx 直接放弃（重试没意义） */
-async function pushUpdateToGitHub(env, update) {
+async function pushUpdateToGitHub(env, update, extra = null) {
   const repo = env.REPO || 'GJY1026/coda-plugins';
+  // 管理员点了「收进插件源」的那一条，要在 payload 里带上批准名单，收件脚本才敢新增 id
+  const payload = { update };
+  if (update && Array.isArray(update.approved) && update.approved.length) payload.approved = update.approved;
+  if (extra) Object.assign(payload, extra);
   let last = { ok: false, status: 0, detail: '未尝试' };
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -1915,7 +2309,7 @@ async function pushUpdateToGitHub(env, update) {
           'User-Agent': 'coda-plugins-worker',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
+        body: JSON.stringify({ event_type: 'tg_update', client_payload: payload }),
       });
       if (response.ok) return { ok: true, status: response.status, attempt };
       const detail = (await response.text()).slice(0, 300);
@@ -2495,6 +2889,23 @@ async function sendMessage(env, chatId, text, withCommands = false, replyTo = nu
   } catch {
     return true;
   }
+}
+
+/** 改一张已经发出去的卡片（按钮传 null 就保留原样，传 {inline_keyboard: []} 就清空） */
+async function editCard(env, chatId, messageId, text, keyboard) {
+  if (!chatId || !messageId) return false;
+  const body = { chat_id: chatId, message_id: messageId, text, disable_web_page_preview: true };
+  if (keyboard !== undefined && keyboard !== null) body.reply_markup = keyboard;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/editMessageText`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    console.error('editMessageText 失败', response.status, await response.text());
+    return false;
+  }
+  return true;
 }
 
 /** 轻量去重：借边缘缓存记一笔，不必额外建 KV */

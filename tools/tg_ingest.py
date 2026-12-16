@@ -345,15 +345,22 @@ def _url_cooling(state, link, now=None):
     return False
 
 
-def process_documents(updates, state):
-    """处理一批 update，返回 (结果列表, 是否动了插件目录)。"""
+def process_documents(updates, state, approved=()):
+    """处理一批 update，返回 (结果列表, 是否动了插件目录)。
+
+    approved：管理员在私聊卡片上点了「收进插件源」的插件 id 名单。
+    只对这一次 payload 生效 —— 等于「这一个 id 我人工看过了」，不动全局开关。
+    """
     local = local_plugin_paths()
     allow_ids = {x.strip() for x in os.environ.get("TG_ALLOW_NEW_IDS", "").split(",") if x.strip()}
     allow_new = os.environ.get("TG_ALLOW_NEW_IDS", "").strip() == "1"
+    approved = {str(x).strip() for x in (approved or []) if str(x).strip()}
+    allow_ids |= approved
     results = []
     for update in updates:
         try:
-            state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
+            if not approved:  # 批准重放的 update_id 是 Worker 现造的，别拿去推 offset
+                state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
             message = update.get("message") or update.get("channel_post") or {}
             chat = message.get("chat") or {}
             if chat.get("type") == "private":
@@ -363,7 +370,7 @@ def process_documents(updates, state):
             if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
                 continue
             sender = str((message.get("from") or {}).get("id", ""))
-            if ALLOWED_USERS and sender not in ALLOWED_USERS:
+            if ALLOWED_USERS and sender not in ALLOWED_USERS and not approved:
                 results.append(("跳过", f"发送者 {sender} 不在白名单", None))
                 continue
             document = message.get("document")
@@ -473,7 +480,7 @@ def selftest():
 
 
 def _payload_update():
-    """--payload <文件>：从 GitHub repository_dispatch 的事件里取出这一条 update。"""
+    """--payload <文件>：从 repository_dispatch 的事件里取出这一条 update 和批准名单。"""
     if "--payload" not in sys.argv:
         return None
     index = sys.argv.index("--payload")
@@ -492,7 +499,17 @@ def _payload_update():
     if not isinstance(update, dict):
         print("[跳过] 事件里没有 client_payload.update（手动触发或类型不对）")
         return None
-    return update
+    approved = payload.get("approved")
+    if isinstance(approved, str):
+        approved = [approved]
+    if not isinstance(approved, list):
+        approved = []
+    approved = [str(x).strip() for x in approved if str(x).strip()]
+    # update 里也带一份（Worker 的重试队列就是这么存的），两处都认
+    for extra in (update.get("approved"),):
+        if isinstance(extra, list):
+            approved += [str(x).strip() for x in extra if str(x).strip() and str(x).strip() not in approved]
+    return update, approved
 
 
 def main():
@@ -507,7 +524,8 @@ def main():
         return 0
 
     # Cloudflare Worker 收到群消息会立刻 dispatch 过来，这里只处理那一条，不用轮询
-    single = _payload_update()
+    got = _payload_update()
+    single, approved = (got if got else (None, []))
     if single is None and "--payload" in sys.argv:
         return 0  # 手动触发或事件类型不对，不退回轮询（webhook 模式下轮询会 409）
     if single is not None:
@@ -516,16 +534,18 @@ def main():
         # 处理过就跳过，免得同一个插件包被收两遍（多打一次包、多推一个提交）。
         update_id = single.get("update_id")
         handled = state.setdefault("seen_updates", [])
-        if update_id is not None and update_id in handled:
+        if not approved and update_id is not None and update_id in handled:
             print(f"[跳过] update {update_id} 已经收过，不重复处理")
             return 0
-        results = process_documents([single], state)
-        if update_id is not None:
+        if approved:
+            print(f"[批准] 管理员批准新增：{'、'.join(approved)}")
+        results = process_documents([single], state, approved)
+        if not approved and update_id is not None:
             handled.append(update_id)
             state["seen_updates"] = handled[-300:]
         state["last_run"] = {
             "at": int(time.time()),
-            "kind": "ingest",
+            "kind": "approve" if approved else "ingest",
             "messages": 1,
             "results": [[a, d] for a, d, _ in results],
         }
