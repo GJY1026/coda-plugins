@@ -647,6 +647,9 @@ async function handlePrivate(message, env) {
   } else if (command === '/待审' || command === '待审' || command === '/pending' || command === '收件箱') {
     const inbox = await reviewInbox(env);
     await sendMessage(env, chatId, inbox.text, false, null, inbox.keyboard);
+  } else if (['source', 'plugins', 'install'].includes(groupCommand(text))) {
+    // 你自己在私聊发「插件源 / 清单 / 装法」，回的就是群友会拿到的那张卡，方便先看一眼再决定要不要发群
+    await sendMessage(env, chatId, await cardText(groupCommand(text)), false, null, PANEL_KEYBOARD);
   } else if (groupCommand(text) === 'donate') {
     const sent = await sendDonate(env, chatId, null);
     if (!sent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
