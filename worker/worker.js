@@ -57,6 +57,8 @@ export default {
     try {
       if ((message.chat || {}).type === 'private') {
         await handlePrivate(message, env);
+      } else if (isSourceAsk(message.text)) {
+        await handleGroupSourceAsk(message, env);
       } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
       }
@@ -174,6 +176,43 @@ async function logText() {
   return lines.join('\n');
 }
 
+// ---------------- 群里有人要插件源 ----------------
+
+const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
+
+function isSourceAsk(text) {
+  const value = String(text || '').trim();
+  return !!value && SOURCE_WORDS.includes(value);
+}
+
+/**
+ * 群里发「插件源」：优先私发给他。
+ * Telegram 不允许机器人主动私聊没跟它说过话的人，这种情况回他一条让先点机器人 /start。
+ * 同一个人一天只提示一次，不刷屏。
+ */
+async function handleGroupSourceAsk(message, env) {
+  const chat = message.chat || {};
+  const from = message.from || {};
+  const userId = from.id;
+  if (!userId) return;
+
+  const sent = await sendMessage(env, String(userId), await sourceText());
+  if (sent) return; // 私发成功，群里保持安静
+
+  const key = `source-hint:${chat.id}:${userId}`;
+  if (await cached(key)) return;
+  await remember(key, 86400);
+
+  const who = from.username ? `@${from.username}` : (from.first_name || '你');
+  await sendMessage(
+    env,
+    chat.id,
+    `${who} 插件源信息我私发不过去 —— 先点我头像发一句 /start，之后发「插件源」我就能私发给你。`,
+    false,
+    message.message_id,
+  );
+}
+
 // ---------------- 群里的投稿 ----------------
 
 /** 群里 3600 人，普通聊天不要往 GitHub 送：只有文件或插件链接才转 */
@@ -239,7 +278,7 @@ async function fetchJson(url) {
   }
 }
 
-async function sendMessage(env, chatId, text, withCommands = false) {
+async function sendMessage(env, chatId, text, withCommands = false, replyTo = null) {
   const body = {
     chat_id: chatId,
     text,
@@ -249,12 +288,35 @@ async function sendMessage(env, chatId, text, withCommands = false) {
     const entities = commandEntities(text);
     if (entities.length) body.entities = entities;
   }
+  if (replyTo) body.reply_to_message_id = replyTo;
   const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!response.ok) console.error('sendMessage 失败', response.status, await response.text());
+  return response.ok;
+}
+
+/** 轻量去重：借边缘缓存记一笔，不必额外建 KV */
+async function cached(key) {
+  try {
+    const hit = await caches.default.match(new Request(`https://coda-bot.internal/${encodeURIComponent(key)}`));
+    return !!hit;
+  } catch {
+    return false;
+  }
+}
+
+async function remember(key, ttl) {
+  try {
+    await caches.default.put(
+      new Request(`https://coda-bot.internal/${encodeURIComponent(key)}`),
+      new Response('1', { headers: { 'Cache-Control': `max-age=${ttl}` } }),
+    );
+  } catch {
+    // 缓存不可用就退化成每次都提示，不影响主流程
+  }
 }
 
 /** 行首的 /cmd 标成可点指令；JS 字符串本身就是 UTF-16，偏移直接可用 */
