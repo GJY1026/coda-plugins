@@ -1,9 +1,59 @@
 {
   "plugins": {
+    "applemusic": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "0.2.19",
+      "updated": "2026-12-16T04:02:31Z"
+    },
     "bilibili": {
-      "index": "https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json",
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
       "version": "1.2.1",
-      "updated": "2026-12-16T01:56:06Z"
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "bodian": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.0.1",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "kugou": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.1.0",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "kuwo": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.20.1",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "migu": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "0.9.2",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "netease": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.1.0",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "qishui": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.1.1",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "qq": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.1.0",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "spotify": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.0.0",
+      "updated": "2026-12-16T04:02:31Z"
+    },
+    "youtube-music": {
+      "index": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+      "version": "1.2.9",
+      "updated": "2026-12-16T04:02:31Z"
     }
   }
 }
