@@ -730,7 +730,7 @@ async function answerSourceAsk(message, env, kind) {
 
 // ---------------- 新人进群 ----------------
 
-/** 新成员第一眼要看到的东西：装什么、放哪里、源在哪 */
+/** 欢迎卡：一句话说清 Coda 是什么，其余交给下面的按钮 */
 function welcomeText() {
   return [
     '👋 欢迎来到 Coda Music',
@@ -738,19 +738,10 @@ function welcomeText() {
     'Coda 是开源的原生 SwiftUI 音乐客户端支持（iPhone / iPad / Mac），源码在：',
     'github.com/Wow-CaiCai/Coda',
     '',
-    '📦 群里三种文件，别装错地方注意看后缀名',
-    '· .codaplugin —— 平台插件：Coda里点击设置 → 插件 → 从文件安装',
-    '· .js —— 音源文件：Coda里点击设置 → 自定义源管理 → 本地导入',
-    '· .dylib / .deb —— 第三方插件（不是必需的）：用签名软件注入，跟 Coda 设置无关',
+    '💬 若要获取机器人帮助',
     '',
-    '🔗 插件源（插件和音源都在这一条源里，复制任意一条）',
-    '① GitHub（推荐，更新最快）',
-    INDEX_URL,
-    '② jsDelivr（国内访问更顺，偶尔滞后几十分钟）',
-    INDEX_MIRROR,
-    '怎么加：coda里面设置 → 自定义源管理 → 添加源，粘贴上面任意一条',
-    '',
-    '💬 在群里或私聊我发「菜单」两字，就能看到面板（只有你能看到）',
+    '在群里或私聊我发「菜单」两字',
+    '或者点击下方按钮',
   ].join('\n');
 }
 
