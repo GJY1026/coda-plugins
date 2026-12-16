@@ -20,20 +20,29 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
 const BOT_USERNAME = 'guoxiaoyangcodabot';
 
-const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
+// 群友看到的面板：只留四件事，够用就好
+const HELP_GROUP = `🗂 Coda 插件源
 
-下面每一条都能直接点，点了就等于发给我。
+发任意一条，只有你能看到回复
 
-/status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
-/plugins   列出源里所有插件和当前版本
-/source    插件源地址 + 全部插件清单（也可以直接发「插件源」三个字）
-/log       最近一轮干了什么（收了哪个包、跳过了什么）
-/stats     今天有多少人问插件源、我的判断对不对路（仅私聊）
-/sync      立刻把跟的来源全核一遍，有新版本马上收进来
-/help      这份说明
-/menu      重新发这张面板
+/source    双源地址，复制就能加
+/plugins   源里所有插件和版本
+/install   三种文件各装哪里
+/help      这张说明
 
-现在是即时的：发完我马上回。`;
+不想点指令，直接复制这条地址：
+${INDEX_URL}`;
+
+// 管理员私聊的面板：运维四件套 + 统计
+const PANEL_ADMIN = `🗂 插件源后台（仅你可见）
+
+/status    插件数 · 上游 · 上轮时间
+/plugins   所有插件和版本
+/source    双源地址（群里发的那张）
+/log       上一轮收件明细
+/sync      立刻核对上游
+/stats     今天问了什么、判得对不对
+/help      群友看到的那张卡`;
 
 const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
 
@@ -119,15 +128,17 @@ async function handlePrivate(message, env) {
   const text = (message.text || '').trim();
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
-  if (['/start', '/help', '/menu', '/命令', '菜单', 'menu'].includes(command)) {
-    await sendMessage(env, chatId, MENU_TEXT, true);
+  if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
+    await sendMessage(env, chatId, PANEL_ADMIN, true);
   } else if (command === '/status') {
     await sendMessage(env, chatId, await statusText(env));
-  } else if (command === '/plugins' || command === '/list') {
+  } else if (command === '/plugins' || command === '/list' || command === '清单') {
     await sendMessage(env, chatId, await pluginsText());
   } else if (command === '/source' || command === '插件源' || command === '插件源链接'
              || (message.text || '').trim() === '插件源') {
     await sendMessage(env, chatId, await sourceText());
+  } else if (command === '/install' || command === '装法' || command === '安装') {
+    await sendMessage(env, chatId, installText());
   } else if (command === '/log') {
     await sendMessage(env, chatId, await logText(env));
   } else if (command === '/stats' || command === '/统计') {
@@ -135,10 +146,10 @@ async function handlePrivate(message, env) {
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
-      ? '🔄 开始核对上游了。\n有新版我会直接收进来，结果发你私聊（一般 20~60 秒）。'
-      : '⚠️ 没能启动核对（令牌或工作流有问题）。稍后用 /status 看下状态。');
+      ? '🔄 核对已开始，有新版我直接收进来，20~60 秒后把结果发你。'
+      : '⚠️ 没启动成功（令牌或工作流有问题），用 /status 看一眼。');
   } else {
-    await sendMessage(env, chatId, '收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。');
+    await sendMessage(env, chatId, '我是插件同步机器人，结果会主动发你。\n发 /help 看能做什么。');
   }
 }
 
@@ -165,15 +176,19 @@ async function statusText(env) {
     stateJson(env, 'sources'),
   ]);
   const plugins = (index && index.plugins) || [];
-  const tracked = Object.keys((sources && sources.plugins) || {});
+  const tracked = Object.keys((sources && sources.plugins) || {}).sort();
   const last = (state && state.last_run) || null;
-  const lines = ['📊 当前状态', '', `插件源里：${plugins.length} 个插件`];
-  lines.push(tracked.length ? `定期跟的来源：${tracked.length} 个（${tracked.sort().join('、')}）` : '定期跟的来源：暂无');
+  const lines = [
+    '📊 状态',
+    '',
+    `插件 ${plugins.length} 个${tracked.length ? ` · 跟 ${tracked.length} 个上游` : ' · 暂未跟上游'}`,
+  ];
   if (last && last.at) {
     const n = (last.results || []).length;
-    lines.push(`最近一轮：${jst(last.at)}（${n} 条结果）`);
+    lines.push(`上轮 ${jst(last.at)}（${last.kind === 'sync' ? '巡检' : '收件'}，${n} 条）`);
+    if (tracked.length) lines.push(`跟的是：${tracked.join('、')}`);
   } else {
-    lines.push('最近一轮：还没有记录（等下一轮投稿或巡检）');
+    lines.push('上轮：还没有记录');
   }
   lines.push('', INDEX_URL);
   return lines.join('\n');
@@ -182,67 +197,82 @@ async function statusText(env) {
 async function pluginsText() {
   const index = await fetchJson(INDEX_URL);
   const plugins = (index && index.plugins) || [];
-  if (!plugins.length) return '还没读到插件清单，稍后再试。';
+  if (!plugins.length) return '没读到插件清单，稍后再试。';
   const rows = plugins
     .map((p) => {
       // 用 App 导入后真正显示的名字（name），不是内部 id
       const title = String(p.name || p.id || '').trim();
-      const author = String(p.author || '').trim();
-      return author ? `${title} ${p.version} · 作者：${author}` : `${title} ${p.version}`;
+      return `${title} ${p.version}`;
     })
     .sort((a, b) => a.localeCompare(b, 'zh'));
-  return [`🎵 源里的插件（${rows.length}）`, '', ...rows].join('\n');
+  return [`🎵 ${rows.length} 个插件`, '', ...rows].join('\n');
+}
+
+/** 三种文件各装哪里 —— 群里第二高频的问题 */
+function installText() {
+  return [
+    '📦 看后缀装，别放错地方',
+    '',
+    '.codaplugin   设置 → 插件 → 从文件安装',
+    '.js           设置 → 自定义源管理 → 本地导入',
+    '.dylib/.deb   签名软件注入（可选，跟 Coda 设置无关）',
+    '',
+    '装完重启 Coda 才生效。',
+  ].join('\n');
 }
 
 async function sourceText() {
-  const lines = [
-    'Coda 插件源（自动同步Coda Music群内插件更新）',
+  return [
+    '🔗 插件源（复制任意一条）',
     '',
-    '添加方法：设置 → 插件 → 插件源 → 添加插件源，粘贴下面任意一条地址。',
-    '',
-    '① GitHub（推荐）',
-    '更新最快，服务端不缓存，发版后立刻可见：',
+    '① GitHub（推荐，更新最快）',
     INDEX_URL,
     '',
-    '② jsDelivr（国内访问更顺）',
-    '有 CDN 缓存，插件源刚更新时可能滞后几十分钟：',
+    '② jsDelivr（国内更顺，偶尔滞后几十分钟）',
     INDEX_MIRROR,
     '',
-    await pluginsText(),
-  ];
-  return lines.join('\n');
+    '添加方法：设置 → 插件 → 插件源 → 添加插件源',
+    '要清单就发 /plugins',
+  ].join('\n');
 }
 
 async function logText(env) {
   const state = await stateJson(env, 'telegram');
   const last = (state && state.last_run) || null;
   if (!last || !last.at) return '还没有运行记录，等下一条投稿进来就有了。';
-  const lines = [`📄 最近一轮：${jst(last.at)}（${last.kind === 'sync' ? '上游巡检' : '收件'}）`, ''];
+  const lines = [`📄 上轮 ${jst(last.at)}（${last.kind === 'sync' ? '巡检' : '收件'}）`, ''];
   const results = last.results || [];
   if (results.length) {
     for (const [action, detail] of results.slice(0, 12)) {
       lines.push(`${ICON[action] || '•'} ${detail}`);
     }
   } else {
-    lines.push('这一轮没有收到插件，也没发现新版本。');
+    lines.push('这轮没收插件，也没新版本。');
   }
-  lines.push('', `源地址：${INDEX_URL}`);
   return lines.join('\n');
 }
 
-// ---------------- 群里的命令（插件源 / start） ----------------
+// ---------------- 群里的命令 ----------------
 
 const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
-const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单'];
+const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];
+const INSTALL_WORDS = ['装法', '安装', '怎么装', '怎么安装', '/install'];
+const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', '面板'];
 
+/** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
   const value = String(text || '').trim();
   if (!value) return null;
   if (SOURCE_WORDS.includes(value)) return 'source';
+  if (LIST_WORDS.includes(value)) return 'plugins';
+  if (INSTALL_WORDS.includes(value)) return 'install';
+  if (START_WORDS.includes(value)) return 'menu';
   // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
   if (head === '/source') return 'source';
-  if (START_WORDS.includes(head)) return 'menu';
+  if (head === '/plugins' || head === '/list') return 'plugins';
+  if (head === '/install') return 'install';
+  if (START_WORDS.map((w) => w.toLowerCase()).includes(head)) return 'menu';
   return null;
 }
 
@@ -261,12 +291,18 @@ async function handleGroupCommand(message, env, ctx) {
   if (!userId) return;
 
   const kind = groupCommand(message.text);
-  const body = kind === 'source' ? await sourceText() : MENU_TEXT;
-  const privateBody = `${body}\n\n（这条只有你能看到，过一会儿会自动消失；想长期留着，点我头像发 /start，我私聊再发你一份）`;
+  const body = kind === 'source' ? await sourceText()
+    : kind === 'plugins' ? await pluginsText()
+    : kind === 'install' ? installText()
+    : HELP_GROUP;
+  // 只删「明确在向机器人要东西」的那条：slash 命令、或单独一个「插件源」
+  const isCommand = String(message.text || '').trim().startsWith('/');
+  const removable = Boolean(message.message_id) && (isCommand || kind === 'source');
+  const privateBody = `${body}\n\n（只有你能看到，过一会儿自动消失）`;
 
   // 1) 首选：群内只有他可见的临时消息
   if (await sendEphemeral(env, chat.id, userId, privateBody)) {
-    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    if (removable) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
 
@@ -274,7 +310,7 @@ async function handleGroupCommand(message, env, ctx) {
   const sent = await sendMessage(env, String(userId), body);
   if (sent) {
     // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
-    await deleteMessage(env, chat.id, message.message_id);
+    if (removable) await deleteMessage(env, chat.id, message.message_id);
     // 之前如果给他留过「先点 /start」的提示，也一起收掉
     const stale = await recall(`hint-msg:${chat.id}:${userId}`);
     if (stale) await deleteMessage(env, chat.id, Number(stale));

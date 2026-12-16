@@ -16,15 +16,22 @@ import urllib.parse
 import urllib.request
 
 # 顺序就是菜单里的顺序；description 要短，手机上一行才放得下
-COMMANDS = [
-    {"command": "menu", "description": "打开操作面板（所有功能都在上面）"},
-    {"command": "status", "description": "现在什么状态：几个插件、在跟哪些来源"},
-    {"command": "plugins", "description": "列出源里所有插件和版本"},
-    {"command": "log", "description": "最近一轮收件发生了什么"},
-    {"command": "source", "description": "插件源地址 + 全部插件清单"},
-    {"command": "sync", "description": "立刻核对所有来源，有新版本马上收"},
-    {"command": "stats", "description": "今天多少人问插件源、判定情况（仅私聊）"},
-    {"command": "help", "description": "使用说明"},
+# 群友只留四件事：源、清单、装法、说明。后台运维指令只在私聊出现。
+GROUP_COMMANDS = [
+    {"command": "source", "description": "插件源地址（只回你一人）"},
+    {"command": "plugins", "description": "所有插件和版本"},
+    {"command": "install", "description": "三种文件各装哪里"},
+    {"command": "help", "description": "面板说明"},
+]
+
+PRIVATE_COMMANDS = [
+    {"command": "status", "description": "插件数 · 上游 · 上轮时间"},
+    {"command": "plugins", "description": "所有插件和版本"},
+    {"command": "source", "description": "双源地址"},
+    {"command": "log", "description": "上一轮收件明细"},
+    {"command": "sync", "description": "立刻核对上游"},
+    {"command": "stats", "description": "今日问答统计（仅私聊）"},
+    {"command": "help", "description": "面板说明"},
 ]
 
 
@@ -54,19 +61,18 @@ def main():
                 print(f"/{item['command']}  {item['description']}{flag}")
         return 0
 
-    # 私聊：普通指令
-    api("setMyCommands", commands=json.dumps(COMMANDS, ensure_ascii=False))
+    # 私聊：后台全套
+    api("setMyCommands", commands=json.dumps(PRIVATE_COMMANDS, ensure_ascii=False))
 
-    # 群内：全部标成 ephemeral —— 用户点这些指令时，命令本身和我的回复都只有他本人看得到
-    # 群里不给 /stats（那是给管理员看的东西）
-    group_commands = [dict(item, is_ephemeral=True) for item in COMMANDS if item["command"] != "stats"]
+    # 群内：只有群友真正用得上的四条，全部 ephemeral（点了只有他本人看得到）
+    group_commands = [dict(item, is_ephemeral=True) for item in GROUP_COMMANDS]
     api(
         "setMyCommands",
         commands=json.dumps(group_commands, ensure_ascii=False),
         scope=json.dumps({"type": "all_group_chats"}),
     )
 
-    print(f"[完成] 私聊 {len(COMMANDS)} 条；群内 {len(group_commands)} 条（ephemeral）")
+    print(f"[完成] 私聊 {len(PRIVATE_COMMANDS)} 条；群内 {len(group_commands)} 条（ephemeral）")
     for item in api("getMyCommands", scope=json.dumps({"type": "all_group_chats"})):
         print(f"/{item['command']}  {item['description']}{'  ← 仅自己可见' if item.get('is_ephemeral') else ''}")
     return 0
