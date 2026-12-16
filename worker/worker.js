@@ -715,6 +715,14 @@ const PREVIEWS = [
   { id: 'donate-cold', label: '🚫 没私聊过点赞助', where: 'group', text: async () => DONATE_FALLBACK, kb: 'donate' },
   { id: 'donate-ok', label: '✅ 赞助已私发确认', where: 'group', text: async () => DONATE_DM_OK, kb: 'panel' },
   { id: 'donate-photo', label: '❤️ 赞助双码图', where: 'photo', text: async () => DONATE_TEXT },
+  // 群里发不出去时的退路：这些卡会改成私聊发给他，形态和群里一样
+  { id: 'dm-menu', label: '私聊·菜单卡', where: 'private', text: async () => HELP_GROUP, kb: 'panel' },
+  { id: 'dm-source', label: '私聊·插件源', where: 'private', text: async () => sourceText(), kb: 'panel' },
+  { id: 'dm-plugins', label: '私聊·插件清单', where: 'private', text: async () => pluginsText(), kb: 'panel' },
+  { id: 'dm-install', label: '私聊·文件说明', where: 'private', text: async () => installText(), kb: 'panel' },
+  { id: 'dm-coda', label: '私聊·怎么装 Coda', where: 'private', text: async () => codaText(), kb: 'panel' },
+  { id: 'dm-ask', label: '私聊·随口问的回复', where: 'private', text: async () => sourceBrief(), kb: 'panel' },
+  { id: 'dm-tail', label: '私聊·卡片带尾注', where: 'private', text: async () => `${HELP_GROUP}\n\n（私发已开通，以后回群里发「插件源」就行）`, kb: 'panel' },
   { id: 'hello', label: '👋 私聊开场', where: 'private', text: async () => PRIVATE_HELLO, kb: 'panel' },
   { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
   { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(403), kb: 'admin' },
@@ -900,7 +908,7 @@ async function handleCallback(cq, env) {
         '',
         '机器人会发的每一句话都在这儿。点一条，就按真实形态发一遍：',
         '· 群里的 → 发进群里，只有你能看见',
-        '· 私聊的 → 直接私发给你',
+        '· 私聊的（含「私聊·」开头的）→ 直接私发给你，就是群友私聊时会收到的样子',
         '· 双码图 → 直接发图',
       ].join('\n'), false, null, previewListKeyboard());
       return;
