@@ -2,6 +2,17 @@
   "name": "锅小洋的coda插件源",
   "plugins": [
     {
+      "id": "accept-test",
+      "name": "收件验收测试包",
+      "version": "0.0.1",
+      "description": "仅用于验收「群里来了源里没有的插件」审核闭环，跑完立刻删除。",
+      "author": "Coda小助理",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/accept-test.codaplugin",
+      "sha256": "59b904b57870fce19470a99ded9607d1ceb0b6e65a28977a83cfe6fc883110cd",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "applemusic",
       "name": "Apple Music",
       "version": "0.2.19",
