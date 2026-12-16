@@ -45,6 +45,24 @@ export default {
       return new Response('forbidden', { status: 403 });
     }
 
+    // 自测口：POST ?probe=1 {"text":"插件源呢"} —— 只告诉你这句话会被判成什么，不动群里任何东西
+    if (new URL(request.url).searchParams.get('probe')) {
+      const payload = await request.json().catch(() => ({}));
+      const text = String(payload.text || '');
+      const fake = { text, chat: { id: -1 }, from: { id: 0 } };
+      const rule = matchSourceAsk(fake);
+      const model = new URL(request.url).searchParams.get('model') || INTENT_MODEL;
+      const verdict = rule === 'weak' ? await classifyAsk(env, text, model) : null;
+      return Response.json({
+        text,
+        rule,
+        final: rule === 'weak' ? (verdict && verdict.yes ? 'weak' : null) : rule,
+        ai: Boolean(env.AI),
+        aiRaw: verdict ? verdict.raw : null,
+        aiError: verdict ? verdict.error || null : null,
+      });
+    }
+
     let update;
     try {
       update = await request.json();
@@ -346,23 +364,50 @@ function matchSourceAsk(message) {
  * 强命中直接用；弱命中（只带问号、没有明显索要词）交给模型二次确认。
  * 没接模型时弱命中一律不搭理 —— 宁可漏答，也不在群里乱插话。
  */
-async function sourceAskKind(message, env) {
-  const kind = matchSourceAsk(message);
-  if (kind !== 'weak') return kind;
-  if (!env.AI) return null;
+const INTENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+const INTENT_SYSTEM = [
+  '你在看一个 Coda 音乐播放器插件群的聊天。判断这条消息是不是「想要插件源地址 / 想知道插件源在哪找、怎么添加」。',
+  'YES：想让别人给他插件源地址，问在哪、怎么加、有没有、求一个。',
+  'NO：在讨论插件源本身（重要性、可靠性、是否收费、是否官方、更新没更新、挂了没）、在跟某个具体的人说话、跟插件源无关。',
+  '只回答 YES 或 NO。',
+].join('\n');
+
+// 几个例子比长篇规则管用，尤其能压住「插件源会收费吗」这类
+const INTENT_EXAMPLES = [
+  ['插件源吗', 'YES'],
+  ['插件源怎么加', 'YES'],
+  ['插件源会收费吗', 'NO'],
+  ['插件源是官方那个吗', 'NO'],
+];
+
+async function classifyAsk(env, text, model = INTENT_MODEL) {
+  if (!env.AI) return { supported: false, yes: false, raw: null };
   try {
-    const result = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
+    const result = await env.AI.run(model, {
       messages: [
-        { role: 'system', content: '你在判断群聊消息的意图，只回答 YES 或 NO。' },
-        { role: 'user', content: `这条群消息是在问「Coda 插件源的地址 / 怎么添加插件源 / 在哪找插件源」吗？只回 YES 或 NO。\n消息：「${(message.text || '').slice(0, 120)}」` },
+        { role: 'system', content: INTENT_SYSTEM },
+        ...INTENT_EXAMPLES.map(([q, a]) => [
+          { role: 'user', content: `消息：「${q}」` },
+          { role: 'assistant', content: a },
+        ]).flat(),
+        { role: 'user', content: `消息：「${String(text || '').slice(0, 120)}」` },
       ],
       max_tokens: 4,
     });
-    return /yes/i.test(String((result && result.response) || '')) ? 'weak' : null;
+    const raw = String((result && result.response) || '').trim();
+    return { supported: true, yes: /^\s*yes/i.test(raw), raw };
   } catch (error) {
     console.error('意图判别失败', error && error.message);
-    return null;
+    return { supported: true, yes: false, raw: null, error: String((error && error.message) || error) };
   }
+}
+
+async function sourceAskKind(message, env) {
+  const kind = matchSourceAsk(message);
+  if (kind !== 'weak') return kind;
+  const verdict = await classifyAsk(env, message.text || '');
+  return verdict.yes ? 'weak' : null;
 }
 
 /**

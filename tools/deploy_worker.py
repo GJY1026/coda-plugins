@@ -60,14 +60,19 @@ def account_id():
     return value
 
 
-def upload():
-    """multipart 上传 worker.js，Cloudflare 的 Workers Scripts API 要这个格式。"""
+def upload(bindings=None):
+    """multipart 上传 worker.js，Cloudflare 的 Workers Scripts API 要这个格式。
+
+    bindings 传 [{...}] 可附加非密钥绑定（比如 Workers AI），默认不带。
+    """
     with open(os.path.join(WORKER_DIR, "worker.js"), "rb") as handle:
         source = handle.read()
     metadata = {
         "main_module": "worker.js",
         "compatibility_date": "2026-01-01",
     }
+    if bindings:
+        metadata["bindings"] = bindings
     boundary = "----coda" + secrets.token_hex(8)
     chunks = []
     chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n"
