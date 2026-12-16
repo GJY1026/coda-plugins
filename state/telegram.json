@@ -1,4 +1,10 @@
 {
-  "offset": 961262907,
-  "seen": []
+  "offset": 961262927,
+  "seen": [],
+  "last_run": {
+    "at": 1797389283,
+    "kind": "ingest",
+    "messages": 20,
+    "results": []
+  }
 }
