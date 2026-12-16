@@ -1,16 +1,17 @@
 {
-  "offset": 961262968,
+  "offset": 961263031,
   "seen": [
-    "url:https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json"
+    "url:https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json",
+    "AgAD8SEAAkrJEVU"
   ],
   "last_run": {
-    "at": 1797391418,
+    "at": 1797393367,
     "kind": "ingest",
     "messages": 1,
     "results": [
       [
-        "跳过",
-        "bilibili 已在 1.2.1，源为 1.2.1"
+        "更新",
+        "kuwo：1.20.0 -> 1.20.1"
       ]
     ]
   }
