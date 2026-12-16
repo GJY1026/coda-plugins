@@ -79,14 +79,6 @@ const ADMIN_KEYBOARD = {
   ],
 };
 
-// 日志汇总下面挂的「看明细」按钮
-const LOG_KEYBOARD = {
-  inline_keyboard: [
-    [{ text: '✅ 更新/新增', callback_data: 'l:new' }, { text: '⏭ 跳过', callback_data: 'l:skip' }],
-    [{ text: '❌ 失败/被拒', callback_data: 'l:err' }, { text: '📄 全部', callback_data: 'l:all' }],
-  ],
-};
-
 // 管理员私聊的面板：运维四件套 + 统计
 const PANEL_ADMIN = '🗂 插件源后台（仅你可见）';
 
@@ -314,19 +306,42 @@ async function sourceText() {
 }
 
 /** 日志分两类看：/log 只给汇总（一条消息），要看某一类再发 /log new|skip|err|all */
-const LOG_GROUPS = {
-  new: { label: '更新 / 新增', actions: ['更新', '新增'] },
-  skip: { label: '跳过 / 已最新', actions: ['跳过', '最新'] },
-  err: { label: '失败 / 被拒', actions: ['失败', '拒绝'] },
-  all: { label: '全部', actions: null },
-};
+/**
+ * 日志分类登记表 —— 唯一入口。
+ * 新增分类只在这里加一行：汇总会自动多一行、键盘会自动多一个按钮、/log 别名自动生效。
+ * actions: 对应上方「收件/巡检」结果里的动作名；不写就是全部。
+ */
+const LOG_SECTIONS = [
+  { id: 'update', label: '✅ 更新', aliases: ['update', 'upd', '更新'], actions: ['更新'] },
+  { id: 'add', label: '🆕 新增', aliases: ['add', 'new', '新增'], actions: ['新增'] },
+  { id: 'skip', label: '⏭ 跳过', aliases: ['skip', '跳过'], actions: ['跳过'] },
+  { id: 'latest', label: '👍 已最新', aliases: ['latest', '最新'], actions: ['最新'] },
+  { id: 'fail', label: '❌ 失败', aliases: ['fail', 'err', 'error', '失败', '错误', '报错'], actions: ['失败'] },
+  { id: 'deny', label: '⛔ 被拒', aliases: ['deny', 'reject', '拒绝', '被拒'], actions: ['拒绝'] },
+  { id: 'note', label: '🔧 提示', aliases: ['note', 'log', '提示', '日志'], actions: ['日志'] },
+  { id: 'all', label: '📄 全部', aliases: ['all', '全部', '所有'], actions: null },
+];
 
-const LOG_ALIASES = {
-  new: 'new', update: 'new', 更新: 'new', 新增: 'new', 新: 'new',
-  skip: 'skip', skipped: 'skip', 跳过: 'skip', 最新: 'skip',
-  err: 'err', error: 'err', fail: 'err', 失败: 'err', 错误: 'err', 报错: 'err',
-  all: 'all', 全部: 'all', 所有: 'all',
-};
+const LOG_BY_ID = Object.fromEntries(LOG_SECTIONS.map((item) => [item.id, item]));
+
+const LOG_ALIASES = (() => {
+  const map = {};
+  for (const item of LOG_SECTIONS) {
+    map[item.id] = item.id;
+    for (const alias of item.aliases) map[alias.toLowerCase()] = item.id;
+  }
+  return map;
+})();
+
+/** 键盘由登记表生成：分类增删自动同步，不用再手工改按钮 */
+function logKeyboard() {
+  const items = LOG_SECTIONS.map((item) => ({ text: item.label, callback_data: `l:${item.id}` }));
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  return { inline_keyboard: rows };
+}
+
+const LOG_KEYBOARD = logKeyboard();
 
 /** 按行切，单条消息不超 Telegram 的 4096 上限 */
 function splitText(text, limit = 3500) {
@@ -348,32 +363,34 @@ async function logText(env, arg) {
   const when = jst(last.at);
   const kind = last.kind === 'sync' ? '巡检' : '收件';
   const results = (last.results || []).filter((r) => Array.isArray(r) && r.length === 2);
-  const want = LOG_ALIASES[String(arg || '').trim().toLowerCase()] || null;
+  const raw = String(arg || '').trim();
+  const want = LOG_ALIASES[raw.toLowerCase()] || null;
+  const unknown = raw && !want ? `⚠️ 没有「${raw}」这个分类，先给你汇总：\n\n` : '';
 
-  // 不带参数：只给汇总，明细等指令再发
+  // 不带参数：只给汇总，明细点按钮或再发一类
   if (!want) {
+    const { todayCount, monthCount } = await joinCounts(env);
     if (!results.length) {
-      return [`📄 上轮 ${when}（${kind}）\n\n这轮没有更新，也没有跳过记录。\n要看全量历史发 /log all`];
+      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人\n看全量发 /log all`];
     }
     const lines = [`📄 上轮 ${when}（${kind}）· 共 ${results.length} 条`, ''];
-    for (const action of ['更新', '新增', '跳过', '最新', '失败', '拒绝', '日志']) {
-      const n = results.filter(([a]) => a === action).length;
-      if (n) lines.push(`${ICON[action] || '•'} ${action} ${n}`);
+    for (const section of LOG_SECTIONS) {
+      if (!section.actions) continue;
+      const n = results.filter(([a]) => section.actions.includes(a)).length;
+      if (n) lines.push(`${section.label} ${n}`);
     }
     lines.push(
       '',
-      '看明细，一条指令一类：',
-      '/log new   更新和新增',
-      '/log skip  跳过 / 已最新',
-      '/log err   失败和被拒',
-      `/log all   全部 ${results.length} 条`,
+      `👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人`,
+      '',
+      '看明细点下面按钮，或发 /log 分类名（如 /log fail）',
     );
     return [lines.join('\n')];
   }
 
-  const group = LOG_GROUPS[want];
-  const list = group.actions ? results.filter(([a]) => group.actions.includes(a)) : results;
-  const head = `📄 ${group.label} · ${list.length} 条（上轮 ${when}）`;
+  const section = LOG_BY_ID[want];
+  const list = section.actions ? results.filter(([a]) => section.actions.includes(a)) : results;
+  const head = `${section.label} · ${list.length} 条（上轮 ${when}）`;
   if (!list.length) return [`${head}\n\n这一类是空的。`];
 
   const body = `${head}\n\n${list.map(([a, d]) => `${ICON[a] || '•'} ${d}`).join('\n')}`;
@@ -793,8 +810,9 @@ async function decideAsk(message, env) {
 
 // ---------------- 统计（KV，只有管理员私聊可见） ----------------
 
-function jstDay() {
-  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+function jstDay(stamp) {
+  const base = stamp === undefined ? Date.now() : Number(stamp);
+  return new Date(base + 9 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
 function jstClock() {
@@ -978,10 +996,9 @@ async function recordJoin(env, entry) {
   }
 }
 
-/** 近 30 天进群名单：只在管理员点「进群记录」时生成 */
-async function joinsText(env) {
-  const head = '👥 进群记录（近 30 天）';
-  if (!env.STATS) return `${head}\n\nKV 没绑上，读不了记录。`;
+/** 近 30 天进群记录：名单和计数共用一次读取 */
+async function joinRows(env) {
+  if (!env.STATS) return { rows: [], todayCount: 0, monthCount: 0 };
   let keys = [];
   try {
     const list = await env.STATS.list({ prefix: 'join:', limit: 1000 });
@@ -1000,12 +1017,23 @@ async function joinsText(env) {
     }
     if (info) rows.push({ stamp, ...info });
   }
-  if (!rows.length) return `${head}\n\n这 30 天没人进群。`;
-
   rows.sort((a, b) => b.stamp - a.stamp);
-  const today = jstDay();
-  const todayCount = rows.filter((r) => jst(r.stamp / 1000).startsWith(
-    `${today.slice(5, 7)}-${today.slice(8, 10)}`)).length;
+  const day = jstDay();
+  const todayCount = rows.filter((r) => jstDay(r.stamp) === day).length;
+  return { rows, todayCount, monthCount: rows.length };
+}
+
+async function joinCounts(env) {
+  const { todayCount, monthCount } = await joinRows(env);
+  return { todayCount, monthCount };
+}
+
+/** 近 30 天进群名单：只在管理员点「进群记录」时生成 */
+async function joinsText(env) {
+  const head = '👥 进群记录（近 30 天）';
+  if (!env.STATS) return `${head}\n\nKV 没绑上，读不了记录。`;
+  const { rows, todayCount } = await joinRows(env);
+  if (!rows.length) return `${head}\n\n这 30 天没人进群。`;
 
   const lines = [head, '', `共 ${rows.length} 人，今天 ${todayCount} 人`, ''];
   rows.slice(0, 20).forEach((row, index) => {
@@ -1014,7 +1042,7 @@ async function joinsText(env) {
     lines.push(`${index + 1}. ${clock} ${row.name}`);
     lines.push(`   ${row.inviter}${flag}`);
   });
-  if (rows.length > 20) lines.push('', `（只列最近 20 条，更早的已省略）`);
+  if (rows.length > 20) lines.push('', '（只列最近 20 条，更早的已省略）');
   return lines.join('\n');
 }
 
