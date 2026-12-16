@@ -1,3 +1,7 @@
 
 # state 已挪到 Cloudflare KV（state:telegram / state:sources / state:notify）
 state/
+
+# Python 缓存（Actions 里 import 会生成，不该触发提交）
+__pycache__/
+*.pyc

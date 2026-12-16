@@ -38,7 +38,7 @@ RUN_LOG = os.environ.get("CODA_RUN_LOG", "/tmp/coda-run.json")
 
 INDEX_URL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
 TIMEOUT = 30
-TZ_OFFSET = 9          # 日志时间按 JST 显示
+TZ_OFFSET = 8          # 日志时间按北京时间显示（Actions 跑在 UTC）
 MAX_LINES = 18
 MAX_CHARS = 3800
 
@@ -247,19 +247,19 @@ def render(payload):
 
     if kind == "ingest":
         lines.append("🗂 Coda 插件源 · 收件日志")
-        lines.append(f"{when} JST ｜ 群里新消息 {payload.get('messages', 0)} 条")
+        lines.append(f"{when} ｜ 群里新消息 {payload.get('messages', 0)} 条")
     elif kind == "sync":
         lines.append("🔄 Coda 插件源 · 上游巡检")
-        lines.append(f"{when} JST ｜ 正在跟 {payload.get('tracked', 0)} 个来源")
+        lines.append(f"{when} ｜ 正在跟 {payload.get('tracked', 0)} 个来源")
     elif kind == "fail":
         lines.append("🚨 Coda 插件源 · 运行失败")
-        lines.append(f"{when} JST")
+        lines.append(when)
     elif kind == "bind":
         lines.append("🔔 Coda 插件源 · 日志已开通")
-        lines.append(f"{when} JST")
+        lines.append(when)
     else:
         lines.append("📄 Coda 插件源 · 运行日志")
-        lines.append(f"{when} JST")
+        lines.append(when)
 
     results = payload.get("results") or []
     if results:

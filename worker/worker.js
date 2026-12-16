@@ -118,6 +118,7 @@ const ADMIN_KEYBOARD = {
       { text: '📦 文件说明', callback_data: 'a:install' }],
     [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📥 今日投稿', callback_data: 'a:feed' },
       { text: '👀 消息预览', callback_data: 'a:preview' }],
+    [{ text: '🔎 GitHub 失败', callback_data: 'a:ghfail' }],
     [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
   ],
 };
@@ -1657,6 +1658,48 @@ async function rememberGroup(env, chatId) {
   try {
     await env.STATS.put('meta:group', id, { expirationTtl: 60 * 60 * 24 * 30 });
   } catch { /* 记不住就算了，回调里还有兜底 */ }
+}
+
+
+
+
+/** GitHub 那边最近挂没挂、挂在哪一步：失败告警太长不看时，点一下就知道原因 */
+async function githubFailText(env) {
+  if (!env.GITHUB_TOKEN) return '没配 GitHub 令牌，查不了。';
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  const headers = {
+    Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'coda-bot',
+  };
+  const lines = ['🔎 GitHub 收件自查'];
+  try {
+    const runsRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=8`, { headers });
+    const runsJson = await runsRes.json().catch(() => ({}));
+    if (runsRes.status !== 200) return `🔎 读不到运行记录（HTTP ${runsRes.status}），令牌可能没 actions 读权限。`;
+    const runs = Array.isArray(runsJson.workflow_runs) ? runsJson.workflow_runs : [];
+    for (const run of runs.slice(0, 5)) {
+      const ok = run.conclusion === 'success';
+      lines.push(`${ok ? '✅' : run.conclusion ? '❌' : '⏳'} ${shortTime(Date.parse(run.created_at) / 1000)} ${run.name} · ${run.event}`);
+    }
+    const failed = runs.find((run) => run.conclusion === 'failure');
+    if (!failed) {
+      lines.push('', '最近没有失败。');
+      return lines.join('\n');
+    }
+    lines.push('', `最近一次失败：${failed.name} ${String(failed.head_sha || '').slice(0, 7)}`);
+    const jobsRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs/${failed.id}/jobs`, { headers });
+    const jobsJson = await jobsRes.json().catch(() => ({}));
+    for (const job of jobsJson.jobs || []) {
+      const bad = (job.steps || []).filter((step) => step.conclusion === 'failure');
+      if (!bad.length) continue;
+      lines.push(`卡在：${bad.map((step) => step.name).join('、')}`);
+    }
+    lines.push('', '失败邮件来自 GitHub 仓库通知，不是机器人发的；机器人只在连续失败时才私聊你。');
+  } catch (error) {
+    lines.push(`查不动：${error && error.message}`);
+  }
+  return lines.join('\n');
 }
 
 /** 值守：定时看一眼钩子状态，卡住就自己重挂；状态只用一个键，省 KV 写入额度 */
