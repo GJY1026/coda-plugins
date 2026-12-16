@@ -253,8 +253,8 @@ function codaText() {
     '· 或直接在群文件里找',
     'github.com/Wow-CaiCai/Coda/releases',
     '',
-    '② iOS：.ipa 是安装包，用巨魔（TrollStore）或自签工具安装',
-    '③ Mac：.zip 是安装包，解压后把 Coda.app 拖进「应用程序」文件夹',
+    '② iOS 的 .ipa 安装包：用巨魔（TrollStore）或自签工具安装',
+    '③ Mac 的 .zip 安装包：解压后把 Coda 拖进「应用程序」文件夹',
   ].join('\n');
 }
 
