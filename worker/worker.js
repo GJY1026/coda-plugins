@@ -133,7 +133,7 @@ async function pluginsText() {
       return author ? `${p.id} ${p.version} · 作者：${author}` : `${p.id} ${p.version}`;
     })
     .sort();
-  return [`🎵 源里的插件（${rows.length}）`, '', ...rows, '', '（格式：插件 版本 · 作者：作者名）'].join('\n');
+  return [`🎵 源里的插件（${rows.length}）`, '', ...rows].join('\n');
 }
 
 async function sourceText() {
