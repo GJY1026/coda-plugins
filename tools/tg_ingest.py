@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -48,6 +49,17 @@ TIMEOUT = 60
 
 
 # ---------------- 基础工具 ----------------
+
+PID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def safe_pid(value):
+    """id 要当文件名用，只放行安全字符；../ 这种直接判非法。"""
+    pid = str(value or "").strip()
+    if not pid or ".." in pid or not PID_PATTERN.match(pid):
+        return ""
+    return pid
+
 
 def version_tuple(text):
     parts = []
@@ -312,9 +324,9 @@ def _source_text():
         "更新最快，服务端不缓存，发版后立刻可见：",
         "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
         "",
-        "② jsDelivr（国内访问更顺）",
-        "有 CDN 缓存，插件源刚更新时可能滞后几十分钟：",
-        "https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json",
+        "② 自建镜像（国内访问更顺）",
+        "Cloudflare 边缘缓存 5 分钟，刚发版可能晚几分钟：",
+        "https://coda-plugins-bot.2849846457.workers.dev/index.json",
         "",
         _plugins_text(),
     ])
@@ -494,7 +506,10 @@ def _take_document(document, state, local, allow_new, allow_ids, results, receip
         results.append(("跳过", f"{name} 无法解析：{error}", name))
         return
 
-    pid = str(manifest["id"])
+    pid = safe_pid(manifest.get("id"))
+    if not pid:
+        results.append(("跳过", f"{name} 的 id「{manifest.get('id')}」不合法（只允许字母数字和 . _ -）", name))
+        return
     offered = str(manifest["version"])
     if pid not in local:
         if not (allow_new or pid in allow_ids):
@@ -506,7 +521,9 @@ def _take_document(document, state, local, allow_new, allow_ids, results, receip
         target, installed = local[pid]
 
     if installed and version_tuple(offered) <= version_tuple(installed):
-        note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
+        changed = sha256_of(data) != sha256_of(open(target, "rb").read())
+        note = ("同版本但内容不一样，得把版本号往上加一位才能收" if changed
+                else "同版本同内容，什么都不用做")
         results.append(("跳过", f"{pid} 已在 {installed}，收到 {offered}（{note}）", name))
         return
 

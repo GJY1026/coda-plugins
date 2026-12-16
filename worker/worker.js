@@ -17,7 +17,9 @@
 
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
 const INDEX_URL = `${REPO_RAW}/index.json`;
-const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
+// 自建镜像：Worker 反代 GitHub raw，边缘缓存 5 分钟。jsDelivr 对 @main 有最长 12 小时缓存，
+// 会出现「清单写 1.2.3、包已经是 1.2.4」这种错配，装的时候 sha 校验直接失败。
+const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
@@ -306,6 +308,21 @@ export default {
     }
 
     if (request.method !== 'POST') {
+      // 自建插件源镜像：反代 GitHub raw，边缘缓存 5 分钟，替代会滞后半天的 jsDelivr
+      if (url.pathname === '/index.json' || url.pathname === '/plugins/index.json') {
+        const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' };
+        try {
+          const upstream = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
+          const body = await upstream.text();
+          if (!upstream.ok) {
+            return new Response(body, { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+          }
+          return new Response(body, { status: 200, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+        } catch (error) {
+          return new Response(JSON.stringify({ ok: false, error: '镜像暂时取不到，先用 GitHub 那条' }),
+            { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+        }
+      }
       if (url.pathname === HEALTH_PATH) {
         const out = {
           ok: true,
@@ -323,6 +340,7 @@ export default {
           out.pollOffset = await env.STATS.get('meta:poll_offset');
           out.cronAt = await env.STATS.get('meta:cron_at');
           out.hookState = await env.STATS.get('meta:hook_state');
+          out.mailError = await env.STATS.get('meta:mail_error');
         } catch (error) {
           out.stateError = String(error);
         }
@@ -499,6 +517,14 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
+      // 健康口要能看到「上一次定时任务什么时候跑的」；半小时写一次就够，不跟 KV 写额度抢
+      try {
+        if (env.STATS) {
+          const last = Number(await env.STATS.get('meta:cron_at')) || 0;
+          const now = Math.floor(Date.now() / 1000);
+          if (now - last >= 1800) await env.STATS.put('meta:cron_at', String(now));
+        }
+      } catch { /* 记不上不影响主流程 */ }
       await rescueWebhook(env);
       await pollUpdates(env);
       await retryPendingDispatch(env);
@@ -618,6 +644,26 @@ async function handlePrivate(message, env) {
       : '⚠️ 没启动成功（令牌或工作流有问题），点「🩺 自检」看一眼。');
   } else if (command === '/welcome' || command === '/hello' || command === '重新欢迎我' || command === '欢迎我' || command === '再看欢迎卡') {
     await sendMessage(env, chatId, welcomeText(), false, null, PANEL_KEYBOARD);
+  } else if (command === '/下架' || command === '/del' || command === '下架') {
+    const pid = text.split(/\s+/)[1] || '';
+    const clean = safePid(pid);
+    if (!clean) {
+      await sendMessage(env, chatId, '用法：/下架 插件id\n比如「/下架 bilibili」。发 /plugins 能看到现有的 id。', false, null, ADMIN_KEYBOARD);
+    } else {
+      const known = await pluginIndexMap();
+      if (known && !known.has(clean)) {
+        await sendMessage(env, chatId, `源里没有 id 为「${clean}」的插件，先发 /plugins 对一下名字。`, false, null, ADMIN_KEYBOARD);
+      } else {
+        const info = known ? known.get(clean) : null;
+        await sendMessage(env, chatId,
+          `🗑 要下架「${(info && info.name) || clean}」${info && info.version ? ` v${info.version}` : ''}（id ${clean}）吗？\n\n`
+          + '我会先从清单里摘掉，再删仓库里的包。删完群友那边再刷新就看不到了；想恢复只能重新投稿。',
+          false, null, { inline_keyboard: [[
+            { text: '🗑 确认下架', callback_data: `x:del:${clean}` },
+            { text: '算了', callback_data: 'x:no' },
+          ]] });
+      }
+    }
   } else if (command === '/待审' || command === '待审' || command === '/pending' || command === '收件箱') {
     const inbox = await reviewInbox(env);
     await sendMessage(env, chatId, inbox.text, false, null, inbox.keyboard);
@@ -889,7 +935,7 @@ async function sourceText() {
     '① GitHub（推荐，更新最快）',
     INDEX_URL,
     '',
-    '② jsDelivr（国内更顺畅，偶尔滞后几十分钟）',
+    '② 官方镜像（国内更顺畅，最多滞后 5 分钟）',
     INDEX_MIRROR,
     '',
     '添加方法：设置 → 插件 → 插件源 → 添加插件源',
@@ -1560,6 +1606,36 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 下架确认：只有管理员能点，点完才真的动仓库
+  if (data.startsWith('x:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    const card = cq.message || {};
+    const cardChat = String((card.chat || {}).id || userId);
+    const cardId = card.message_id;
+    const base = String(card.text || '').split(/\n/).filter((line) => !line.startsWith('#r')).join('\n').trim();
+    if (data === 'x:no') {
+      await answerCallback(env, cq.id, '已取消');
+      await editCard(env, cardChat, cardId, `${base}\n\n🚫 已取消，源没动。`, { inline_keyboard: [] });
+      return;
+    }
+    const pid = safePid(data.split(':').slice(2).join(':'));
+    if (!pid) {
+      await answerCallback(env, cq.id, 'id 不对');
+      return;
+    }
+    await answerCallback(env, cq.id, '正在下架');
+    const res = await removePlugin(env, pid);
+    const done = res.ok
+      ? `${base}\n\n✅ 「${pid}」已从源里下架${res.removedFromIndex ? '，清单也一起改了' : '（注意：清单没改成功，得手动看一眼 index.json）'}。`
+      : `${base}\n\n⚠️ 下架失败：${res.detail || '未知原因'}`;
+    const edited = await editCard(env, cardChat, cardId, done, { inline_keyboard: [] });
+    if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), done, false, null, ADMIN_KEYBOARD);
+    return;
+  }
+
   // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
   if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:') || data.startsWith('v:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
@@ -2143,10 +2219,30 @@ function manifestText(value) {
 }
 
 /** 清单里现有的 id；读不到清单就返回 null —— 宁可放行，也别把正常更新全拦下来 */
-async function pluginIdSet() {
+async function pluginIndexMap() {
   const index = await fetchJson(INDEX_URL);
   if (!index || !Array.isArray(index.plugins)) return null;
-  return new Set(index.plugins.map((p) => String((p && p.id) || '')));
+  const map = new Map();
+  for (const item of index.plugins) {
+    const id = String((item && item.id) || '').trim();
+    if (!id) continue;
+    map.set(id, {
+      author: String((item && item.author) || '').trim(),
+      version: String((item && item.version) || '').trim(),
+      name: String((item && item.name) || '').trim(),
+    });
+  }
+  return map;
+}
+
+/** 插件 id 要当文件名用，只放行安全字符，挡住 ../ 这种 */
+function safePid(value) {
+  const pid = String(value || '').trim();
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(pid) && !pid.includes('..') ? pid : '';
+}
+
+function normalAuthor(value) {
+  return String(value || '').replace(/^@/, '').replace(/\s+/g, '').toLowerCase();
 }
 
 /** 私聊卡片的 id 用 file_unique_id 前 40 位，正好塞得进 callback_data（上限 64 字节） */
@@ -2170,7 +2266,10 @@ function bytesText(size) {
 }
 
 function reviewText(item) {
-  const lines = ['🆕 群里有人发了个源里没有的插件', ''];
+  const lines = [item.why && item.why.startsWith('版本更新')
+    ? '⚠️ 群里的插件更新，作者对不上，先卡一下'
+    : '🆕 群里有人发了个源里没有的插件', ''];
+  if (item.why) lines.push(`❗ ${item.why}`, '');
   lines.push(`📦 ${item.name}`);
   lines.push(`🆔 ${item.pid}`);
   if (item.version) lines.push(`🏷 版本 ${item.version}`);
@@ -2270,13 +2369,26 @@ async function sendResend(env, subject, text) {
     if (!res.ok) {
       const body = await res.text();
       console.error('邮件没发出去', res.status, String(body).slice(0, 200));
+      await noteMailError(env, `HTTP ${res.status} ${String(body).slice(0, 160)}`);
       return false;
     }
     return true;
   } catch (error) {
-    console.error('邮件出错', String((error && error.message) || error));
+    const detail = String((error && error.message) || error);
+    console.error('邮件出错', detail);
+    await noteMailError(env, detail);
     return false;
   }
+}
+
+/** 邮件挂了别只写 console：留一条给健康口 / 自检看，免得悄悄丢信 */
+async function noteMailError(env, detail) {
+  if (!env || !env.STATS) return;
+  try {
+    await env.STATS.put('meta:mail_error', JSON.stringify({
+      at: Math.floor(Date.now() / 1000), detail: String(detail).slice(0, 200),
+    }), { expirationTtl: 7 * 24 * 3600 });
+  } catch { /* 留痕失败就算了，别连累主流程 */ }
 }
 
 /**
@@ -2294,8 +2406,11 @@ async function mailPendingReview(env, item) {
   } catch { total = 0; }
 
   const lines = [
-    '群里有人投了个源里还没有的插件，等你确认。',
+    item.why && item.why.startsWith('版本更新')
+      ? '群里有人发了已有插件的新版本，但作者对不上，先卡下来等你确认。'
+      : '群里有人投了个源里还没有的插件，等你确认。',
     '',
+    ...(item.why ? [`原因：${item.why}`, ''] : []),
     `插件：${item.name}${ver ? ` ${ver}` : ''}`,
     `作者：${item.author || '未标注'}`,
     `投稿人：${item.sender || '未知'}`,
@@ -2399,6 +2514,12 @@ async function remindPendingReviews(env) {
   lines.push('');
   lines.push('发 /待审 能把这些重新列出来，点按钮就能收或是不收。');
   const ok = await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, ADMIN_KEYBOARD);
+  // 邮件搭同一条提醒：不在 Telegram 上也能看到
+  try {
+    await sendResend(env, `【Coda 插件源】${due.length} 个投稿待你确认`, lines.join('\n'));
+  } catch (error) {
+    console.error('催办邮件出错', String((error && error.message) || error));
+  }
   if (!ok) return;
   for (const item of due) {
     try {
@@ -2494,16 +2615,44 @@ async function holdUnknownPlugin(update, env) {
     console.error('读包失败，交回 Actions 记录', String((error && error.message) || error));
     return false;
   }
-  const pid = String((manifest && manifest.id) || '').trim();
-  if (!pid) return false;
+  const pid = safePid(manifest && manifest.id);
+  if (!pid) {
+    console.error('包里的 id 不合法，交回 Actions 拒收', String((manifest && manifest.id) || ''));
+    return false;
+  }
 
-  const ids = await pluginIdSet();
-  if (!ids) return false;          // 清单读不到，别乱拦
-  if (ids.has(pid)) return false;  // 已有插件的新版本，走原来的比较流程
+  const known = await pluginIndexMap();
+  if (!known) return false;        // 清单读不到，别乱拦
+  const existing = known.get(pid);
+  let why = '';
+  if (!existing) {
+    why = '源里还没有这个插件';
+  } else {
+    // 老插件的新版本本来是直通的；但作者跟源里对不上时得拦一下 ——
+    // 不然谁都能发个「更高版本号 + 改个作者」把别人的插件顶掉。
+    const srcAuthor = normalAuthor(existing.author);
+    const newAuthor = normalAuthor(manifestText(manifest.author));
+    if (!newAuthor) {
+      why = `版本更新，但这个包没写作者（源里是「${existing.author || '未标注'}」）`;
+    } else if (srcAuthor && srcAuthor !== newAuthor) {
+      why = `版本更新，但作者和源里不一致（源里是「${existing.author}」，这个包写「${manifestText(manifest.author)}」）`;
+    } else {
+      return false;                // 作者对得上，走原来的比较流程
+    }
+  }
+
+  // 一人一小时的投稿频次：正常人不会连着甩十几个包，甩了多半是刷
+  try {
+    const bucket = `rl:${String((message.from || {}).id || '')}:${Math.floor(Date.now() / 1000 / 3600)}`;
+    const used = Number(await env.STATS.get(bucket)) || 0;
+    if (used >= 15) return false;
+    await env.STATS.put(bucket, String(used + 1), { expirationTtl: 7200 });
+  } catch { /* 计数失败就不限流，别把正常投稿拦掉 */ }
 
   const item = {
     uid,
     pid,
+    why,
     name: manifestText(manifest.name) || pid,
     version: String(manifest.version || ''),
     author: manifestText(manifest.author),
@@ -2534,6 +2683,82 @@ const PENDING_KEY = 'meta:dispatch_pending';
 const PENDING_TTL = 24 * 3600;
 const PENDING_MAX = 20;
 const PENDING_TRYS = 12;
+
+function b64encode(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function b64decode(text) {
+  const bin = atob(String(text).replace(/\s+/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+async function ghContents(env, method, path, body) {
+  const res = await fetch(`https://api.github.com${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'coda-plugins-bot',
+      'Content-Type': 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON 就留原文 */ }
+  return { ok: res.ok, status: res.status, json, text };
+}
+
+/**
+ * 下架一个插件：先从清单里摘掉，再删包。顺序反了的话中途失败会留下指向 404 的清单项。
+ */
+async function removePlugin(env, pid) {
+  const clean = safePid(pid);
+  if (!clean) return { ok: false, detail: 'id 不合法' };
+  if (!env.GITHUB_TOKEN) return { ok: false, detail: '没配 GITHUB_TOKEN' };
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  const filePath = `plugins/${clean}.codaplugin`;
+
+  const fileHead = await ghContents(env, 'GET', `/repos/${repo}/contents/${filePath}?ref=main`);
+  if (!fileHead.ok) return { ok: false, detail: `仓库里找不到 ${filePath}（HTTP ${fileHead.status}）` };
+
+  let removedFromIndex = false;
+  const idxHead = await ghContents(env, 'GET', `/repos/${repo}/contents/index.json?ref=main`);
+  if (idxHead.ok && idxHead.json && idxHead.json.content) {
+    try {
+      const index = JSON.parse(b64decode(idxHead.json.content));
+      const before = Array.isArray(index.plugins) ? index.plugins.length : 0;
+      if (before) {
+        index.plugins = index.plugins.filter((item) => String((item && item.id) || '') !== clean);
+        if (index.plugins.length !== before) {
+          const put = await ghContents(env, 'PUT', `/repos/${repo}/contents/index.json`, {
+            message: `下架插件 ${clean}`,
+            content: b64encode(`${JSON.stringify(index, null, 2)}\n`),
+            sha: idxHead.json.sha,
+            branch: 'main',
+          });
+          removedFromIndex = put.ok;
+        }
+      }
+    } catch (error) {
+      console.error('改清单失败', String((error && error.message) || error));
+    }
+  }
+
+  const del = await ghContents(env, 'DELETE', `/repos/${repo}/contents/${filePath}`, {
+    message: `下架插件 ${clean}`,
+    sha: fileHead.json && fileHead.json.sha,
+    branch: 'main',
+  });
+  if (!del.ok) return { ok: false, detail: `删包失败 HTTP ${del.status}` };
+  return { ok: true, removedFromIndex };
+}
 
 /** 真的去敲 GitHub 的 dispatch 口：网络错/5xx/429 重试，4xx 直接放弃（重试没意义） */
 async function pushUpdateToGitHub(env, update, extra = null) {

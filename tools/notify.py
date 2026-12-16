@@ -308,14 +308,27 @@ def _version(item):
     return f"v{ver}" if ver else ""
 
 
+def _plain(value):
+    """比较昵称/用户名时先把 @、空格、大小写差异抹平。"""
+    return "".join(str(value or "").replace("@", "").split()).casefold()
+
+
 def _author_note(item, who):
     """作者栏写插件里标的作者；跟上传人是同一人就不重复写一遍。"""
     author = str(item.get("author") or "").strip()
     if not author:
         return ""
-    if author.lstrip("@") == str(who or "").lstrip("@"):
+    if _plain(author) == _plain(who):
         return ""
     return f"（作者：{author}）"
+
+
+def _sender_handle(item):
+    """公告里点名用 @username：显示名前面加 @ 也点不动人，真 @ 才会通知到他。"""
+    username = str(item.get("senderUsername") or "").strip().lstrip("@")
+    if username:
+        return f"@{username}"
+    return str(item.get("senderName") or "").strip() or "群友"
 
 
 def _title(item):
@@ -326,7 +339,7 @@ def _title(item):
 def public_text(items):
     """一条公告：全新增 / 全更新 / 混合，三种口径分开写。"""
     items = sorted(items, key=lambda x: (int(x.get("at") or 0), str(x.get("pid"))))
-    who = str(items[0].get("senderName") or "").strip() or "群友"
+    who = _sender_handle(items[0])
     fresh = [x for x in items if x.get("isNew")]
     bump = [x for x in items if not x.get("isNew")]
 

@@ -1,6 +1,6 @@
 # Coda 个人插件源
 
-为音乐 App **Coda** 提供的个人插件源，托管在 GitHub；同时提供 GitHub 直链与 jsdelivr CDN 镜像两条入口，内容同源、保持同步。
+为音乐 App **Coda** 提供的个人插件源，托管在 GitHub；同时提供 GitHub 直链与自建镜像两条入口，内容同源、最多滞后 5 分钟。
 **只要不删除本仓库，插件源地址永久有效。**
 
 ## 插件源地址（在 App「添加插件源」中填写）
@@ -11,10 +11,10 @@ GitHub 直链（主）：
 https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json
 ```
 
-jsdelivr CDN 镜像（备用）：
+自建镜像（备用，国内更顺畅）：
 
 ```
-https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json
+https://coda-plugins-bot.2849846457.workers.dev/index.json
 ```
 
 当前包含：Apple Music、波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify、YouTube Music。
@@ -93,7 +93,7 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 
 > 同步只接受上游 `update.json` 里声明的版本与哈希，哈希对不上或包结构不完整会直接跳过，不会写入半成品。
 
-> 手机端重新进入插件源即可看到最新内容；GitHub 直链推送后刷新即最新，jsdelivr 镜像由工作流自动清缓存同步。
+> 手机端重新进入插件源即可看到最新内容；GitHub 直链推送后刷新即最新，自建镜像边缘缓存 5 分钟。
 
 ## 从 Telegram 群自动收插件
 
@@ -181,8 +181,9 @@ python3 tools/source_sync.py --check <地址>        # 只看有没有新版，�
   `build_index.py` 会自动生成/更新 `updates/` 下那份 `{version, url, sha256}`，
   与包的实际版本、哈希始终一致，不用手改。宿主读它就能在 App 里直接提示更新，
   不依赖插件源是否刷新。
-- **两条入口同步**：GitHub 直链实时最新；jsdelivr 是镜像，带边缘缓存。推送后由
-  `.github/workflows/purge-jsdelivr.yml`（GitHub Actions）自动清缓存，本地一键脚本也会顺手清一次，保证两条链接一致。
+- **两条入口同步**：GitHub 直链实时最新；自建镜像是 Cloudflare Worker 反代 GitHub raw，边缘缓存 5 分钟。
+  之前用的 jsDelivr 对 `@main` 有最长 12 小时缓存、purge 打不穿，会出现「清单写 1.2.3、包已经是 1.2.4」，
+  下载后 sha256 校验直接失败，所以换掉了。
 
 > 说明：宿主 App 目前按名称、版本、描述展示插件，渠道字段用于本插件源的归类与后续扩展；
 > 测试版在名称与版本号上也会标注「测试版 / `-test`」以便在 App 内直接辨认。
