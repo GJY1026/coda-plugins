@@ -20,8 +20,15 @@ import sys
 import urllib.request
 import zipfile
 
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+import source_sync  # noqa: E402  群里收过的插件源索引，靠它定期跟着核更新
+
 # ============ 可按需增删的上游表 ============
 # 键：本仓库 plugins/ 下的文件名；值：上游 update.json 地址
+# 说明：群里发过 index.json 链接的插件不用填这里，source_sync 会把来源记进
+#       state/sources.json，下面的第二次循环会自动跟着核。
 UPSTREAMS = {
     "youtube-music.codaplugin": "https://raw.githubusercontent.com/FeoEarth/Codaplugin_YTMusic/main/update.json",
 }
@@ -124,6 +131,15 @@ def main():
         else:
             os.replace(temp_path, target)
         changed.append(filename)
+
+    # 第二段：群里收过的插件源（state/sources.json 里记的 index.json 地址），顺着核一遍
+    tracked = source_sync.check_tracked(check_only=check_only)
+    for action, detail in tracked:
+        print(f"[来源·{action}] {detail}")
+        if action == "失败":
+            failed = True
+        elif action == "更新":
+            changed.append(detail)
 
     if changed and not check_only:
         print("[提示] 请运行 python3 tools/build_index.py 重建 index.json")

@@ -13,6 +13,17 @@
       "tag": "正式版"
     },
     {
+      "id": "bilibili",
+      "name": "Bilibili",
+      "version": "1.2.1",
+      "description": "听哔哩哔哩音乐区、热歌、合集与多 P 视频，支持短信登录、扫码登录和收藏夹同步。",
+      "author": "FeoEarth",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/bilibili.codaplugin",
+      "sha256": "6e93283d1193b25100238fd1c647dedb8d2d2c4ba21c9f8fd33c3ba2b7300eba",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "bodian",
       "name": "波点音乐",
       "version": "1.0.1",

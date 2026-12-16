@@ -1,0 +1,9 @@
+{
+  "plugins": {
+    "bilibili": {
+      "index": "https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json",
+      "version": "1.2.1",
+      "updated": "2026-12-16T01:56:06Z"
+    }
+  }
+}

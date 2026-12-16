@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Telegram 群内 .codaplugin 自动收件
+Telegram 群内插件自动收件
 
-作用：拉取机器人收到的消息，挑出群里发来的 .codaplugin，校验是合法插件包、
-      且版本比本仓库里的高，才覆盖 plugins/ 下的包；随后由 build_index.py
-      重建清单并提交推送。
+作用：拉取机器人收到的消息，收两种投稿：
+      1. .codaplugin 文件 —— 校验是合法插件包、且版本比本仓库里的高，才覆盖 plugins/ 下的包；
+      2. 插件源 index.json 链接 —— 例如 FeoEarth 那种 .../main/index.json，
+         按索引里的 id/version 比对，有新版本就下载回来（校验 sha256），并记住这个来源，
+         之后 sync_upstream.py 会定期跟着核更新。
+      两种情况都由 build_index.py 重建清单并提交推送。
 
 需要的环境变量（GitHub Actions 里配成仓库 Secrets）：
     TG_BOT_TOKEN     机器人 Token（@BotFather 拿）
@@ -30,6 +33,10 @@ TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(TOOLS_DIR)
 PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
 STATE_PATH = os.path.join(ROOT_DIR, "state", "telegram.json")
+
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+import source_sync  # noqa: E402  同目录的插件源索引同步器
 
 MAX_BYTES = 8 * 1024 * 1024      # 8 MB：插件包通常几十 KB，超限基本是发错了
 TIMEOUT = 60
@@ -133,8 +140,33 @@ def download_file(file_id):
 
 # ---------------- 主流程 ----------------
 
+def extract_index_links(message):
+    """从消息正文（或图注）里挑出插件源 index.json 地址，去重保序。"""
+    text = message.get("text") or message.get("caption") or ""
+    entities = message.get("entities") or message.get("caption_entities") or []
+    candidates = []
+    for entity in entities:
+        if entity.get("type") == "text_link" and entity.get("url"):
+            candidates.append(entity["url"])
+        elif entity.get("type") == "url":
+            start, end = entity.get("offset", 0), entity.get("offset", 0) + entity.get("length", 0)
+            candidates.append(text[start:end])
+    candidates.extend(text.replace("\n", " ").split(" "))
+    links = []
+    for raw in candidates:
+        link = str(raw).strip().strip("()（）<>「」\"'，,。")
+        if not link.lower().startswith(("http://", "https://")):
+            continue
+        path = link.split("?")[0].split("#")[0].lower()
+        if not path.endswith("index.json"):
+            continue
+        if link not in links:
+            links.append(link)
+    return links
+
+
 def process_documents(updates, state):
-    """处理一批 update，返回 (改写结果列表, 是否动了插件目录)。"""
+    """处理一批 update，返回 (结果列表, 是否动了插件目录)。"""
     local = local_plugin_paths()
     allow_ids = {x.strip() for x in os.environ.get("TG_ALLOW_NEW_IDS", "").split(",") if x.strip()}
     allow_new = os.environ.get("TG_ALLOW_NEW_IDS", "").strip() == "1"
@@ -150,52 +182,65 @@ def process_documents(updates, state):
             results.append(("跳过", f"发送者 {sender} 不在白名单", None))
             continue
         document = message.get("document")
-        if not document:
-            continue
-        name = str(document.get("file_name") or "")
-        if not name.lower().endswith(".codaplugin"):
-            continue
-        unique = str(document.get("file_unique_id") or document.get("file_id"))
-        if unique in state["seen"]:
-            continue
-        state["seen"].append(unique)
-
-        size = int(document.get("file_size") or 0)
-        if size > MAX_BYTES:
-            results.append(("跳过", f"{name} 超过 {MAX_BYTES // 1024 // 1024} MB", name))
-            continue
-        try:
-            data = download_file(document["file_id"])
-            manifest = read_manifest(data)
-        except Exception as error:
-            results.append(("跳过", f"{name} 无法解析：{error}", name))
-            continue
-
-        pid = str(manifest["id"])
-        offered = str(manifest["version"])
-        if pid not in local:
-            if not (allow_new or pid in allow_ids):
-                results.append(("跳过", f"{name} 的 id {pid} 不在本仓库，未允许新增", name))
+        if document:
+            _take_document(document, state, local, allow_new, allow_ids, results)
+        for link in extract_index_links(message):
+            key = "url:" + link
+            if key in state["seen"]:
                 continue
-            target = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin")
-            installed = None
-        else:
-            target, installed = local[pid]
-
-        if installed and version_tuple(offered) <= version_tuple(installed):
-            note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
-            results.append(("跳过", f"{pid} 已在 {installed}，收到 {offered}（{note}）", name))
-            continue
-
-        with open(target, "wb") as handle:
-            handle.write(data)
-        local[pid] = (target, offered)
-        results.append(("更新", f"{pid}：{installed or '（新插件）'} -> {offered}", os.path.basename(target)))
+            state["seen"].append(key)
+            for action, detail in source_sync.sync_index(link):
+                results.append((action, detail, link.split("/")[-3] + "/" + link.split("/")[-1]
+                                if link.count("/") >= 3 else link))
+            local = local_plugin_paths()  # 有新包落盘，后面的比较要用最新状态
     return results
 
 
+def _take_document(document, state, local, allow_new, allow_ids, results):
+    """处理一条 .codaplugin 文件消息，结果追加进 results。"""
+    name = str(document.get("file_name") or "")
+    if not name.lower().endswith(".codaplugin"):
+        return
+    unique = str(document.get("file_unique_id") or document.get("file_id"))
+    if unique in state["seen"]:
+        return
+    state["seen"].append(unique)
+
+    size = int(document.get("file_size") or 0)
+    if size > MAX_BYTES:
+        results.append(("跳过", f"{name} 超过 {MAX_BYTES // 1024 // 1024} MB", name))
+        return
+    try:
+        data = download_file(document["file_id"])
+        manifest = read_manifest(data)
+    except Exception as error:
+        results.append(("跳过", f"{name} 无法解析：{error}", name))
+        return
+
+    pid = str(manifest["id"])
+    offered = str(manifest["version"])
+    if pid not in local:
+        if not (allow_new or pid in allow_ids):
+            results.append(("跳过", f"{name} 的 id {pid} 不在本仓库，未允许新增", name))
+            return
+        target = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin")
+        installed = None
+    else:
+        target, installed = local[pid]
+
+    if installed and version_tuple(offered) <= version_tuple(installed):
+        note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
+        results.append(("跳过", f"{pid} 已在 {installed}，收到 {offered}（{note}）", name))
+        return
+
+    with open(target, "wb") as handle:
+        handle.write(data)
+    local[pid] = (target, offered)
+    results.append(("更新", f"{pid}：{installed or '（新插件）'} -> {offered}", os.path.basename(target)))
+
+
 def selftest():
-    """离线自检：版本比大小、包校验、id 识别。"""
+    """离线自检：版本比大小、包校验、id 识别、链接抽取。"""
     assert version_tuple("0.2.19") > version_tuple("0.2.18")
     assert version_tuple("1.2.10") > version_tuple("1.2.9"), "多位数版本号要按数值比"
     assert version_tuple("1.2") == version_tuple("1.2.0")
@@ -212,7 +257,18 @@ def selftest():
         pass
     else:
         raise AssertionError("非 ZIP 内容应当被拒绝")
-    print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}")
+
+    # 链接投稿：正文里的插件源地址要认得出来，普通链接和文件链接不能误判
+    links = extract_index_links({"text": (
+        "Bilibili 1.2.1\n-修复已知问题\n\n"
+        "https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json\n"
+        "https://github.com/GJY1026/coda-plugins （我的源）"
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/qq.codaplugin")})
+    assert links == ["https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json"], links
+    assert extract_index_links({"text": "看这个 https://raw.githubusercontent.com/a/b/main/index.json",
+                                "entities": [{"type": "url", "offset": 3, "length": 47}]})
+    assert not extract_index_links({"text": "普通消息，没有链接"})
+    print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}，链接抽取正常")
     return 0
 
 
@@ -238,7 +294,7 @@ def main():
     results = process_documents(updates, state)
     save_state(state)
     if not results:
-        print(f"处理 {len(updates)} 条消息，没有 .codaplugin")
+        print(f"处理 {len(updates)} 条消息，没有 .codaplugin 也没有插件源链接")
         return 0
     for action, detail, file_name in results:
         print(f"[{action}] {detail}")
