@@ -17,6 +17,7 @@
 
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
 const INDEX_URL = `${REPO_RAW}/index.json`;
+const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json';
 
 const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 
@@ -24,6 +25,7 @@ const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 
 /status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
 /plugins   列出源里所有插件和当前版本
+/source    插件源地址 + 全部插件清单（也可以直接发「插件源」三个字）
 /log       最近一轮干了什么（收了哪个包、跳过了什么）
 /sync      立刻把跟的来源全核一遍，有新版本马上收进来
 /help      这份说明
@@ -85,6 +87,9 @@ async function handlePrivate(message, env) {
     await sendMessage(env, chatId, await statusText());
   } else if (command === '/plugins' || command === '/list') {
     await sendMessage(env, chatId, await pluginsText());
+  } else if (command === '/source' || command === '插件源' || command === '插件源链接'
+             || (message.text || '').trim() === '插件源') {
+    await sendMessage(env, chatId, await sourceText());
   } else if (command === '/log') {
     await sendMessage(env, chatId, await logText());
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
@@ -129,6 +134,22 @@ async function pluginsText() {
     })
     .sort();
   return [`🎵 源里的插件（${rows.length}）`, '', ...rows, '', '（格式：插件 版本 · 作者：作者名）'].join('\n');
+}
+
+async function sourceText() {
+  const lines = [
+    '🔗 Coda 插件源',
+    '',
+    'GitHub 直链（推荐，更新最快）：',
+    INDEX_URL,
+    'jsDelivr 镜像（国内更快，有缓存）：',
+    INDEX_MIRROR,
+    '',
+    '在 Coda 的「添加插件源」里填上面任意一条即可。',
+    '',
+    await pluginsText(),
+  ];
+  return lines.join('\n');
 }
 
 async function logText() {

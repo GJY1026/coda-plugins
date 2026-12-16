@@ -185,6 +185,7 @@ MENU_TEXT = """🗂 Coda 插件源 · 操作面板
 
 /status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
 /plugins   列出源里所有插件和当前版本
+/source    插件源地址 + 全部插件清单（也可以直接发「插件源」三个字）
 /log       最近一轮干了什么（收了哪个包、跳过了什么）
 /sync      立刻把跟的来源全核一遍，有新版本马上收进来
 /help      这份说明
@@ -249,6 +250,22 @@ def _plugins_text():
                      ["", "（格式：插件 版本 · 作者：作者名）"])
 
 
+def _source_text():
+    """插件源地址 + 全部插件清单，用户发「插件源」三个字就发这个。"""
+    return "\n".join([
+        "🔗 Coda 插件源",
+        "",
+        "GitHub 直链（推荐，更新最快）：",
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+        "jsDelivr 镜像（国内更快，有缓存）：",
+        "https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/index.json",
+        "",
+        "在 Coda 的「添加插件源」里填上面任意一条即可。",
+        "",
+        _plugins_text(),
+    ])
+
+
 def _log_text(state):
     last = state.get("last_run") or {}
     if not last:
@@ -289,6 +306,8 @@ def _handle_private(chat, message, results, state):
         _reply(chat_id, _status_text(state))
     elif command in ("/plugins", "/list"):
         _reply(chat_id, _plugins_text())
+    elif command in ("/source", "插件源", "插件源链接"):
+        _reply(chat_id, _source_text())
     elif command == "/log":
         _reply(chat_id, _log_text(state))
     elif command in ("/sync", "/syncnow", "同步"):

@@ -21,6 +21,7 @@ COMMANDS = [
     {"command": "status", "description": "现在什么状态：几个插件、在跟哪些来源"},
     {"command": "plugins", "description": "列出源里所有插件和版本"},
     {"command": "log", "description": "最近一轮收件发生了什么"},
+    {"command": "source", "description": "插件源地址 + 全部插件清单"},
     {"command": "sync", "description": "立刻核对所有来源，有新版本马上收"},
     {"command": "help", "description": "使用说明"},
 ]
