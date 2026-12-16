@@ -913,7 +913,8 @@ function codaText() {
 
 function sourceText() {
   return [
-    '🔗 插件源（复制任意一条）',
+    '🔗 插件源合集-自动同步',
+    '（复制下方任意一条链接添加）',
     '',
     '① GitHub（推荐，更新最快）',
     INDEX_URL,
