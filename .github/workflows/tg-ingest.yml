@@ -77,11 +77,14 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/notify.py
 
+      # 偶发一次失败不吵：notify.py 自己查运行历史，连续挂到第 3 次才推
       - name: 失败时也报一声
         if: failure()
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/notify.py --fail
