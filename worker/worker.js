@@ -21,10 +21,9 @@ const INDEX_MIRROR = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/inde
 const BOT_USERNAME = 'guoxiaoyangcodabot';
 
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
-const HELP_GROUP = `🗂 Coda 插件源
+const HELP_GROUP = `🗂 欢迎使用 Coda 小助理
 
-点下面的按钮，或直接复制这条地址
-${INDEX_URL}`;
+点下方按钮获取相关信息`;
 
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
