@@ -85,9 +85,12 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 | --- | --- |
 | 版本高于仓库里的 | 覆盖 `plugins/` 下的包，重建清单并推送 |
 | 版本相同/更低 | 跳过，只在日志里记一笔（同版本不同内容会特别标注） |
-| `plugin.json` 里的 id 不在本仓库 | 跳过（除非显式开了 `TG_ALLOW_NEW_IDS`） |
+| `plugin.json` 里的 id 不在本仓库 | 作为新插件收录（本仓库已开启 `TG_ALLOW_NEW_IDS=1`），落成 `plugins/<id>.codaplugin` |
 | 发送者不在白名单 / 不是指定群 | 跳过 |
 | 不是合法 ZIP、缺 `plugin.json`、超过 8 MB | 跳过 |
+
+> ⚠️ 开了 `TG_ALLOW_NEW_IDS=1` 之后，群里任何人发的合法插件包都能以新 id 进源，内容不会被人工复核。
+> 想收紧就把它改回白名单形式（`TG_ALLOW_NEW_IDS=id1,id2`）或删掉这个 Secret。
 
 ### 也可以只发一条链接
 
