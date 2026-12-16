@@ -338,16 +338,19 @@ async function handleGroupCommand(message, env, ctx) {
     return;
   }
 
-  // 3) 兜底：一条自我撤回的提示
+  // 3) 兜底：先再试一次 ephemeral（上一次可能只是网络抖动），还是不行才公开发一条自我撤回的提示
+  const who = from.username ? `@${from.username}` : (from.first_name || '你');
+  const hintText = `${who} 我私发不过去 —— 先点我头像发一句 /start，回来发「菜单」就能收到。`;
+  if (await sendEphemeral(env, chat.id, userId, `${hintText}\n\n（这句只有你能看到）`)) return;
+
   const key = `source-hint:${chat.id}:${userId}`;
   if (await cached(key)) return;
   await remember(key, 86400);
 
-  const who = from.username ? `@${from.username}` : (from.first_name || '你');
   const hintId = await sendMessage(
     env,
     chat.id,
-    `${who} 我私发不过去 —— 先点我头像发一句 /start，回来在这儿发「插件源」就能收到。\n（这条提示 ${HINT_LINGER} 秒后自动消失）`,
+    `${hintText}\n（这条提示 ${HINT_LINGER} 秒后自动消失）`,
     false,
     message.message_id,
   );
