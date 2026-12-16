@@ -66,6 +66,8 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 
 在群里发 `.codaplugin`，仓库自己比对版本、换包、重建清单并推送，不用手动下载再拖进 `plugins/`。
 
+当前使用的机器人：[@GuoXiaoYangCodaBot](https://t.me/GuoXiaoYangCodaBot)（已加入 Coda Music 群，隐私模式已关闭）。
+
 **一次性配置**
 
 1. 找 @BotFather 建机器人，拿到 Token。
