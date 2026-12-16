@@ -129,10 +129,12 @@ async function pluginsText() {
   if (!plugins.length) return '还没读到插件清单，稍后再试。';
   const rows = plugins
     .map((p) => {
+      // 用 App 导入后真正显示的名字（name），不是内部 id
+      const title = String(p.name || p.id || '').trim();
       const author = String(p.author || '').trim();
-      return author ? `${p.id} ${p.version} · 作者：${author}` : `${p.id} ${p.version}`;
+      return author ? `${title} ${p.version} · 作者：${author}` : `${title} ${p.version}`;
     })
-    .sort();
+    .sort((a, b) => a.localeCompare(b, 'zh'));
   return [`🎵 源里的插件（${rows.length}）`, '', ...rows].join('\n');
 }
 

@@ -233,7 +233,9 @@ def _plugins_text():
     try:
         with open(os.path.join(ROOT_DIR, "index.json"), encoding="utf-8") as handle:
             for item in json.load(handle).get("plugins") or []:
-                rows.append((str(item.get("id") or ""), str(item.get("version") or ""),
+                # 显示名用 App 导入后看到的名字，内部 id 只作兜底
+                title = str(item.get("name") or item.get("id") or "").strip()
+                rows.append((title, str(item.get("version") or ""),
                              str(item.get("author") or "").strip()))
     except (OSError, ValueError):
         rows = []
