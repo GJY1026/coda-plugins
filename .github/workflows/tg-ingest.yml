@@ -1,8 +1,12 @@
 name: tg-ingest-plugins
 
-# 群里的投稿由 Cloudflare Worker 收到后立刻 dispatch 过来（不再轮询 getUpdates，
-# webhook 模式下 getUpdates 会 409）。私聊指令由 Worker 直接回，不经过这里。
+# 两种驱动方式并存：
+#   1. 现在的定时轮询（每 5 分钟）——webhook 没挂时用它；
+#   2. Cloudflare Worker 收到群消息后立刻 dispatch 过来（实时）。
+# 脚本里会先查 getWebhookInfo：一旦挂了 webhook 就自动跳过轮询（否则 409）。
 on:
+  schedule:
+    - cron: "*/5 * * * *"
   repository_dispatch:
     types: [tg_update]
   workflow_dispatch:
@@ -24,7 +28,12 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_ALLOWED_USERS: ${{ secrets.TG_ALLOWED_USERS }}
           TG_ALLOW_NEW_IDS: ${{ secrets.TG_ALLOW_NEW_IDS }}
-        run: python3 tools/tg_ingest.py --payload "$GITHUB_EVENT_PATH"
+        run: |
+          if [ -n "${{ github.event.client_payload.update.update_id }}" ]; then
+            python3 tools/tg_ingest.py --payload "$GITHUB_EVENT_PATH"
+          else
+            python3 tools/tg_ingest.py
+          fi
 
       - name: 重建清单并提交
         run: |
