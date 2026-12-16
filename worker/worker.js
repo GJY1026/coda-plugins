@@ -30,7 +30,7 @@ ${INDEX_URL}`;
 const PANEL_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 插件清单', callback_data: 'p:plugins' }],
-    [{ text: '📦 文件使用说明', callback_data: 'p:install' }],
+    [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
   ],
 };
 
@@ -243,6 +243,21 @@ function installText() {
   ].join('\n');
 }
 
+/** 连 Coda 本体都还没装的人：先给安装包，再说怎么装 */
+function codaText() {
+  return [
+    '📲 怎么安装 Coda',
+    '',
+    '① 安装包从哪来（二选一）',
+    '· 开源仓库的 Releases 页面下载',
+    '· 或直接在群文件里找',
+    'github.com/Wow-CaiCai/Coda/releases',
+    '',
+    '② iOS：.ipa 是安装包，用巨魔（TrollStore）或自签工具安装',
+    '③ Mac：.zip 是安装包，解压后把 Coda.app 拖进「应用程序」文件夹',
+  ].join('\n');
+}
+
 async function sourceText() {
   return [
     '🔗 插件源（复制任意一条）',
@@ -376,12 +391,13 @@ async function cardText(kind) {
   if (kind === 'source') return sourceText();
   if (kind === 'plugins') return pluginsText();
   if (kind === 'install') return installText();
+  if (kind === 'coda') return codaText();
   return HELP_GROUP;
 }
 
 // ---------------- 按钮点击 ----------------
 
-const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:help': 'menu' };
+const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu' };
 
 async function answerCallback(env, id, text) {
   const body = { callback_query_id: id };
