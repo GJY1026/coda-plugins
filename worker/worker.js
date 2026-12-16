@@ -25,6 +25,7 @@ const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 /status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
 /plugins   列出源里所有插件和当前版本
 /log       最近一轮干了什么（收了哪个包、跳过了什么）
+/sync      立刻把跟的来源全核一遍，有新版本马上收进来
 /help      这份说明
 /menu      重新发这张面板
 
@@ -54,7 +55,7 @@ export default {
     try {
       if ((message.chat || {}).type === 'private') {
         await handlePrivate(message, env);
-      } else {
+      } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
       }
     } catch (error) {
@@ -86,6 +87,11 @@ async function handlePrivate(message, env) {
     await sendMessage(env, chatId, await pluginsText());
   } else if (command === '/log') {
     await sendMessage(env, chatId, await logText());
+  } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
+    const ok = await triggerSync(env);
+    await sendMessage(env, chatId, ok
+      ? '🔄 开始核对上游了。\n有新版我会直接收进来，结果发你私聊（一般 20~60 秒）。'
+      : '⚠️ 没能启动核对（令牌或工作流有问题）。稍后用 /status 看下状态。');
   } else {
     await sendMessage(env, chatId, '收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。');
   }
@@ -141,6 +147,15 @@ async function logText() {
 
 // ---------------- 群里的投稿 ----------------
 
+/** 群里 3600 人，普通聊天不要往 GitHub 送：只有文件或插件链接才转 */
+function looksLikeSubmission(message) {
+  const doc = message.document || {};
+  if (doc.file_name && /\.codaplugin$/i.test(doc.file_name)) return true;
+  const text = (message.text || message.caption || '').toLowerCase();
+  if (!text) return false;
+  return /\.codaplugin|index\.json|raw\.githubusercontent\.com|cdn\.jsdelivr\.net|github\.com\//.test(text);
+}
+
 async function forwardToGitHub(update, env) {
   const repo = env.REPO || 'GJY1026/coda-plugins';
   const response = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
@@ -156,6 +171,31 @@ async function forwardToGitHub(update, env) {
   if (!response.ok) {
     console.error('dispatch 失败', response.status, await response.text());
   }
+}
+
+// ---------------- 手动核一遍上游 ----------------
+
+/** /sync：直接让 GitHub 跑一次巡检工作流（workflow_dispatch），不等 6 小时定时 */
+async function triggerSync(env) {
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  const response = await fetch(
+    `https://api.github.com/repos/${repo}/actions/workflows/sync-upstream.yml/dispatches`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'coda-plugins-worker',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ref: 'main' }),
+    },
+  );
+  if (!response.ok) {
+    console.error('触发巡检失败', response.status, await response.text());
+    return false;
+  }
+  return true;
 }
 
 // ---------------- 小工具 ----------------

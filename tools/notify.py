@@ -134,6 +134,65 @@ def bind(chat_id, name=""):
     return True
 
 
+# ---------------- 连续失败降噪 ----------------
+
+FAIL_THRESHOLD = int(os.environ.get("CODA_FAIL_THRESHOLD", "3") or 3)
+BAD_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
+
+
+def gh_json(path):
+    """只读地查 GitHub API（用 Actions 自带的 github.token）。查不到就当没有。"""
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        return None
+    request = urllib.request.Request(
+        f"https://api.github.com{path}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "coda-plugins-notify",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def previous_runs():
+    """同一工作流最近几轮已完成的运行（新的在前，去掉本轮）。拿不到返回 None。"""
+    ref = os.environ.get("GITHUB_WORKFLOW_REF", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if "/.github/workflows/" not in ref or not repo:
+        return None
+    name = ref.split("/.github/workflows/", 1)[1].split("@", 1)[0]
+    data = gh_json(f"/repos/{repo}/actions/workflows/{name}/runs?per_page=10&status=completed")
+    if not data:
+        return None
+    current = str(os.environ.get("GITHUB_RUN_ID", ""))
+    return [r for r in data.get("workflow_runs") or [] if str(r.get("id")) != current]
+
+
+def fail_streak():
+    """含本轮在内连续失败了几轮。查不到返回 None（保守起见按「照常报」处理）。"""
+    runs = previous_runs()
+    if runs is None:
+        return None
+    streak = 1
+    for run in runs:
+        if run.get("conclusion") in BAD_CONCLUSIONS:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def recovered_from_failure():
+    runs = previous_runs()
+    return bool(runs) and runs[0].get("conclusion") in BAD_CONCLUSIONS
+
+
 # ---------------- 摘要写读 ----------------
 
 def write_run(kind, results, **extra):
@@ -246,8 +305,15 @@ def main():
     force = "--force" in sys.argv
     if "--fail" in sys.argv:
         # 流水线挂掉时补一条：把已产生的进度一并带上，便于判断卡在哪
+        # 但偶发一次失败不值得吵：连续失败到第 3 次才真正发出去
         payload = {"kind": "fail", "at": int(time.time()), "results": load_run().get("results") or []}
         force = True
+        streak = fail_streak()
+        if streak is not None and streak < FAIL_THRESHOLD:
+            print(f"[告警] 已连续失败 {streak} 次，未到 {FAIL_THRESHOLD} 次，先不打扰")
+            return 0
+        if streak is not None:
+            payload["note"] = f"已连续失败 {streak} 次，我盯着，修好再报。"
     if "--test" in sys.argv:
         payload = {
             "kind": "bind",
@@ -258,6 +324,10 @@ def main():
         force = True
     elif "--fail" not in sys.argv:
         payload = load_run()
+        # 上一轮挂了、这轮好了：说一声「已恢复」，别让坏消息停在最后一条
+        if payload and recovered_from_failure():
+            payload["note"] = "上一轮是失败状态，这轮已经跑通了。"
+            force = True
 
     chat_id = target_chat_id()
     if not chat_id:

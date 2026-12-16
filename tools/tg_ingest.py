@@ -186,11 +186,11 @@ MENU_TEXT = """🗂 Coda 插件源 · 操作面板
 /status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
 /plugins   列出源里所有插件和当前版本
 /log       最近一轮干了什么（收了哪个包、跳过了什么）
+/sync      立刻把跟的来源全核一遍，有新版本马上收进来
 /help      这份说明
 /menu      重新发这张面板
 
-平时我不啰嗦：收到新插件、上游出新版、或者跑挂了，才会主动找你。
-（不是秒回：每 5 分钟看一次消息，发完稍等。）"""
+平时我不啰嗦：收到新插件、上游出新版、或者连着跑挂了，才会主动找你。"""
 
 HELP_TEXT = MENU_TEXT
 
@@ -274,6 +274,10 @@ def _handle_private(chat, message, results, state):
         _reply(chat_id, _plugins_text())
     elif command == "/log":
         _reply(chat_id, _log_text(state))
+    elif command in ("/sync", "/syncnow", "同步"):
+        # 正常情况这条由实时网关（Cloudflare Worker）当场处理；落到这里说明 webhook 没挂
+        _reply(chat_id, "🔄 立刻核对上游要走实时通道，现在 webhook 掉线了，暂时触发不了。\n"
+                        "别急：6 小时一次的定时巡检照常在跑，一有新版本我照样会发你。")
     else:
         _reply(chat_id, "收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。")
 
