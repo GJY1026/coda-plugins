@@ -284,6 +284,22 @@ async function pollUpdates(env) {
   if (handled) console.log('拉取', handled, '条');
 }
 
+/** 自建插件源镜像：反代 GitHub raw，边缘缓存 5 分钟，替代会滞后半天的 jsDelivr */
+async function indexMirrorResponse(env) {
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' };
+  try {
+    const upstream = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
+    const body = await upstream.text();
+    if (!upstream.ok) {
+      return new Response(body, { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+    }
+    return new Response(body, { status: 200, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+  } catch (error) {
+    return new Response(JSON.stringify({ ok: false, error: '镜像暂时取不到，先用 GitHub 那条' }),
+      { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -310,18 +326,7 @@ export default {
     if (request.method !== 'POST') {
       // 自建插件源镜像：反代 GitHub raw，边缘缓存 5 分钟，替代会滞后半天的 jsDelivr
       if (url.pathname === '/index.json' || url.pathname === '/plugins/index.json') {
-        const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' };
-        try {
-          const upstream = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
-          const body = await upstream.text();
-          if (!upstream.ok) {
-            return new Response(body, { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
-          }
-          return new Response(body, { status: 200, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
-        } catch (error) {
-          return new Response(JSON.stringify({ ok: false, error: '镜像暂时取不到，先用 GitHub 那条' }),
-            { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
-        }
+        return indexMirrorResponse(env);
       }
       if (url.pathname === HEALTH_PATH) {
         const out = {
@@ -389,6 +394,15 @@ export default {
         // 而且密钥会留在访问日志里，所以改成请求头。
         const selftestKey = request.headers.get('x-selftest-key') || '';
         out.selftest = Boolean(env.WEBHOOK_SECRET) && selftestKey === env.WEBHOOK_SECRET;
+
+        // ?diagtext=1 + x-selftest-key：只看自检报告原文，不往私聊发消息（排查用）
+        if (out.selftest && url.searchParams.has('diagtext')) {
+          try {
+            out.diagText = await diagText(env);
+          } catch (error) {
+            out.diagTextError = String((error && error.stack) || error);
+          }
+        }
 
         // 自测口：?seedpending=1 + x-selftest-key 塞一条假投稿进队列，验证排队链路通不通
         if (out.selftest && url.searchParams.has('seedpending')) {
@@ -755,13 +769,16 @@ async function diagText(env) {
   if (idx.value) lines.push(`✅ 清单主地址：${idx.value.count} 个插件 ${idx.ms}ms`);
   else lines.push(`❌ 清单主地址读不到：${idx.error}`);
 
+  // 镜像在本机上验：直接走镜像自己的处理逻辑，不去 fetch 自己的域名（Worker 请求自己的路由会被拦，会误报）
   const mirror = await timed(async () => {
-    const response = await fetch(INDEX_MIRROR, { cf: { cacheTtl: 30, cacheEverything: true } });
-    const data = await response.json();
+    const response = await indexMirrorResponse(env);
+    const text = await response.text();
+    if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+    const data = JSON.parse(text);
     return (data.plugins || []).length;
   });
   if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 ${mirror.ms}ms`);
-  else lines.push(`⚠️ 清单镜像读不到（自建镜像抽风，群友走 GitHub 主地址也行）`);
+  else lines.push(`⚠️ 清单镜像有问题：${mirror.error}（群友先用 GitHub 主地址也能装）`);
 
   // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
   const kv = await timed(async () => {
