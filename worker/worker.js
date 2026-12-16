@@ -204,9 +204,10 @@ async function handlePrivate(message, env) {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
       ? '🔄 核对已开始，有新版我直接收进来，20~60 秒后把结果发你。'
-      : '⚠️ 没启动成功（令牌或工作流有问题），用 /status 看一眼。');
+      : '⚠️ 没启动成功（令牌或工作流有问题），点「📊 状态」看一眼。');
   } else {
-    await sendMessage(env, chatId, '我是插件同步机器人，结果会主动发你。\n发 /help 看能做什么。');
+    await sendMessage(env, chatId, '我是插件同步机器人，结果会主动发你。\n下面这些都能点。',
+      false, null, ADMIN_KEYBOARD);
   }
 }
 
@@ -305,7 +306,7 @@ async function sourceText() {
   ].join('\n');
 }
 
-/** 日志分两类看：/log 只给汇总（一条消息），要看某一类再发 /log new|skip|err|all */
+/** 日志：默认只给一条汇总，细分走下面的按钮（回调 l:*），分类表见 LOG_SECTIONS */
 /**
  * 日志分类登记表 —— 唯一入口。
  * 新增分类只在这里加一行：汇总会自动多一行、键盘会自动多一个按钮、/log 别名自动生效。
@@ -371,7 +372,7 @@ async function logText(env, arg) {
   if (!want) {
     const { todayCount, monthCount } = await joinCounts(env);
     if (!results.length) {
-      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人\n看全量发 /log all`];
+      return [`${unknown}📄 上轮 ${when}（${kind}）\n\n这轮没有收件记录。\n👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人\n看全量点下面「📄 全部」`];
     }
     const lines = [`📄 上轮 ${when}（${kind}）· 共 ${results.length} 条`, ''];
     for (const section of LOG_SECTIONS) {
@@ -383,7 +384,7 @@ async function logText(env, arg) {
       '',
       `👥 进群：今天 ${todayCount} 人 · 近 30 天 ${monthCount} 人`,
       '',
-      '看明细点下面按钮，或发 /log 分类名（如 /log fail）',
+      '看哪一类，点下面按钮就行',
     );
     return [lines.join('\n')];
   }
@@ -470,7 +471,7 @@ async function handleGroupCommand(message, env, ctx) {
 
   // 3) 兜底：先再试一次 ephemeral（上一次可能只是网络抖动），还是不行才公开发一条自我撤回的提示
   const who = from.username ? `@${from.username}` : (from.first_name || '你');
-  const hintText = `${who} 我私发不过去 —— 先点我头像发一句 /start，回来发「菜单」就能收到。`;
+  const hintText = `${who} 我私发不过去 —— 先点我头像发「菜单」两个字，再回来发「插件源」，我就只回你一个人。`;
   if (await sendEphemeral(env, chat.id, userId, hintText)) return;
 
   const key = `source-hint:${chat.id}:${userId}`;
@@ -629,7 +630,8 @@ async function handleCallback(cq, env) {
         : '⚠️ 没启动成功（令牌或工作流有问题），点「状态」看一眼。';
     }
     if (!body) {
-      await answerCallback(env, cq.id, '这个按钮失效了，发 /help 拿一份新的');
+      await sendMessage(env, adminChat, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
+      await answerCallback(env, cq.id, '这个按钮过期了，面板已重发');
       return;
     }
     await sendMessage(env, adminChat, body, false, null, ADMIN_KEYBOARD);
@@ -715,7 +717,7 @@ function sourceBrief() {
     INDEX_MIRROR,
     '',
     '怎么加：设置 → 插件 → 插件源 → 添加插件源',
-    '想看全部插件和版本：发 /plugins',
+    '想看全部插件和版本：点下面「🎵 插件清单」',
   ].join('\n');
 }
 
@@ -860,7 +862,7 @@ async function remindAdmin(env, stats) {
     '说明入口还是不好找。可以考虑在置顶消息里加一句：',
     '「想看插件源，直接在群里发『插件源』三个字，机器人只回你一个人。」',
     '',
-    '发 /stats 看今天都是谁在问什么（只有你能看）。',
+    '点「📈 问答统计」能看今天都是谁在问什么（只有你能看）。',
   ].join('\n');
   await sendMessage(env, String(admin), text);
 }
