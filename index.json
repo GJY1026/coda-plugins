@@ -26,11 +26,11 @@
     {
       "id": "bodian",
       "name": "波点音乐",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "description": "接入波点音乐，支持扫码登录、曲库与歌单管理、搜索、首页推荐、排行榜与发现浏览。按登录账号权限支持标准至 Hi-Res、臻品音质、臻品全景声及臻品母带播放，并提供逐字歌词与评论。请求签名与登录流程移植自 bodian-music-api（AGPL-3.0）。",
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/bodian.codaplugin",
-      "sha256": "c5ba9a4b911787ff7f23580d38a3cff51cf19cf7e0b630693daf70ba693c09a5",
+      "sha256": "d5115156f00ab303f95cd5f076a319b164fc8bc52b94d4b6a7d2c3eb610e0f7d",
       "channel": "stable",
       "tag": "正式版"
     },
