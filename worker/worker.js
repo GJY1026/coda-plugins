@@ -30,7 +30,7 @@ ${INDEX_URL}`;
 const PANEL_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 插件清单', callback_data: 'p:plugins' }],
-    [{ text: '📦 装法 / 文件放哪', callback_data: 'p:install' }],
+    [{ text: '📦 文件使用说明', callback_data: 'p:install' }],
   ],
 };
 
