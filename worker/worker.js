@@ -1026,6 +1026,8 @@ function welcomeText() {
     'Coda 是开源的原生 SwiftUI 音乐客户端支持（iPhone / iPad / Mac），源码在：',
     'github.com/Wow-CaiCai/Coda',
     '',
+    '新版登录页空白是因为没有装 Coda 插件，可以点击下方按钮获取插件源',
+    '',
     '💬 若要获取机器人帮助',
     '',
     '在群里或私聊我发「菜单」两字',
