@@ -4,6 +4,15 @@
  * 干两件事：
  *   1. 私聊里的指令（/status /plugins /log /menu）当场回，延迟 1 秒级；
  *   2. 群里的投稿不在这里处理，直接转发给 GitHub，由 Actions 跑收件脚本（几秒后开始）。
+ *
+ * 需要的环境变量（Worker Secrets）：
+ *   TG_BOT_TOKEN      机器人 token
+ *   ADMIN_CHAT_ID     只回这个私聊会话
+ *   WEBHOOK_SECRET    和 setWebhook 时传的 secret_token 一致，防止别人乱打
+ *   GITHUB_TOKEN      有 repo 权限的 PAT，用来触发 repository_dispatch
+ *   REPO              默认 GJY1026/coda-plugins
+ *
+ * 说明：Worker 里不存插件数据，/status 之类现读 GitHub 上的公开 JSON（带 60 秒缓存）。
  */
 
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
