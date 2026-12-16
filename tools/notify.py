@@ -383,6 +383,40 @@ PUB_KEY = "pub:outbox"     # 还没发出去的公告都躺在 KV 里，多跑�
 PUB_WINDOW = 60            # 攒 60 秒再发：相册里连发三个包，只出一条公告
 PUB_MAX_GROUPS = 3         # 一轮最多处理几组，剩下的下一轮接着发
 
+# 收录回执邮件：Worker 那边存着 Resend 密钥，这里只把文案 POST 过去，口令用机器人 token
+MAIL_URL = "https://coda-plugins-bot.2849846457.workers.dev/__mail_9c4f2b7e"
+
+
+def send_mail(subject, text):
+    """收录成功给维护者邮箱发一份；失败只打日志，绝不影响群里那条公告。"""
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    if not token or not text:
+        return False
+    body = json.dumps({"subject": subject, "text": text}, ensure_ascii=False).encode()
+    request = urllib.request.Request(MAIL_URL, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("x-mail-key", token)
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.status == 200
+    except Exception as error:
+        print(f"[邮件] 发送失败：{error}")
+        return False
+
+
+def mail_subject(items):
+    """邮件标题跟公告一个口径：单个写插件名，多个写总数。"""
+    items = sorted(items, key=lambda x: (int(x.get("at") or 0), str(x.get("pid"))))
+    if len(items) == 1:
+        item = items[0]
+        verb = "已自动收录" if item.get("isNew") else "已自动更新"
+        return f"【Coda 插件源】{_title(item)} {verb}"
+    fresh = [x for x in items if x.get("isNew")]
+    bump = [x for x in items if not x.get("isNew")]
+    if bump and not fresh:
+        return f"【Coda 插件源】已自动更新 {len(items)} 个插件"
+    return f"【Coda 插件源】已自动收录 {len(items)} 个插件"
+
 
 def announce(receipts):
     """把这一轮的收录结果排进队列，够 60 秒了就在群里公开说一声。"""
@@ -413,12 +447,16 @@ def announce(receipts):
         group.sort(key=lambda x: (int(x.get("at") or 0), str(x.get("pid"))))
         anchor = next((int(x["messageId"]) for x in group if int(x.get("messageId") or 0)), None)
         thread = next((int(x.get("threadId") or 0) for x in group), 0)
+        notice = public_text(group)
         try:
-            send_public(chat_id, public_text(group), anchor, thread)
+            send_public(chat_id, notice, anchor, thread)
         except Exception as error:
             print(f"[公告] 发送失败，留在队列下一轮再试：{error}")
             continue
         print(f"[公告] 已发 {chat_id}：{len(group)} 个插件")
+        # 同一份文案抄一份到邮箱：群里公告发成了才发，免得邮箱说收了、群里其实没发
+        if send_mail(mail_subject(group), notice):
+            print(f"[邮件] 已发：{mail_subject(group)}")
         remaining = [x for x in remaining if x not in group]
     cf_kv.put(PUB_KEY, remaining, ttl=2 * 3600)
 

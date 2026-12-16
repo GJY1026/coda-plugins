@@ -198,6 +198,9 @@ const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒�
 /** 线上自检口：GET /__health_9c4f2b7e 只读，回报绑定状态和面板能不能生成，不往任何聊天里发东西 */
 const HEALTH_PATH = '/__health_9c4f2b7e';
 
+/** 收录回执口：Actions 收录完把公告文案 POST 过来，由这里代发邮件（机器人 token 当口令，不再多存一份密钥） */
+const MAIL_PATH = '/__mail_9c4f2b7e';
+
 /**
  * 出错必须说出来。
  * 以前所有异常都只 console.error，线上没人看日志 —— 表现就是「机器人不回我了」，
@@ -282,6 +285,25 @@ async function pollUpdates(env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // 收录回执邮件口：动作在 Actions 那边跑，密钥只有一个机器人 token，这里对一下再用 Resend 代发
+    if (url.pathname === MAIL_PATH && request.method === 'POST') {
+      const key = request.headers.get('x-mail-key') || '';
+      const json = (body, status) => new Response(JSON.stringify(body), {
+        status, headers: { 'Content-Type': 'application/json' },
+      });
+      if (!env.TG_BOT_TOKEN || key !== env.TG_BOT_TOKEN) return json({ ok: false, error: 'forbidden' }, 403);
+      try {
+        const body = await request.json();
+        const subject = String((body && body.subject) || 'Coda 插件源').slice(0, 120);
+        const text = String((body && body.text) || '').slice(0, 4000);
+        if (!text) return json({ ok: false, error: 'empty' }, 400);
+        const sent = await sendResend(env, subject, text);
+        return json({ ok: sent, subject }, sent ? 200 : 502);
+      } catch (error) {
+        return json({ ok: false, error: String((error && error.message) || error) }, 400);
+      }
+    }
 
     if (request.method !== 'POST') {
       if (url.pathname === HEALTH_PATH) {
@@ -410,7 +432,9 @@ export default {
               at: stamp,
             };
             const sent = await sendReviewCard(env, demo);
+            const mailed = await mailPendingReview(env, demo);
             out.reviewDemoUid = demo.uid;
+            out.reviewDemoMailed = mailed;
             out.reviewDemo = { messageId: sent.messageId, saved: sent.saved, text: sent.text };
             if (sent.messageId) {
               await sendMessage(env, String(env.ADMIN_CHAT_ID || ''),
@@ -2226,6 +2250,84 @@ async function sendReviewCard(env, item) {
   return { saved, messageId, text };
 }
 
+/** 统一出口：所有邮件都从这里走 Resend，没配密钥就静默跳过 */
+async function sendResend(env, subject, text) {
+  const token = String((env && env.RESEND_API_KEY) || '').trim();
+  const to = String((env && env.RESEND_TO) || '').trim();
+  if (!token || !to || !text) return false;
+  const from = String((env && env.RESEND_FROM) || 'Coda 小助理 <onboarding@resend.dev>').trim();
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from,
+        to: [to],
+        subject: String(subject || 'Coda 插件源').slice(0, 120),
+        text: String(text).slice(0, 4000),
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      console.error('邮件没发出去', res.status, String(body).slice(0, 200));
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error('邮件出错', String((error && error.message) || error));
+    return false;
+  }
+}
+
+/**
+ * 待审邮件：新插件被拦下时，同步往维护者邮箱发一封中文信。
+ * 没配 RESEND_API_KEY / RESEND_TO 就静默跳过，不影响 Telegram 那条卡。
+ */
+async function mailPendingReview(env, item) {
+  const token = String((env && env.RESEND_API_KEY) || '').trim();
+  const to = String((env && env.RESEND_TO) || '').trim();
+  if (!token || !to || !item || !item.name) return false;
+  const ver = item.version ? `v${item.version}` : '';
+  let total = 0;
+  try {
+    total = (await pendingReviews(env)).length;
+  } catch { total = 0; }
+
+  const lines = [
+    '群里有人投了个源里还没有的插件，等你确认。',
+    '',
+    `插件：${item.name}${ver ? ` ${ver}` : ''}`,
+    `作者：${item.author || '未标注'}`,
+    `投稿人：${item.sender || '未知'}`,
+    `时间：${dayKeyOf(item.at)} ${shortTime(item.at)}`,
+  ];
+  const cid = String(item.chatId || '');
+  if (cid.indexOf('-100') === 0 && Number(item.messageId)) {
+    const link = `https://t.me/c/${cid.slice(4)}/${item.messageId}${item.threadId ? `?thread=${item.threadId}` : ''}`;
+    lines.push(`原消息：${link}`);
+  }
+  lines.push('');
+  lines.push('怎么处理：');
+  lines.push('· 回 Telegram，点我私聊你的那张审核卡上的「✅ 收下」或「🚫 不收」');
+  lines.push('· 或者发 /待审，我把排队中的一次列出来');
+  lines.push('· 超过 24 小时没处理我会再提醒一次，7 天后这条自动作废（得让对方重发）');
+  if (total > 1) {
+    lines.push('');
+    lines.push(`当前一共 ${total} 个插件待审。`);
+  }
+  lines.push('');
+  lines.push('处理完这封邮件就不用管了。');
+  lines.push('');
+  lines.push('—— Coda 小助理 · 自动发送');
+
+  try {
+    return await sendResend(env, `【Coda 插件源】有插件待审：${item.name}${ver ? ` ${ver}` : ''}`, lines.join('\n'));
+  } catch (error) {
+    console.error('待审邮件出错', String((error && error.message) || error));
+    return false;
+  }
+}
+
 /** 投稿人自己看得见、别人看不见的那一句：东西收到了，别重复发 */
 function holdReceiptText(item) {
   const ver = item.version ? `v${item.version}` : '';
@@ -2418,6 +2520,8 @@ async function holdUnknownPlugin(update, env) {
   };
 
   await sendReviewCard(env, item);
+  // 同一件事再发一封邮件：不在 Telegram 上也能立刻看见
+  await mailPendingReview(env, item);
   // 只给投稿人本人看的一条回执：不公开，也不用他先私聊机器人
   await tellSubmitter(env, item, holdReceiptText(item));
   await recordSubmission(env, message);
