@@ -155,6 +155,14 @@ async function adminPanelText(env) {
   } else {
     lines.push('上轮：还没跑过，等第一条投稿');
   }
+  // 只有真的积压时才多这一行，平时不占地方
+  const pending = await readPendingDispatch(env);
+  if (pending.length) {
+    const oldest = Math.min(...pending.map((item) => Number(item.at || 0)).filter(Boolean));
+    lines.push(
+      `⚠️ 待补交：${pending.length} 条（转发 GitHub 失败过的投稿，${oldest ? agoText(oldest) : '刚刚'}开始排队，每 5 分钟自动再试）`,
+    );
+  }
   lines.push('', '点按钮就行，不用记指令。');
   return lines.join('\n');
 }
@@ -297,8 +305,59 @@ export default {
           out.stateError = String(error);
         }
         out.donateLastError = donateLastError;
-        // 自测口：?donate=<WEBHOOK_SECRET> 真的发一次赞助图给管理员，把 Telegram 的原文回给你
-        if (url.searchParams.get('donate') && url.searchParams.get('donate') === env.WEBHOOK_SECRET) {
+        // 待补交队列：正常情况下应该是空的
+        try {
+          const pending = await readPendingDispatch(env);
+          out.pendingDispatch = pending.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
+        } catch (error) {
+          out.pendingError = String(error);
+        }
+        // 自测口的统一门槛：必须在请求头 x-selftest-key 里带 WEBHOOK_SECRET。
+        // 以前是写进 URL（?seedpending=<密钥>），只要健康口地址泄露就能被别人触发假投稿，
+        // 而且密钥会留在访问日志里，所以改成请求头。
+        const selftestKey = request.headers.get('x-selftest-key') || '';
+        out.selftest = Boolean(env.WEBHOOK_SECRET) && selftestKey === env.WEBHOOK_SECRET;
+
+        // 自测口：?seedpending=1 + x-selftest-key 塞一条假投稿进队列，验证排队链路通不通
+        if (out.selftest && url.searchParams.has('seedpending')) {
+          const stamp = Math.floor(Date.now() / 1000);
+          const fake = {
+            update_id: stamp,
+            message: {
+              message_id: stamp,
+              date: stamp,
+              chat: { id: Number(await groupChatId(env)) || -1, title: 'Coda Music' },
+              from: { id: 0, first_name: '自测', is_bot: false },
+              text: '同步自测（可忽略）',
+            },
+          };
+          out.seedPending = await enqueuePendingDispatch(env, fake);
+          out.seedId = String(stamp);
+        }
+        // 自测口：?retrynow=1 + x-selftest-key 立刻跑一次补交，不用等 5 分钟一轮
+        if (out.selftest && url.searchParams.has('retrynow')) {
+          try {
+            out.retryNow = await retryPendingDispatch(env);
+          } catch (error) {
+            out.retryNow = { ok: false, detail: String((error && error.stack) || error) };
+          }
+        }
+        // 自测口：?dispatchtest=1 + x-selftest-key 不经过队列，直接敲一次 GitHub，验证令牌和网络
+        if (out.selftest && url.searchParams.has('dispatchtest')) {
+          const stamp = Math.floor(Date.now() / 1000);
+          out.dispatchTest = await pushUpdateToGitHub(env, {
+            update_id: stamp,
+            message: {
+              message_id: stamp,
+              date: stamp,
+              chat: { id: Number(await groupChatId(env)) || -1, title: 'Coda Music' },
+              from: { id: 0, first_name: '自测', is_bot: false },
+              text: '同步自测（可忽略）',
+            },
+          });
+        }
+        // 自测口：?donate=1 + x-selftest-key 真的发一次赞助图给管理员，把 Telegram 的原文回给你
+        if (out.selftest && url.searchParams.has('donate')) {
           try {
             const res = await uploadPhoto(env, String(env.ADMIN_CHAT_ID || ''), DONATE_IMAGE, DONATE_TEXT, null, PANEL_KEYBOARD);
             out.donateTest = res;
@@ -354,6 +413,8 @@ export default {
     ctx.waitUntil((async () => {
       await rescueWebhook(env);
       await pollUpdates(env);
+      await retryPendingDispatch(env);
+      await selfTestPendingQueue(env);
       await reportHeal(env);
       await syncCommandMenu(env);
       await recordFeedRun(env);
@@ -734,10 +795,13 @@ async function sourceText() {
     '① GitHub（推荐，更新最快）',
     INDEX_URL,
     '',
-    '② jsDelivr（国内更顺，偶尔滞后几十分钟）',
+    '② jsDelivr（国内更顺畅，偶尔滞后几十分钟）',
     INDEX_MIRROR,
     '',
     '添加方法：设置 → 插件 → 插件源 → 添加插件源',
+    '',
+    '⚠️ 插件安装不上或更新不了时：把这条插件源删掉，再用上面的链接重新添加一次',
+    '（多数是本地缓存的旧清单卡住了，重加一遍就好，插件本身不用卸载）',
   ].join('\n');
 }
 
@@ -1223,14 +1287,28 @@ function lastResortHint(who) {
 }
 
 /** 投稿转发失败时私聊管理员的告警 */
-function dispatchFailText(status) {
-  return [
-    '⚠️ 群里有投稿，但转发 GitHub 失败。',
+function dispatchFailText(status, opts = {}) {
+  const head = [
+    '⚠️ 群里有投稿，但转发 GitHub 失败（已经自动重试 3 次）。',
     '',
-    `状态码 ${status}。多半是 Worker 里的 GITHUB_TOKEN 过期了。`,
-    '这条投稿没进库；换完令牌前，可以本机手动跑一次收件，或让作者重发。',
-    '点「🩺 自检」能确认令牌到底行不行。',
-  ].join('\n');
+    `状态码 ${status || '网络错'}。多半是 Worker 里的 GITHUB_TOKEN 过期，或者 GitHub 一时抽风。`,
+  ];
+  if (opts.queued) {
+    head.push(
+      '',
+      '这条已经存进待补队列了：评论不用你管，机器每 5 分钟自己再交一次，交上去会告诉你。',
+      '要是十几分钟后还没消息，再看这一步——',
+      '① 点「🩺 自检」确认令牌；② 令牌确实过期就去换，换完队列会自动补交。',
+      `队列超过 24 小时或重试 ${PENDING_TRYS} 次还没成功，我才会放弃并告诉你。`,
+    );
+  } else {
+    head.push(
+      '',
+      '队列也没写进去（多半是 KV 写额度当天用完了），这条只能让作者重发一次。',
+      '点「🩺 自检」能确认令牌到底行不行。',
+    );
+  }
+  return head.join('\n');
 }
 
 // ---------------- 消息预览：机器人会发的每一句话，管理员都能先看一遍 ----------------
@@ -1256,7 +1334,7 @@ const PREVIEWS = [
   { id: 'dm-tail', label: '私聊·卡片带尾注', where: 'private', text: async () => `${HELP_GROUP}\n\n（私发已开通，以后回群里发「插件源」就行）`, kb: 'panel' },
   { id: 'hello', label: '👋 私聊开场', where: 'private', text: async () => PRIVATE_HELLO, kb: 'panel' },
   { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
-  { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(403), kb: 'admin' },
+  { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(502, { queued: true }), kb: 'admin' },
 ];
 
 const PREVIEW_BY_ID = Object.fromEntries(PREVIEWS.map((item) => [item.id, item]));
@@ -1773,32 +1851,213 @@ async function forwardToGitHub(update, env) {
     return false;
   }
 
-  const repo = env.REPO || 'GJY1026/coda-plugins';
-  const response = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'coda-plugins-worker',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
-  });
-  if (response.ok) {
-    await recordSubmission(env, origin);
+  const result = await pushUpdateToGitHub(env, update);
+  await recordSubmission(env, origin);
+
+  if (result.ok) {
+    // 上一轮可能攒了没转出去的，顺手清一下，别等定时
+    return true;
   }
-  if (!response.ok) {
-    console.error('dispatch 失败', response.status, await response.text());
-    // 转发失败 = 这条投稿进不了库，必须让管理员知道（6 小时内只提醒一次，别刷屏）
-    if (!(await cached('dispatch-fail-alert'))) {
-      await remember('dispatch-fail-alert', 6 * 3600);
-      if (env.ADMIN_CHAT_ID) {
-        await sendMessage(env, String(env.ADMIN_CHAT_ID), dispatchFailText(response.status), false, null, ADMIN_KEYBOARD);
-      }
+
+  // 三次都失败：先进队列，等下一轮 cron 自动补交，这条投稿就不会凭空消失
+  const queued = await enqueuePendingDispatch(env, update);
+  console.error('dispatch 失败（已排队）', result.status, result.detail, 'queued=', queued);
+  // 6 小时内只提醒一次，别刷屏
+  if (!(await cached('dispatch-fail-alert'))) {
+    await remember('dispatch-fail-alert', 6 * 3600);
+    if (env.ADMIN_CHAT_ID) {
+      await sendMessage(
+        env,
+        String(env.ADMIN_CHAT_ID),
+        queued ? dispatchFailText(result.status, { queued: true }) : dispatchFailText(result.status),
+        false,
+        null,
+        ADMIN_KEYBOARD,
+      );
     }
+  }
+  return false;
+}
+
+// ---------------- 投稿转发：自带重试 + 本地排队补交 ----------------
+
+const PENDING_KEY = 'meta:dispatch_pending';
+const PENDING_TTL = 24 * 3600;
+const PENDING_MAX = 20;
+const PENDING_TRYS = 12;
+
+/** 真的去敲 GitHub 的 dispatch 口：网络错/5xx/429 重试，4xx 直接放弃（重试没意义） */
+async function pushUpdateToGitHub(env, update) {
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  let last = { ok: false, status: 0, detail: '未尝试' };
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'coda-plugins-worker',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
+      });
+      if (response.ok) return { ok: true, status: response.status, attempt };
+      const detail = (await response.text()).slice(0, 300);
+      last = { ok: false, status: response.status, detail, attempt };
+      const fatal = response.status >= 400 && response.status < 500 && response.status !== 429;
+      if (fatal) break;
+    } catch (error) {
+      last = { ok: false, status: 0, detail: String((error && error.stack) || error), attempt };
+    }
+    if (attempt < 3) await sleep(attempt === 1 ? 800 : 2000);
+  }
+  return last;
+}
+
+async function readPendingDispatch(env) {
+  try {
+    const raw = await env.STATS.get(PENDING_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list : [];
+  } catch (error) {
+    console.error('读排队失败', error);
+    return [];
+  }
+}
+
+async function writePendingDispatch(env, list) {
+  try {
+    if (!list.length) {
+      await env.STATS.delete(PENDING_KEY);
+      return true;
+    }
+    await env.STATS.put(PENDING_KEY, JSON.stringify(list.slice(-PENDING_MAX)));
+    return true;
+  } catch (error) {
+    console.error('写排队失败（多半是 KV 写额度用完了）', error);
     return false;
   }
-  return true;
+}
+
+/** 把转不出去的投稿塞进队列；同一条 update_id 不重复排队 */
+async function enqueuePendingDispatch(env, update) {
+  const id = String((update && update.update_id) || `local-${Date.now()}`);
+  const list = await readPendingDispatch(env);
+  if (list.some((item) => String(item.id) === id)) return true;
+  list.push({ id, at: Math.floor(Date.now() / 1000), tries: 0, update });
+  return writePendingDispatch(env, list);
+}
+
+/** 定时器里跑：把队列里的投稿一条条补交，成功了就出队；超 24 小时或重试 12 次就作废并告警 */
+async function retryPendingDispatch(env, opts = {}) {
+  const list = await readPendingDispatch(env);
+  if (!list.length) return { total: 0, ok: 0, left: 0, dropped: 0 };
+
+  const now = Math.floor(Date.now() / 1000);
+  const keep = [];
+  let ok = 0;
+  let dropped = 0;
+  let changed = false;
+  for (const item of list) {
+    const age = now - Number(item.at || 0);
+    if (age > PENDING_TTL || Number(item.tries || 0) >= PENDING_TRYS) {
+      dropped += 1;
+      changed = true;
+      continue;
+    }
+    const result = await pushUpdateToGitHub(env, item.update);
+    if (result.ok) {
+      ok += 1;
+      changed = true;
+      continue;
+    }
+    // 关键：失败也要把 tries+1 写回去，否则永远不会作废，会无限重试
+    keep.push({ ...item, tries: Number(item.tries || 0) + 1, last: result.status || 0 });
+    changed = true;
+  }
+
+  if (changed) await writePendingDispatch(env, keep);
+
+  if (env.ADMIN_CHAT_ID && ok > 0 && !opts.quiet) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+      `✅ 补交成功：${ok} 条之前没转出去的投稿已经补进队列了`,
+      keep.length ? `还有 ${keep.length} 条没成功，下一轮继续试` : '现在是空的，没有积压',
+    ].join('\n'), false, null, ADMIN_KEYBOARD);
+  }
+  if (env.ADMIN_CHAT_ID && dropped > 0 && !opts.quiet) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+      `⚠️ 有 ${dropped} 条投稿补交失败太多次（超 24 小时或重试 12 次），已经放弃`,
+      '',
+      '这几条需要投稿人在群里重发一次。',
+      '顺带看一眼 GitHub Token 和仓库名是不是还正常。',
+    ].join('\n'), false, null, ADMIN_KEYBOARD);
+  }
+  return { total: list.length, ok, left: keep.length, dropped };
+}
+
+// ---------------- 一次性自测：待补交队列到底通不通 ----------------
+
+/**
+ * 只在「第一次真的写进 KV」之后跑一次，跑完记标记，这辈子不再跑。
+ * 写额度满的时候（今天就是）put 会失败，这里静默跳过，下一轮再试，不吵人。
+ * 自测发的是假的文本投稿，收件那边会判成「忽略」，插件源不会有任何变化。
+ */
+const SELFTEST_KEY = 'meta:selftest_pending_v1';
+
+async function selfTestPendingQueue(env) {
+  try {
+    if (await env.STATS.get(SELFTEST_KEY)) return null;
+  } catch (error) {
+    return null;
+  }
+  const started = Date.now();
+  const stamp = Math.floor(Date.now() / 1000);
+  const fake = {
+    update_id: stamp,
+    message: {
+      message_id: stamp,
+      date: stamp,
+      chat: { id: Number(await groupChatId(env)) || -1, title: 'Coda Music' },
+      from: { id: 0, first_name: '自测', is_bot: false },
+      text: '同步自测（可忽略）',
+    },
+  };
+  const queued = await enqueuePendingDispatch(env, fake);
+  if (!queued) return null; // KV 写还不通，下一轮再来
+  const list = await readPendingDispatch(env);
+  const landed = list.some((item) => String(item.id) === String(fake.update_id));
+  let drained = false;
+  if (landed) {
+    const res = await retryPendingDispatch(env, { quiet: true });
+    const after = await readPendingDispatch(env);
+    drained = after.length === 0 && res.total >= 1;
+  }
+  const ok = landed && drained;
+  const detail = { at: stamp, ok, queued, landed, drained, ms: Date.now() - started };
+  try {
+    await env.STATS.put(SELFTEST_KEY, JSON.stringify(detail));
+  } catch (error) {
+    return detail;
+  }
+  if (env.ADMIN_CHAT_ID) {
+    const text = ok
+      ? [
+          '✅ 待补交队列自测通过',
+          '',
+          `入队 → 自动补交 → 出队，三步都对，一共 ${Math.round(detail.ms / 100) / 10} 秒，队列现在是空的。`,
+          '以后群里投稿转发 GitHub 失败，会自动排队、每 5 分钟重试一次；补交成功或彻底放弃都会告诉你。',
+          '（这次自测发的是一条假投稿，插件源没有变化）',
+        ].join('\n')
+      : [
+          '⚠️ 待补交队列自测没通过',
+          '',
+          `入队 ${queued ? '成功' : '失败'} · 读回 ${landed ? '正常' : '读不到'} · 补交出队 ${drained ? '正常' : '异常'}`,
+          '这条需要人工看一眼 worker 里的 readPendingDispatch / retryPendingDispatch。',
+        ].join('\n');
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, ADMIN_KEYBOARD);
+  }
+  return detail;
 }
 
 // ---------------- 手动核一遍上游 ----------------

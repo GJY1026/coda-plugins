@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import zipfile
@@ -351,39 +352,43 @@ def process_documents(updates, state):
     allow_new = os.environ.get("TG_ALLOW_NEW_IDS", "").strip() == "1"
     results = []
     for update in updates:
-        state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
-        message = update.get("message") or update.get("channel_post") or {}
-        chat = message.get("chat") or {}
-        if chat.get("type") == "private":
-            _handle_private(chat, message, results, state)
-            continue
-        chat_id = str(chat.get("id", ""))
-        if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
-            continue
-        sender = str((message.get("from") or {}).get("id", ""))
-        if ALLOWED_USERS and sender not in ALLOWED_USERS:
-            results.append(("跳过", f"发送者 {sender} 不在白名单", None))
-            continue
-        document = message.get("document")
-        if document:
-            _take_document(document, state, local, allow_new, allow_ids, results)
-        # 同一条消息只处理一次（Worker 偶尔会重投），但同一个链接过一阵再发要再核一遍
-        message_key = f"msg:{chat_id}:{message.get('message_id')}"
-        if message_key in state["seen"]:
-            continue
-        state["seen"].append(message_key)
-
-        for link, kind in extract_plugin_links(message):
-            if _url_cooling(state, link):
-                print(f"[跳过] {link} 10 分钟内刚拉过")
+        try:
+            state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
+            message = update.get("message") or update.get("channel_post") or {}
+            chat = message.get("chat") or {}
+            if chat.get("type") == "private":
+                _handle_private(chat, message, results, state)
                 continue
-            if kind == "package":
-                outcome = source_sync.sync_package(link)
-            else:
-                outcome = source_sync.sync_index(link)
-            for action, detail in outcome:
-                results.append((action, detail, link.rsplit("/", 1)[-1]))
-            local = local_plugin_paths()  # 有新包落盘，后面的比较要用最新状态
+            chat_id = str(chat.get("id", ""))
+            if not chat_id or (CHAT_ID and chat_id != CHAT_ID):
+                continue
+            sender = str((message.get("from") or {}).get("id", ""))
+            if ALLOWED_USERS and sender not in ALLOWED_USERS:
+                results.append(("跳过", f"发送者 {sender} 不在白名单", None))
+                continue
+            document = message.get("document")
+            if document:
+                _take_document(document, state, local, allow_new, allow_ids, results)
+            # 同一条消息只处理一次（Worker 偶尔会重投），但同一个链接过一阵再发要再核一遍
+            message_key = f"msg:{chat_id}:{message.get('message_id')}"
+            if message_key in state["seen"]:
+                continue
+            state["seen"].append(message_key)
+
+            for link, kind in extract_plugin_links(message):
+                if _url_cooling(state, link):
+                    print(f"[跳过] {link} 10 分钟内刚拉过")
+                    continue
+                if kind == "package":
+                    outcome = source_sync.sync_package(link)
+                else:
+                    outcome = source_sync.sync_index(link)
+                for action, detail in outcome:
+                    results.append((action, detail, link.rsplit("/", 1)[-1]))
+                local = local_plugin_paths()  # 有新包落盘，后面的比较要用最新状态
+        except Exception as error:  # 单个坏包不能把整轮收件拖挂
+            traceback.print_exc()
+            results.append(("失败", f"update {update.get('update_id')} 处理出错：{error}", None))
     return results
 
 
@@ -507,7 +512,17 @@ def main():
         return 0  # 手动触发或事件类型不对，不退回轮询（webhook 模式下轮询会 409）
     if single is not None:
         state = load_state()
+        # 幂等：Worker 那边转发失败会进队列、由定时器补交，同一条 update 可能被送进来两次。
+        # 处理过就跳过，免得同一个插件包被收两遍（多打一次包、多推一个提交）。
+        update_id = single.get("update_id")
+        handled = state.setdefault("seen_updates", [])
+        if update_id is not None and update_id in handled:
+            print(f"[跳过] update {update_id} 已经收过，不重复处理")
+            return 0
         results = process_documents([single], state)
+        if update_id is not None:
+            handled.append(update_id)
+            state["seen_updates"] = handled[-300:]
         state["last_run"] = {
             "at": int(time.time()),
             "kind": "ingest",
