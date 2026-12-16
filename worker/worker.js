@@ -526,7 +526,7 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
-    else if (action === 'help') body = PANEL_ADMIN;
+    else if (action === 'help') body = HELP_GROUP;   // 群友面板：发群友看到的那张，不是后台这张
     else if (action === 'log') {
       for (const part of await logText(env)) {
         await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
