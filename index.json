@@ -15,11 +15,11 @@
     {
       "id": "bilibili",
       "name": "Bilibili",
-      "version": "1.2.2",
+      "version": "1.2.3",
       "description": "听哔哩哔哩音乐区、热歌、合集与多 P 视频，支持短信登录、扫码登录和收藏夹同步。",
       "author": "FeoEarth",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/bilibili.codaplugin",
-      "sha256": "64ba9dbd9615f53647dad880efa6a1dc5a5ad375428c336f60a763cc764ab1d3",
+      "sha256": "e9e8fbd2fd564d1b623e0d5bc49c1896dd1284967190d523d8597b5e02c35c3b",
       "channel": "stable",
       "tag": "正式版"
     },
