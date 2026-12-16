@@ -578,9 +578,31 @@ const LOG_ALIASES = (() => {
   return map;
 })();
 
-/** 只有一个按钮：需要翻细节时才点，平时一条汇总就够 */
-const LOG_KEYBOARD = { inline_keyboard: [[{ text: '📄 逐条明细', callback_data: 'l:all' }]] };
-const LOG_BACK_KEYBOARD = { inline_keyboard: [[{ text: '↩️ 只看汇总', callback_data: 'l:refresh' }]] };
+/** 一条汇总 + 两个按钮：想自己催一次就点「现在核对」，要翻细节点「逐条明细」 */
+const LOG_KEYBOARD = { inline_keyboard: [
+  [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }],
+  [{ text: '📄 逐条明细', callback_data: 'l:all' }],
+] };
+const LOG_BACK_KEYBOARD = { inline_keyboard: [
+  [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }],
+  [{ text: '↩️ 只看汇总', callback_data: 'l:refresh' }],
+] };
+
+/** 定时巡检每 6 小时整点（北京 2/8/14/20 点），算出下一次是几点 */
+function nextSyncHint() {
+  const now = Date.now();
+  for (let step = 0; step <= 1; step += 1) {
+    for (const hour of [2, 8, 14, 20]) {
+      const base = new Date(now + 8 * 3600 * 1000);
+      const stamp = Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + step, hour) - 8 * 3600 * 1000;
+      if (stamp > now) {
+        const date = new Date(stamp + 8 * 3600 * 1000);
+        return `${String(date.getUTCHours()).padStart(2, '0')}:00`;
+      }
+    }
+  }
+  return '';
+}
 
 /** 按行切，单条消息不超 Telegram 的 4096 上限 */
 function splitText(text, limit = 3500) {
@@ -847,6 +869,7 @@ async function logText(env, arg) {
     const notable = ['update', 'add', 'fail', 'deny', 'note'].map((id) => LOG_BY_ID[id]).filter((sec) => countOf(sec) > 0);
     if (!notable.length) {
       lines.push('', '这一轮没动任何文件。');
+      lines.push(`（下次定时巡检 ${nextSyncHint()}；有人投稿会立刻刷新，也可以点下面「现在核对上游」）`);
       return [`${unknown}${lines.join('\n')}`];
     }
     for (const sec of notable) {
