@@ -57,11 +57,42 @@ def api(method, **params):
     return payload["result"]
 
 
-def send_text(chat_id, text):
-    """发一条纯文本消息（不用 Markdown，插件名里的符号不至于把解析搞崩）。"""
+def send_text(chat_id, text, entities=None):
+    """发一条纯文本消息（不用 Markdown，插件名里的符号不至于把解析搞崩）。
+
+    传 entities 时用 Telegram 原生实体，例如把 /status 标成可点的 bot_command。
+    """
     if len(text) > 4096:
         text = text[:4096 - 20] + "\n…（已截断）"
-    return api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=1)
+        entities = None  # 截断后偏移全乱了，宁可退化成纯文本
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": 1}
+    if entities:
+        params["entities"] = json.dumps(entities, ensure_ascii=False)
+    return api("sendMessage", **params)
+
+
+def command_entities(text):
+    """把行首的 /cmd 标成 bot_command 实体，点一下就直接发出去。
+
+    Telegram 的 offset/length 按 UTF-16 计算，中文和 emoji 都不能按字符数算。
+    """
+    entities = []
+    offset = 0
+    for line in text.split("\n"):
+        head = line.split(" ", 1)[0]
+        if head.startswith("/") and len(head) > 1 and all(c.isalnum() or c in "/_" for c in head[1:]):
+            start = to_utf16(text[:offset])
+            entities.append({
+                "type": "bot_command",
+                "offset": start,
+                "length": to_utf16(head),
+            })
+        offset += len(line) + 1
+    return entities
+
+
+def to_utf16(chunk):
+    return len(chunk.encode("utf-16-le")) // 2
 
 
 # ---------------- 绑定信息 ----------------

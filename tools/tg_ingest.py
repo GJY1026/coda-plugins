@@ -179,26 +179,26 @@ def extract_plugin_links(message):
 
 
 
-HELP_TEXT = """👋 我是 Coda 插件源的同步机器人
+MENU_TEXT = """🗂 Coda 插件源 · 操作面板
 
-平时我在 Coda Music 群里待着：谁发了 .codaplugin，或者贴了插件源链接，
-我就核对版本、收进来、发布到插件源（GJY1026/coda-plugins）。
+下面每一条都能直接点，点了就等于发给我。
 
-有动静才找你：收到新插件、上游出新版、这一轮跑挂了。
-平均一天 1~3 条，其余时间安静。
+/status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
+/plugins   列出源里所有插件和当前版本
+/log       最近一轮干了什么（收了哪个包、跳过了什么）
+/help      这份说明
+/menu      重新发这张面板
 
-可用指令：
-/status   看当前状态
-/plugins  看源里的插件和版本
-/log      看最近一轮干了什么
-/help     这条说明
+平时我不啰嗦：收到新插件、上游出新版、或者跑挂了，才会主动找你。
+（不是秒回：每 5 分钟看一次消息，发完稍等。）"""
 
-（我不是秒回：每 5~10 分钟去看一次消息，所以你发完可能要等一会儿。）"""
+HELP_TEXT = MENU_TEXT
 
 
-def _reply(chat_id, text):
+def _reply(chat_id, text, with_buttons=False):
     try:
-        notify.send_text(chat_id, text)
+        notify.send_text(chat_id, text,
+                         notify.command_entities(text) if with_buttons else None)
     except Exception as error:
         print(f"[私聊] 回复失败：{error}")
 
@@ -266,8 +266,8 @@ def _handle_private(chat, message, results, state):
         results.append(("日志", f"已绑定私聊日志会话 {name or chat_id}", None))
 
     command = (message.get("text") or "").strip().lower().split()[0] if (message.get("text") or "").strip() else ""
-    if command in ("/start", "/help", "/命令"):
-        _reply(chat_id, HELP_TEXT)
+    if command in ("/start", "/help", "/menu", "/命令", "菜单", "menu"):
+        _reply(chat_id, MENU_TEXT, with_buttons=True)
     elif command == "/status":
         _reply(chat_id, _status_text(state))
     elif command in ("/plugins", "/list"):
@@ -275,7 +275,7 @@ def _handle_private(chat, message, results, state):
     elif command == "/log":
         _reply(chat_id, _log_text(state))
     else:
-        _reply(chat_id, "收到。我是插件同步机器人，干活的结果会主动发你。\n输入 /help 看能问什么。")
+        _reply(chat_id, "收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。")
 
 
 def process_documents(updates, state):
