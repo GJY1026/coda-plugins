@@ -257,7 +257,6 @@ async function sourceText() {
     INDEX_MIRROR,
     '',
     '添加方法：设置 → 插件 → 插件源 → 添加插件源',
-    '要清单就发 /plugins',
   ].join('\n');
 }
 
