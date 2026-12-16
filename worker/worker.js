@@ -110,7 +110,7 @@ const ADMIN_KEYBOARD = {
     [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '👥 进群记录', callback_data: 'a:joins' }],
     [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
       { text: '📦 文件说明', callback_data: 'a:install' }],
-    [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
+    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
   ],
 };
 
@@ -207,15 +207,6 @@ export default {
       // 留个心跳，出问题时能看出定时到底有没有跑
       try { await env.STATS.put('meta:cron_tick', String(Date.now())); } catch (e) { console.log('tick 写失败', e && e.message); }
       await applyBranding(env);
-      // 一次性自检：把两张码发给管理员，结果写进 KV，验完就不用再跑
-      try {
-        if (!(await env.STATS.get('meta:donate_test'))) {
-          const ok = await sendDonate(env, env.ADMIN_CHAT_ID);
-          await env.STATS.put('meta:donate_test', ok ? 'ok' : 'fail');
-        }
-      } catch (error) {
-        await env.STATS.put('meta:donate_test', `error:${error && error.message}`);
-      }
     })());
   },
 };
@@ -244,6 +235,8 @@ async function handlePrivate(message, env) {
 
   if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
     await sendMessage(env, chatId, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
+  } else if (command === '/diag' || command === '/自检' || command === '自检') {
+    await sendMessage(env, chatId, await diagText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/status') {
     await sendMessage(env, chatId, await statusText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/plugins' || command === '/list' || command === '清单') {
@@ -284,6 +277,104 @@ async function stateJson(env, name) {
     }
   }
   return fetchJson(`${REPO_RAW}/state/${name}.json`);
+}
+
+/** 一键自检：机器人、webhook、GitHub 令牌、清单、KV 全过一遍，只发管理员私聊 */
+async function diagText(env) {
+  const lines = ['🩺 自检报告', ''];
+  const t0 = Date.now();
+
+  const timed = async (fn) => {
+    const start = Date.now();
+    try {
+      const value = await fn();
+      return { value, ms: Date.now() - start, error: null };
+    } catch (error) {
+      return { value: null, ms: Date.now() - start, error: String((error && error.message) || error) };
+    }
+  };
+
+  const tg = async (method, payload) => {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, ok: Boolean(data.ok), result: data.result, error: data.description };
+  };
+
+  // 1) 机器人本身
+  const me = await timed(() => tg('getMe'));
+  if (me.value && me.value.ok) {
+    const u = me.value.result || {};
+    lines.push(`✅ 机器人在线：@${u.username}（${u.first_name || ''}） ${me.ms}ms`);
+  } else {
+    lines.push(`❌ 连不上 Telegram：${(me.error || (me.value && me.value.error) || '未知')} ${me.ms}ms`);
+  }
+
+  // 2) webhook：有没有挂、有没有堆积、最近报错
+  const hook = await timed(() => tg('getWebhookInfo'));
+  if (hook.value && hook.value.ok) {
+    const info = hook.value.result || {};
+    const urlOk = (info.url || '').includes('workers.dev');
+    lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂（只能靠 GitHub 每 5 分钟轮询）'}`);
+    lines.push(`　待处理更新：${info.pending_update_count || 0} 条${info.last_error_message ? ` · 最近报错：${info.last_error_message}` : ''}`);
+  } else {
+    lines.push(`❌ 读不到 webhook 状态 ${hook.ms}ms`);
+  }
+
+  // 3) GitHub 令牌（投稿转发、立即同步都靠它）
+  const gh = await timed(async () => {
+    const repo = env.REPO || 'GJY1026/coda-plugins';
+    const response = await fetch(`https://api.github.com/repos/${repo}`, {
+      headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'User-Agent': 'coda-bot' },
+    });
+    return { status: response.status, body: await response.text() };
+  });
+  if (gh.value && gh.value.status === 200) {
+    lines.push(`✅ GitHub 令牌可用 ${gh.ms}ms`);
+  } else if (gh.value) {
+    const hint = gh.value.status === 401 ? '令牌过期或被撤销' : gh.value.status === 403 ? '限流或权限不足' : `HTTP ${gh.value.status}`;
+    lines.push(`❌ GitHub 令牌有问题：${hint} ${gh.ms}ms（投稿转发和「立即同步」会失败）`);
+  } else {
+    lines.push(`❌ GitHub 连不上：${gh.error} ${gh.ms}ms`);
+  }
+
+  // 4) 插件清单：主地址 + 镜像各拉一次
+  const idx = await timed(async () => {
+    const response = await fetch(INDEX_URL, { cf: { cacheTtl: 30, cacheEverything: true } });
+    const data = await response.json();
+    return { count: (data.plugins || []).length, name: data.name };
+  });
+  if (idx.value) lines.push(`✅ 清单主地址：${idx.value.count} 个插件 ${idx.ms}ms`);
+  else lines.push(`❌ 清单主地址读不到：${idx.error}`);
+
+  const mirror = await timed(async () => {
+    const response = await fetch(INDEX_MIRROR, { cf: { cacheTtl: 30, cacheEverything: true } });
+    const data = await response.json();
+    return (data.plugins || []).length;
+  });
+  if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 ${mirror.ms}ms`);
+  else lines.push(`⚠️ 清单镜像读不到（jsDelivr 抽风时群友走主地址也行）`);
+
+  // 5) KV 读写（统计、进群记录、去重都靠它）
+  const kv = await timed(async () => {
+    if (!env.STATS) throw new Error('没绑 KV');
+    const key = `diag:${Date.now()}`;
+    await env.STATS.put(key, 'ok', { expirationTtl: 60 });
+    const back = await env.STATS.get(key);
+    await env.STATS.delete(key);
+    return back;
+  });
+  if (kv.value === 'ok') lines.push(`✅ KV 读写正常 ${kv.ms}ms`);
+  else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
+
+  // 6) Workers AI（弱命中复核用）
+  lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
+
+  lines.push('', `总耗时 ${Date.now() - t0}ms`);
+  return lines.join('\n');
 }
 
 async function statusText(env) {
@@ -688,6 +779,7 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
+    else if (action === 'diag') body = await diagText(env);
     else if (action === 'joins') body = await joinsText(env);
     else if (action === 'donate') {
       const sent = await sendDonate(env, adminChat);
@@ -1072,7 +1164,7 @@ async function handleChatMember(change, env) {
   const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
   if (!delivered) {
     // 客户端太旧或群里不支持，退一步私聊（对方没点过机器人就发不出去，也不吵人）
-    await sendMessage(env, String(user.id), welcomeText());
+    await sendMessage(env, String(user.id), welcomeText(), false, null, PANEL_KEYBOARD);
   }
 
   const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || String(user.id);
@@ -1174,7 +1266,21 @@ async function forwardToGitHub(update, env) {
   });
   if (!response.ok) {
     console.error('dispatch 失败', response.status, await response.text());
+    // 转发失败 = 这条投稿进不了库，必须让管理员知道（6 小时内只提醒一次，别刷屏）
+    if (!(await cached('dispatch-fail-alert'))) {
+      await remember('dispatch-fail-alert', 6 * 3600);
+      const text = [
+        '⚠️ 群里有投稿，但转发 GitHub 失败。',
+        '',
+        `状态码 ${response.status}。多半是 Worker 里的 GITHUB_TOKEN 过期了。`,
+        '这条投稿没进库；换完令牌前，可以本机手动跑一次收件，或让作者重发。',
+        '点「🩺 自检」能确认令牌到底行不行。',
+      ].join('\n');
+      if (env.ADMIN_CHAT_ID) await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, ADMIN_KEYBOARD);
+    }
+    return false;
   }
+  return true;
 }
 
 // ---------------- 手动核一遍上游 ----------------
