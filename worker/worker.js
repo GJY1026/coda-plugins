@@ -859,9 +859,9 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '已私发');
       return;
     }
-    // 没跟机器人私聊过，图发不进去：句子只给他一个人看，图只能公开（不然谁都拿不到码）
+    // 没跟机器人私聊过：Telegram 不允许机器人主动开私聊，图发不过去，只能先给他本人一条文字 + 领码按钮
     await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, DONATE_KB);
-    await answerCallback(env, cq.id, '先点我头像发个「菜单」，就能私发给你');
+    await answerCallback(env, cq.id, '点「💬 领收款码」按开始，两张码就发你');
     return;
   }
 
