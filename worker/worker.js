@@ -758,7 +758,7 @@ async function diagText(env) {
     return (data.plugins || []).length;
   });
   if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 ${mirror.ms}ms`);
-  else lines.push(`⚠️ 清单镜像读不到（jsDelivr 抽风时群友走主地址也行）`);
+  else lines.push(`⚠️ 清单镜像读不到（自建镜像抽风，群友走 GitHub 主地址也行）`);
 
   // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
   const kv = await timed(async () => {
@@ -908,7 +908,7 @@ function codaText() {
   ].join('\n');
 }
 
-async function sourceText() {
+function sourceText() {
   return [
     '🔗 插件源（复制任意一条）',
     '',
@@ -1843,19 +1843,10 @@ const ASK_WORDS = ['在哪', '哪里', '哪儿', '上哪', '怎么加', '怎么�
 const NEGATIVE_WORDS = ['更新', '挂了', '失效', '报错', '删了', '跑路', '封了', '源码', '音源',
   '资源', '用不了', '打不开', '加载不', '是不是'];
 
+// 群里有人随口问「插件源在哪」时回的也是这一份：和发「插件源」拿到的完全一致，
+// 免得两个入口两套说法（之前这里还写着 jsDelivr，早就不用了）
 function sourceBrief() {
-  return [
-    '🔗 插件源在这里，复制任意一条就行',
-    '',
-    '① GitHub（推荐，更新最快）',
-    INDEX_URL,
-    '',
-    '② jsDelivr（国内访问更顺，偶尔滞后几十分钟）',
-    INDEX_MIRROR,
-    '',
-    '怎么加：设置 → 插件 → 插件源 → 添加插件源',
-    '想看全部插件和版本：点下面「🎵 插件清单」',
-  ].join('\n');
+  return sourceText();
 }
 
 /** 只靠规则判断：返回 'strong' / 'weak' / null。拿不准就 null。 */
