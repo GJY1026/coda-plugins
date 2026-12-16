@@ -34,16 +34,33 @@ const PANEL_KEYBOARD = {
   ],
 };
 
+// 管理员私聊：四行按钮，能点就不打字
+const ADMIN_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: '📊 状态', callback_data: 'a:status' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
+    [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
+    [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '🔄 立即同步', callback_data: 'a:sync' }],
+    [{ text: '👥 群友面板', callback_data: 'a:help' }, { text: '📦 文件说明', callback_data: 'a:install' }],
+  ],
+};
+
+// 日志汇总下面挂的「看明细」按钮
+const LOG_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: '✅ 更新/新增', callback_data: 'l:new' }, { text: '⏭ 跳过', callback_data: 'l:skip' }],
+    [{ text: '❌ 失败/被拒', callback_data: 'l:err' }, { text: '📄 全部', callback_data: 'l:all' }],
+  ],
+};
+
 // 管理员私聊的面板：运维四件套 + 统计
 const PANEL_ADMIN = `🗂 插件源后台（仅你可见）
 
-/status    插件数 · 上游 · 上轮时间
-/plugins   所有插件和版本
-/source    双源地址（群里发的那张）
-/log       上轮汇总（/log new|skip|err|all 看明细）
-/sync      立刻核对上游
-/stats     今天问了什么、判得对不对
-/help      群友看到的那张卡`;
+日常点按钮就够，指令留着备用：
+/status  插件数 · 上游 · 上轮
+/log     上轮汇总（可点按钮看明细）
+/sync    立刻核对上游
+/stats   今天的问答统计
+/help    群友看到的那张卡`;
 
 const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
 
@@ -138,14 +155,12 @@ async function handlePrivate(message, env) {
       await sendMessage(env, chatId, [
         '👋 我是 Coda 插件源机器人',
         '',
-        '插件源：' + INDEX_URL,
-        '',
-        '回群里发「插件源」也行，我只回你一个人，不打扰别人。',
-      ].join('\n'));
+        '点下面的按钮看，或回群里发「插件源」也行（我只回你一个人）。',
+      ].join('\n'), false, null, PANEL_KEYBOARD);
       return;
     }
     const body = await cardText(kind);
-    await sendMessage(env, chatId, `${body}\n\n（私发已开通，以后回群里发「插件源」就行）`);
+    await sendMessage(env, chatId, `${body}\n\n（私发已开通，以后回群里发「插件源」就行）`, false, null, PANEL_KEYBOARD);
     return;
   }
 
@@ -153,22 +168,22 @@ async function handlePrivate(message, env) {
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
   if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
-    await sendMessage(env, chatId, PANEL_ADMIN, true);
+    await sendMessage(env, chatId, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
   } else if (command === '/status') {
-    await sendMessage(env, chatId, await statusText(env));
+    await sendMessage(env, chatId, await statusText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/plugins' || command === '/list' || command === '清单') {
-    await sendMessage(env, chatId, await pluginsText());
+    await sendMessage(env, chatId, await pluginsText(), false, null, ADMIN_KEYBOARD);
   } else if (command === '/source' || command === '插件源' || command === '插件源链接'
              || (message.text || '').trim() === '插件源') {
-    await sendMessage(env, chatId, await sourceText());
+    await sendMessage(env, chatId, await sourceText(), false, null, ADMIN_KEYBOARD);
   } else if (command === '/install' || command === '装法' || command === '安装') {
-    await sendMessage(env, chatId, installText());
+    await sendMessage(env, chatId, installText(), false, null, ADMIN_KEYBOARD);
   } else if (command === '/log' || command.startsWith('/log@') || command === '日志') {
     const arg = text.replace(/^\/?log(@\w+)?/i, '').replace(/^日志/, '').trim();
     const parts = await logText(env, arg);
-    for (const part of parts) await sendMessage(env, chatId, part);
+    for (const part of parts) await sendMessage(env, chatId, part, false, null, LOG_KEYBOARD);
   } else if (command === '/stats' || command === '/统计') {
-    await sendMessage(env, chatId, await statsText(env));
+    await sendMessage(env, chatId, await statsText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
@@ -494,6 +509,48 @@ async function handleCallback(cq, env) {
         userId,
       }), { expirationTtl: 900 });
     } catch { /* 诊断失败不影响按钮 */ }
+  }
+
+  // 后台按钮（a:*）和日志明细按钮（l:*）只在管理员私聊里生效
+  if (data.startsWith('a:') || data.startsWith('l:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    const adminChat = String((chat && chat.id) || userId);
+    await answerCallback(env, cq.id, null);
+    if (data.startsWith('l:')) {
+      for (const part of await logText(env, data.slice(2))) {
+        await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
+      }
+      return;
+    }
+    const action = data.slice(2);
+    let body = null;
+    if (action === 'status') body = await statusText(env);
+    else if (action === 'plugins') body = await pluginsText();
+    else if (action === 'source') body = await sourceText();
+    else if (action === 'install') body = installText();
+    else if (action === 'coda') body = codaText();
+    else if (action === 'stats') body = await statsText(env);
+    else if (action === 'help') body = PANEL_ADMIN;
+    else if (action === 'log') {
+      for (const part of await logText(env)) {
+        await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
+      }
+      return;
+    } else if (action === 'sync') {
+      const ok = await triggerSync(env);
+      body = ok
+        ? '🔄 核对已开始，有新版我直接收进来，20~60 秒后把结果发你。'
+        : '⚠️ 没启动成功（令牌或工作流有问题），点「状态」看一眼。';
+    }
+    if (!body) {
+      await answerCallback(env, cq.id, '这个按钮失效了，发 /help 拿一份新的');
+      return;
+    }
+    await sendMessage(env, adminChat, body, false, null, ADMIN_KEYBOARD);
+    return;
   }
 
   if (!kind || !userId || !chat) {
