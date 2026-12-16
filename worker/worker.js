@@ -406,12 +406,13 @@ const DIAG_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🔄 再检一次', callback_data: 'a:diag' }],
     [{ text: '🔧 重置 webhook', callback_data: 'a:fixhook' }],
+    [{ text: '🧹 重挂并清空积压', callback_data: 'a:fixhookdrop' }],
     [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
   ],
 };
 
 /** webhook 卡住（连接被重置、更新一直不消化）时一键重挂：先删再挂，积压不动 */
-async function resetWebhook(env) {
+async function resetWebhook(env, dropPending = false) {
   const tgGet = async (method, payload) => {
     const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
       method: 'POST',
@@ -425,7 +426,7 @@ async function resetWebhook(env) {
   const url = before && before.result && before.result.url;
   if (!url) return '⚠️ 现在没有挂 webhook，没什么可重置的。发「菜单」我再看看。';
 
-  const del = await tgGet('deleteWebhook', { drop_pending_updates: false });
+  const del = await tgGet('deleteWebhook', { drop_pending_updates: Boolean(dropPending) });
   const set = await tgGet('setWebhook', {
     url,
     secret_token: env.WEBHOOK_SECRET || undefined,
@@ -434,7 +435,7 @@ async function resetWebhook(env) {
   const after = await tgGet('getWebhookInfo');
   const info = (after && after.result) || {};
   const lines = [
-    '🔧 webhook 已重挂',
+    dropPending ? '🔧 webhook 已重挂，并清空了积压' : '🔧 webhook 已重挂',
     '',
     `删除旧钩子：${del.ok ? '成功' : `失败（${del.description || '未知'}）`}`,
     `挂新钩子：${set.ok ? '成功' : `失败（${set.description || '未知'}）`}`,
@@ -941,8 +942,14 @@ async function handleCallback(cq, env) {
       return;
     }
     else if (action === 'fixhook') {
-      await sendMessage(env, adminChat, await resetWebhook(env), false, null, DIAG_KEYBOARD);
+      await sendMessage(env, adminChat, await resetWebhook(env, false), false, null, DIAG_KEYBOARD);
       await answerCallback(env, cq.id, '重挂完了');
+      return;
+    }
+    else if (action === 'fixhookdrop') {
+      const report = await resetWebhook(env, true);
+      await sendMessage(env, adminChat, `${report}\n\n（只丢掉排队没送进来的旧更新，群里已有的消息不受影响）`, false, null, DIAG_KEYBOARD);
+      await answerCallback(env, cq.id, '清空积压并重挂完成');
       return;
     }
     else if (action === 'joins') body = await joinsText(env);
