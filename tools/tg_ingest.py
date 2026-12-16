@@ -219,12 +219,13 @@ def selftest():
 def main():
     if "--selftest" in sys.argv:
         return selftest()
+    # 没配密钥时安静跳过：定时任务每 10 分钟跑一次，不该每次都报错刷邮件
     if not TOKEN:
-        print("[错误] 缺少 TG_BOT_TOKEN")
-        return 1
+        print("[跳过] 未配置 TG_BOT_TOKEN，收件流程待启用")
+        return 0
     if not CHAT_ID:
-        print("[错误] 缺少 TG_CHAT_ID：为避免任意群都能投稿，必须指定接收的群/频道")
-        return 1
+        print("[跳过] 未配置 TG_CHAT_ID：为避免任意群都能投稿，必须指定接收的群/频道")
+        return 0
 
     state = load_state()
     updates = api("getUpdates", offset=state["offset"], timeout=0, limit=100,
