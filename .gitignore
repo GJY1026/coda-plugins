@@ -1,0 +1,3 @@
+
+# state 已挪到 Cloudflare KV（state:telegram / state:sources / state:notify）
+state/
