@@ -312,6 +312,13 @@ export default {
         } catch (error) {
           out.pendingError = String(error);
         }
+        // KV 写额度满时投稿会暂存在缓存队列，这里一并报个数，方便自测确认
+        try {
+          const cached = await readPendingCache();
+          out.pendingCache = cached.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
+        } catch (error) {
+          out.pendingCacheError = String(error);
+        }
         // 自测口的统一门槛：必须在请求头 x-selftest-key 里带 WEBHOOK_SECRET。
         // 以前是写进 URL（?seedpending=<密钥>），只要健康口地址泄露就能被别人触发假投稿，
         // 而且密钥会留在访问日志里，所以改成请求头。
@@ -963,22 +970,15 @@ async function recordFeedRun(env) {
   const last = (state && state.last_run) || null;
   if (!last || !last.at) return;
 
-  const seenRaw = await env.STATS.get('meta:feed_seen').catch(() => null);
-  if (Number(last.at) <= Number(seenRaw || 0)) return;
-
   const day = dayKeyOf(last.at);
   const key = `feed:${day}`;
   let feed = {};
   try { feed = JSON.parse((await env.STATS.get(key)) || '{}') || {}; } catch { /* 坏了就重建 */ }
   const runs = Array.isArray(feed.runs) ? feed.runs : [];
-  if (runs.some((run) => Number(run.at) === Number(last.at))) {
-    try { await env.STATS.put('meta:feed_seen', String(last.at), { expirationTtl: 60 * 60 * 24 * 60 }); } catch { /* 配额满 */ }
-    return;
-  }
+  if (runs.some((run) => Number(run.at) === Number(last.at))) return;
   runs.unshift({ at: Number(last.at), kind: last.kind || 'ingest', results: (last.results || []).slice(0, 40) });
   try {
     await env.STATS.put(key, JSON.stringify({ runs: runs.slice(0, 60) }), { expirationTtl: 60 * 60 * 24 * 35 });
-    await env.STATS.put('meta:feed_seen', String(last.at), { expirationTtl: 60 * 60 * 24 * 60 });
   } catch (error) {
     console.error('写投稿记录失败', error && error.message);
   }
@@ -1800,6 +1800,20 @@ function welcomeText() {
   ].join('\n');
 }
 
+const WELCOME_SEEN = new Map();
+
+/** 同一个人进群可能连发几条 chat_member，10 分钟内只欢迎一次，别刷屏也别重复耗接口 */
+function welcomeOnce(chatId, userId) {
+  const key = `${chatId}:${userId}`;
+  const now = Date.now();
+  if (now - (WELCOME_SEEN.get(key) || 0) < 10 * 60 * 1000) return false;
+  WELCOME_SEEN.set(key, now);
+  if (WELCOME_SEEN.size > 500) {
+    for (const [k, v] of WELCOME_SEEN) if (now - v > 10 * 60 * 1000) WELCOME_SEEN.delete(k);
+  }
+  return true;
+}
+
 /** 有人进群：只给他本人发一张欢迎卡，群里不留痕，也不记账 */
 async function handleChatMember(change, env) {
   const chat = change.chat || {};
@@ -1809,6 +1823,7 @@ async function handleChatMember(change, env) {
   const after = member.status || '';
   if (!user.id || user.is_bot) return;
   if (after !== 'member' || (before !== 'left' && before !== 'kicked')) return;
+  if (!welcomeOnce(chat.id, user.id)) return;
 
   const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
   if (!delivered) {
@@ -1946,14 +1961,76 @@ async function enqueuePendingDispatch(env, update) {
   const list = await readPendingDispatch(env);
   if (list.some((item) => String(item.id) === id)) return true;
   list.push({ id, at: Math.floor(Date.now() / 1000), tries: 0, update });
-  return writePendingDispatch(env, list);
+  const wrote = await writePendingDispatch(env, list);
+  if (wrote) return true;
+  // KV 写额度满了：退到 Cache API 兜底，这条投稿一样不会丢
+  console.error('KV 队列写不进，改放缓存兜底', id);
+  return enqueuePendingCache(update);
+}
+
+/** 缓存兜底队列：KV 写额度用完时，投稿先放 Cache API 里（不烧 KV 写额度，最多留 24 小时） */
+const PENDING_CACHE_URL = 'https://coda-bot.internal/pending-dispatch';
+
+async function readPendingCache() {
+  try {
+    const hit = await caches.default.match(new Request(PENDING_CACHE_URL));
+    if (!hit) return [];
+    const list = await hit.json();
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writePendingCache(list) {
+  try {
+    await caches.default.put(
+      new Request(PENDING_CACHE_URL),
+      new Response(JSON.stringify(list.slice(-PENDING_MAX)), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=86400' },
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function enqueuePendingCache(update) {
+  const id = String((update && update.update_id) || `local-${Date.now()}`);
+  const list = await readPendingCache();
+  if (list.some((item) => String(item.id) === id)) return true;
+  list.push({ id, at: Math.floor(Date.now() / 1000), tries: 0, update });
+  return writePendingCache(list);
+}
+
+/** 缓存队列补交：成功的出队，失败的累加次数，超 24 小时或 12 次就丢 */
+async function drainPendingCache(env, now) {
+  const list = await readPendingCache();
+  if (!list.length) return { total: 0, ok: 0, left: 0, dropped: 0 };
+  const keep = [];
+  let ok = 0;
+  let dropped = 0;
+  for (const item of list) {
+    const age = now - Number(item.at || 0);
+    if (age > PENDING_TTL || Number(item.tries || 0) >= PENDING_TRYS) {
+      dropped += 1;
+      continue;
+    }
+    const result = await pushUpdateToGitHub(env, item.update);
+    if (result.ok) {
+      ok += 1;
+      continue;
+    }
+    keep.push({ ...item, tries: Number(item.tries || 0) + 1, last: result.status || 0 });
+  }
+  await writePendingCache(keep);
+  return { total: list.length, ok, left: keep.length, dropped };
 }
 
 /** 定时器里跑：把队列里的投稿一条条补交，成功了就出队；超 24 小时或重试 12 次就作废并告警 */
 async function retryPendingDispatch(env, opts = {}) {
   const list = await readPendingDispatch(env);
-  if (!list.length) return { total: 0, ok: 0, left: 0, dropped: 0 };
-
   const now = Math.floor(Date.now() / 1000);
   const keep = [];
   let ok = 0;
@@ -1979,10 +2056,16 @@ async function retryPendingDispatch(env, opts = {}) {
 
   if (changed) await writePendingDispatch(env, keep);
 
+  // 再补一轮缓存兜底队列（KV 写额度满时，投稿会先暂存在这里）
+  const extra = await drainPendingCache(env, now);
+  ok += extra.ok;
+  dropped += extra.dropped;
+  const leftAll = keep.length + extra.left;
+
   if (env.ADMIN_CHAT_ID && ok > 0 && !opts.quiet) {
     await sendMessage(env, String(env.ADMIN_CHAT_ID), [
       `✅ 补交成功：${ok} 条之前没转出去的投稿已经补进队列了`,
-      keep.length ? `还有 ${keep.length} 条没成功，下一轮继续试` : '现在是空的，没有积压',
+      leftAll ? `还有 ${leftAll} 条没成功，下一轮继续试` : '现在是空的，没有积压',
     ].join('\n'), false, null, ADMIN_KEYBOARD);
   }
   if (env.ADMIN_CHAT_ID && dropped > 0 && !opts.quiet) {
@@ -1993,7 +2076,7 @@ async function retryPendingDispatch(env, opts = {}) {
       '顺带看一眼 GitHub Token 和仓库名是不是还正常。',
     ].join('\n'), false, null, ADMIN_KEYBOARD);
   }
-  return { total: list.length, ok, left: keep.length, dropped };
+  return { total: list.length + extra.total, ok, left: leftAll, dropped };
 }
 
 // ---------------- 一次性自测：待补交队列到底通不通 ----------------
@@ -2266,7 +2349,7 @@ async function rescueWebhook(env) {
 
   // 只在「有事」或「记录太旧」时写，闲时一天 24 次就够，别烧额度
   const nowSec = Math.floor(Date.now() / 1000);
-  const stale = !prev.at || nowSec - Number(prev.at) > 60 * 60;
+  const stale = !prev.at || nowSec - Number(prev.at) > 3 * 60 * 60;
   if (diag.pending > 0 || diag.action !== 'none' || stale) {
     try {
       await env.STATS.put('meta:hook_state', JSON.stringify(diag), { expirationTtl: 60 * 60 * 24 });
