@@ -89,25 +89,33 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 | 发送者不在白名单 / 不是指定群 | 跳过 |
 | 不是合法 ZIP、缺 `plugin.json`、超过 8 MB | 跳过 |
 
-### 也可以只发一个插件源链接
+### 也可以只发一条链接
 
-群里常见的另一种投稿是「别人家的插件源地址」，例如：
+群里常见的另一种投稿是只贴地址，不传文件。两种地址都认：
+
+| 链接形式 | 例子 | 处理方式 |
+| --- | --- | --- |
+| 插件源索引 | `.../main/index.json` | 读索引取 `id`/`version`/`url`/`sha256`，比版本 → 下载 → 校验 → 落盘，**并记住来源**定期跟更新 |
+| 插件包直链 | `.../v1.2.1/bilibili.codaplugin` | 直接下载这个包，读包内 `plugin.json` 的 `id`/`version` 比版本 → 校验 → 落盘（没有索引可跟，不登记来源） |
+
+举例：
 
 ```
 https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json
+https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/v1.2.1/bilibili.codaplugin
 ```
 
-正文里带这种 `.../index.json` 的链接，机器人会当成一次投稿处理：读索引 → 按 `id`/`version`
-和本仓库的包比版本 → 只有更高才下载 → 校验索引里的 `sha256` 和包内 `plugin.json` 的 `id`/`version`
-→ 落盘、重建清单、推送。同一条链接只处理一次（记在 `state/telegram.json` 里）。
+两条规则一样：只有版本比仓库里高才写，包内的 `id` 必须和索引一致，同一条链接只处理一次
+（记在 `state/telegram.json` 里）。
 
-收下来之后，这个来源会写进 `state/sources.json`，`sync-upstream.yml` 每 6 小时顺着它再核一遍，
-所以上游再出新版不用等群里重新发链接。也可以用命令手动核：
+用 `index.json` 收下来的插件，来源会写进 `state/sources.json`，`sync-upstream.yml` 每 6 小时
+顺着它再核一遍，所以上游再出新版不用等群里重新发链接。也可以用命令手动核：
 
 ```
-python3 tools/source_sync.py --tracked           # 核对已记录的全部来源
-python3 tools/source_sync.py <index.json 地址>    # 立即同步一个源
-python3 tools/source_sync.py --check <地址>       # 只看有没有新版，不写文件
+python3 tools/source_sync.py --tracked            # 核对已记录的全部来源
+python3 tools/source_sync.py <index.json 地址>     # 立即同步一个源
+python3 tools/source_sync.py <x.codaplugin 直链>   # 直接收一个包
+python3 tools/source_sync.py --check <地址>        # 只看有没有新版，不写文件
 ```
 
 > 只信任 `raw.githubusercontent.com`、`cdn.jsdelivr.net` 等几个托管站点，其它地址（含内网、`file://`）一律拒绝。

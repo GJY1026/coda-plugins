@@ -140,8 +140,12 @@ def download_file(file_id):
 
 # ---------------- 主流程 ----------------
 
-def extract_index_links(message):
-    """从消息正文（或图注）里挑出插件源 index.json 地址，去重保序。"""
+def extract_plugin_links(message):
+    """从消息正文（或图注）里挑出插件相关链接。
+
+    返回 [(地址, 类型)]，类型是 "index"（插件源 index.json）或 "package"（.codaplugin 直链），
+    去重保序。
+    """
     text = message.get("text") or message.get("caption") or ""
     entities = message.get("entities") or message.get("caption_entities") or []
     candidates = []
@@ -153,15 +157,22 @@ def extract_index_links(message):
             candidates.append(text[start:end])
     candidates.extend(text.replace("\n", " ").split(" "))
     links = []
+    seen = set()
     for raw in candidates:
         link = str(raw).strip().strip("()（）<>「」\"'，,。")
         if not link.lower().startswith(("http://", "https://")):
             continue
         path = link.split("?")[0].split("#")[0].lower()
-        if not path.endswith("index.json"):
+        if path.endswith("index.json"):
+            kind = "index"
+        elif path.endswith(".codaplugin"):
+            kind = "package"
+        else:
             continue
-        if link not in links:
-            links.append(link)
+        if link in seen:
+            continue
+        seen.add(link)
+        links.append((link, kind))
     return links
 
 
@@ -184,14 +195,17 @@ def process_documents(updates, state):
         document = message.get("document")
         if document:
             _take_document(document, state, local, allow_new, allow_ids, results)
-        for link in extract_index_links(message):
+        for link, kind in extract_plugin_links(message):
             key = "url:" + link
             if key in state["seen"]:
                 continue
             state["seen"].append(key)
-            for action, detail in source_sync.sync_index(link):
-                results.append((action, detail, link.split("/")[-3] + "/" + link.split("/")[-1]
-                                if link.count("/") >= 3 else link))
+            if kind == "package":
+                outcome = source_sync.sync_package(link)
+            else:
+                outcome = source_sync.sync_index(link)
+            for action, detail in outcome:
+                results.append((action, detail, link.rsplit("/", 1)[-1]))
             local = local_plugin_paths()  # 有新包落盘，后面的比较要用最新状态
     return results
 
@@ -258,16 +272,20 @@ def selftest():
     else:
         raise AssertionError("非 ZIP 内容应当被拒绝")
 
-    # 链接投稿：正文里的插件源地址要认得出来，普通链接和文件链接不能误判
-    links = extract_index_links({"text": (
+    # 链接投稿：正文里的插件源地址要认得出来，普通链接和别的文件不能误判
+    links = extract_plugin_links({"text": (
         "Bilibili 1.2.1\n-修复已知问题\n\n"
         "https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json\n"
-        "https://github.com/GJY1026/coda-plugins （我的源）"
-        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/qq.codaplugin")})
-    assert links == ["https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json"], links
-    assert extract_index_links({"text": "看这个 https://raw.githubusercontent.com/a/b/main/index.json",
-                                "entities": [{"type": "url", "offset": 3, "length": 47}]})
-    assert not extract_index_links({"text": "普通消息，没有链接"})
+        "https://github.com/GJY1026/coda-plugins （我的源）\n"
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/qq.codaplugin\n"
+        "https://example.com/song.mp3")})
+    assert links == [
+        ("https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/main/index.json", "index"),
+        ("https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/qq.codaplugin", "package"),
+    ], links
+    assert extract_plugin_links({"text": "看这个 https://raw.githubusercontent.com/a/b/main/index.json",
+                                "entities": [{"type": "url", "offset": 3, "length": 47}]})[0][1] == "index"
+    assert not extract_plugin_links({"text": "普通消息，没有链接"})
     print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}，链接抽取正常")
     return 0
 

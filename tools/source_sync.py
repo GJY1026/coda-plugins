@@ -14,6 +14,7 @@
 
 用法：
     python3 tools/source_sync.py <index.json 地址>   # 立即同步一个源
+    python3 tools/source_sync.py <x.codaplugin 直链>  # 直接收一个插件包
     python3 tools/source_sync.py --tracked            # 只核已记录来源
     python3 tools/source_sync.py --check <url>        # 只看有没有新版，不写文件
     python3 tools/source_sync.py --selftest           # 离线自检
@@ -240,6 +241,42 @@ def sync_index(url, check_only=False):
     return results
 
 
+def sync_package(url, check_only=False):
+    """直接给一个 .codaplugin 直链：下来看包内 id/version，比版本再落盘。
+
+    这条路不登记来源（没有索引可跟），只做一次收取。
+    """
+    url = str(url).strip()
+    try:
+        data = fetch(url, MAX_PACKAGE_BYTES)
+    except Exception as error:
+        return [("失败", f"下载 {url} 失败：{error}")]
+    try:
+        manifest = read_manifest(data)
+    except ValueError as error:
+        return [("失败", f"{url} 不是有效的插件包：{error}")]
+
+    pid = str(manifest["id"])
+    packed = str(manifest["version"])
+    local = local_plugin_paths()
+    if pid in local:
+        target, installed = local[pid]
+    else:
+        target, installed = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin"), None
+
+    if installed and version_tuple(packed) <= version_tuple(installed):
+        note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
+        return [("跳过", f"{pid} 已在 {installed}，链接包为 {packed}（{note}）")]
+
+    if check_only:
+        return [("更新", f"{pid}：{installed or '（新插件）'} -> {packed}")]
+
+    os.makedirs(PLUGINS_DIR, exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(data)
+    return [("更新", f"{pid}：{installed or '（新插件）'} -> {packed}")]
+
+
 def check_tracked(check_only=False):
     """按 state/sources.json 记录的来源逐个核对，返回 [(动作, 说明)]。"""
     results = []
@@ -296,7 +333,11 @@ def main():
             return 2
         results = []
         for url in urls:
-            results.extend(sync_index(url, check_only=check_only))
+            path = url.split("?")[0].split("#")[0].lower()
+            if path.endswith(".codaplugin"):
+                results.extend(sync_package(url, check_only=check_only))
+            else:
+                results.extend(sync_index(url, check_only=check_only))
     for action, detail in results:
         print(f"[{action}] {detail}")
     print(f"完成：{sum(1 for a, _ in results if a == '更新')} 个插件{'待' if check_only else '已'}更新")
