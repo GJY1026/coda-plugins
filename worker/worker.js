@@ -28,6 +28,7 @@ const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
 /plugins   列出源里所有插件和当前版本
 /source    插件源地址 + 全部插件清单（也可以直接发「插件源」三个字）
 /log       最近一轮干了什么（收了哪个包、跳过了什么）
+/stats     今天有多少人问插件源、我的判断对不对路（仅私聊）
 /sync      立刻把跟的来源全核一遍，有新版本马上收进来
 /help      这份说明
 /menu      重新发这张面板
@@ -49,9 +50,9 @@ export default {
     if (new URL(request.url).searchParams.get('probe')) {
       const payload = await request.json().catch(() => ({}));
       const text = String(payload.text || '');
+      const model = new URL(request.url).searchParams.get('model') || INTENT_MODEL;
       const fake = { text, chat: { id: -1 }, from: { id: 0 } };
       const rule = matchSourceAsk(fake);
-      const model = new URL(request.url).searchParams.get('model') || INTENT_MODEL;
       const verdict = rule === 'weak' ? await classifyAsk(env, text, model) : null;
       return Response.json({
         text,
@@ -81,8 +82,12 @@ export default {
       } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
       } else {
-        const ask = await sourceAskKind(message, env);
-        if (ask) await answerSourceAsk(message, env, ask);
+        const decision = await decideAsk(message, env);
+        if (decision.rule) {
+          // 统计写进 KV，只有管理员私聊能看，不会出现在群里，也不进公开仓库
+          ctx.waitUntil(logAsk(env, message, decision));
+          if (decision.final) await answerSourceAsk(message, env, decision.final);
+        }
       }
     } catch (error) {
       console.error('处理失败', error && error.stack ? error.stack : error);
@@ -116,6 +121,8 @@ async function handlePrivate(message, env) {
     await sendMessage(env, chatId, await sourceText());
   } else if (command === '/log') {
     await sendMessage(env, chatId, await logText());
+  } else if (command === '/stats' || command === '/统计') {
+    await sendMessage(env, chatId, await statsText(env));
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
     const ok = await triggerSync(env);
     await sendMessage(env, chatId, ok
@@ -404,10 +411,84 @@ async function classifyAsk(env, text, model = INTENT_MODEL) {
 }
 
 async function sourceAskKind(message, env) {
-  const kind = matchSourceAsk(message);
-  if (kind !== 'weak') return kind;
+  const decision = await decideAsk(message, env);
+  return decision.final;
+}
+
+/** 一次判断的完整结果：规则怎么说、模型怎么说、最后要不要回 */
+async function decideAsk(message, env) {
+  const rule = matchSourceAsk(message);
+  if (!rule) return { rule: null, final: null, ai: null };
+  if (rule === 'strong') return { rule, final: 'strong', ai: null };
   const verdict = await classifyAsk(env, message.text || '');
-  return verdict.yes ? 'weak' : null;
+  return { rule, final: verdict.yes ? 'weak' : null, ai: verdict.raw || null, aiError: verdict.error || null };
+}
+
+// ---------------- 统计（KV，只有管理员私聊可见） ----------------
+
+function jstDay() {
+  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function jstClock() {
+  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(11, 16);
+}
+
+async function logAsk(env, message, decision) {
+  if (!env.STATS) return;
+  const day = jstDay();
+  try {
+    const key = `stats:${day}`;
+    const stats = JSON.parse((await env.STATS.get(key)) || '{}');
+    stats.total = (stats.total || 0) + 1;                     // 命中「像在问插件源」的次数
+    if (decision.rule === 'strong') stats.strong = (stats.strong || 0) + 1;
+    if (decision.rule === 'weak') stats.weak = (stats.weak || 0) + 1;
+    if (decision.final) stats.answered = (stats.answered || 0) + 1;
+    if (decision.rule === 'weak' && !decision.final) stats.ai_no = (stats.ai_no || 0) + 1;
+    if (decision.aiError) stats.ai_error = (stats.ai_error || 0) + 1;
+    await env.STATS.put(key, JSON.stringify(stats), { expirationTtl: 60 * 60 * 24 * 60 });
+
+    const sampleKey = `samples:${day}`;
+    const list = JSON.parse((await env.STATS.get(sampleKey)) || '[]');
+    list.unshift({
+      at: jstClock(),
+      text: String(message.text || '').replace(/\s+/g, ' ').slice(0, 40),
+      rule: decision.rule,
+      ai: decision.ai,
+      final: decision.final || 'no',
+    });
+    await env.STATS.put(sampleKey, JSON.stringify(list.slice(0, 30)), { expirationTtl: 60 * 60 * 24 * 60 });
+  } catch (error) {
+    console.error('写统计失败', error && error.message);
+  }
+}
+
+async function statsText(env) {
+  if (!env.STATS) return '📈 统计没打开（缺 KV 绑定）。';
+  const day = jstDay();
+  const stats = JSON.parse((await env.STATS.get(`stats:${day}`)) || '{}');
+  if (!stats.total) return `📈 今天（${day}）还没有人问插件源。`;
+  const lines = [
+    `📈 ${day} 插件源问答（JST）`,
+    '',
+    `像在问的：${stats.total} 次`,
+    `　其中确定要（强命中）：${stats.strong || 0}`,
+    `　拿不准交给模型：${stats.weak || 0}`,
+    `判定要回：${stats.answered || 0} 次`,
+    `模型否掉：${stats.ai_no || 0} 次`,
+  ];
+  if (stats.ai_error) lines.push(`模型出错：${stats.ai_error} 次（已静默）`);
+
+  const list = JSON.parse((await env.STATS.get(`samples:${day}`)) || '[]');
+  if (list.length) {
+    lines.push('', '最近几条：');
+    for (const item of list.slice(0, 10)) {
+      const verdict = item.final === 'strong' ? '回' : item.final === 'weak' ? '模型确认后回' : '没回';
+      lines.push(`${item.at}　${item.text}　→ ${verdict}`);
+    }
+  }
+  lines.push('', '这份只有你能看到；群里不显示，也不进公开仓库。');
+  return lines.join('\n');
 }
 
 /**

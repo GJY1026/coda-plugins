@@ -23,6 +23,7 @@ COMMANDS = [
     {"command": "log", "description": "最近一轮收件发生了什么"},
     {"command": "source", "description": "插件源地址 + 全部插件清单"},
     {"command": "sync", "description": "立刻核对所有来源，有新版本马上收"},
+    {"command": "stats", "description": "今天多少人问插件源、判定情况（仅私聊）"},
     {"command": "help", "description": "使用说明"},
 ]
 
@@ -57,7 +58,8 @@ def main():
     api("setMyCommands", commands=json.dumps(COMMANDS, ensure_ascii=False))
 
     # 群内：全部标成 ephemeral —— 用户点这些指令时，命令本身和我的回复都只有他本人看得到
-    group_commands = [dict(item, is_ephemeral=True) for item in COMMANDS]
+    # 群里不给 /stats（那是给管理员看的东西）
+    group_commands = [dict(item, is_ephemeral=True) for item in COMMANDS if item["command"] != "stats"]
     api(
         "setMyCommands",
         commands=json.dumps(group_commands, ensure_ascii=False),
