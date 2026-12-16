@@ -40,7 +40,7 @@ const PANEL_ADMIN = `🗂 插件源后台（仅你可见）
 /status    插件数 · 上游 · 上轮时间
 /plugins   所有插件和版本
 /source    双源地址（群里发的那张）
-/log       上一轮收件明细
+/log       上轮汇总（/log new|skip|err|all 看明细）
 /sync      立刻核对上游
 /stats     今天问了什么、判得对不对
 /help      群友看到的那张卡`;
@@ -163,8 +163,10 @@ async function handlePrivate(message, env) {
     await sendMessage(env, chatId, await sourceText());
   } else if (command === '/install' || command === '装法' || command === '安装') {
     await sendMessage(env, chatId, installText());
-  } else if (command === '/log') {
-    await sendMessage(env, chatId, await logText(env));
+  } else if (command === '/log' || command.startsWith('/log@') || command === '日志') {
+    const arg = text.replace(/^\/?log(@\w+)?/i, '').replace(/^日志/, '').trim();
+    const parts = await logText(env, arg);
+    for (const part of parts) await sendMessage(env, chatId, part);
   } else if (command === '/stats' || command === '/统计') {
     await sendMessage(env, chatId, await statsText(env));
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
@@ -272,20 +274,72 @@ async function sourceText() {
   ].join('\n');
 }
 
-async function logText(env) {
+/** 日志分两类看：/log 只给汇总（一条消息），要看某一类再发 /log new|skip|err|all */
+const LOG_GROUPS = {
+  new: { label: '更新 / 新增', actions: ['更新', '新增'] },
+  skip: { label: '跳过 / 已最新', actions: ['跳过', '最新'] },
+  err: { label: '失败 / 被拒', actions: ['失败', '拒绝'] },
+  all: { label: '全部', actions: null },
+};
+
+const LOG_ALIASES = {
+  new: 'new', update: 'new', 更新: 'new', 新增: 'new', 新: 'new',
+  skip: 'skip', skipped: 'skip', 跳过: 'skip', 最新: 'skip',
+  err: 'err', error: 'err', fail: 'err', 失败: 'err', 错误: 'err', 报错: 'err',
+  all: 'all', 全部: 'all', 所有: 'all',
+};
+
+/** 按行切，单条消息不超 Telegram 的 4096 上限 */
+function splitText(text, limit = 3500) {
+  const out = [];
+  let buf = '';
+  for (const line of String(text).split('\n')) {
+    if (buf && buf.length + line.length + 1 > limit) { out.push(buf); buf = line; }
+    else buf = buf ? `${buf}\n${line}` : line;
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+async function logText(env, arg) {
   const state = await stateJson(env, 'telegram');
   const last = (state && state.last_run) || null;
-  if (!last || !last.at) return '还没有运行记录，等下一条投稿进来就有了。';
-  const lines = [`📄 上轮 ${jst(last.at)}（${last.kind === 'sync' ? '巡检' : '收件'}）`, ''];
-  const results = last.results || [];
-  if (results.length) {
-    for (const [action, detail] of results.slice(0, 12)) {
-      lines.push(`${ICON[action] || '•'} ${detail}`);
+  if (!last || !last.at) return ['还没有运行记录，等下一条投稿进来就有了。'];
+
+  const when = jst(last.at);
+  const kind = last.kind === 'sync' ? '巡检' : '收件';
+  const results = (last.results || []).filter((r) => Array.isArray(r) && r.length === 2);
+  const want = LOG_ALIASES[String(arg || '').trim().toLowerCase()] || null;
+
+  // 不带参数：只给汇总，明细等指令再发
+  if (!want) {
+    if (!results.length) {
+      return [`📄 上轮 ${when}（${kind}）\n\n这轮没有更新，也没有跳过记录。\n要看全量历史发 /log all`];
     }
-  } else {
-    lines.push('这轮没收插件，也没新版本。');
+    const lines = [`📄 上轮 ${when}（${kind}）· 共 ${results.length} 条`, ''];
+    for (const action of ['更新', '新增', '跳过', '最新', '失败', '拒绝', '日志']) {
+      const n = results.filter(([a]) => a === action).length;
+      if (n) lines.push(`${ICON[action] || '•'} ${action} ${n}`);
+    }
+    lines.push(
+      '',
+      '看明细，一条指令一类：',
+      '/log new   更新和新增',
+      '/log skip  跳过 / 已最新',
+      '/log err   失败和被拒',
+      `/log all   全部 ${results.length} 条`,
+    );
+    return [lines.join('\n')];
   }
-  return lines.join('\n');
+
+  const group = LOG_GROUPS[want];
+  const list = group.actions ? results.filter(([a]) => group.actions.includes(a)) : results;
+  const head = `📄 ${group.label} · ${list.length} 条（上轮 ${when}）`;
+  if (!list.length) return [`${head}\n\n这一类是空的。`];
+
+  const body = `${head}\n\n${list.map(([a, d]) => `${ICON[a] || '•'} ${d}`).join('\n')}`;
+  const parts = splitText(body);
+  return parts.length > 1 ? parts.map((part, i) => `${part}\n（${i + 1}/${parts.length}）`) : parts;
 }
 
 // ---------------- 群里的命令 ----------------
