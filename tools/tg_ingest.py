@@ -396,6 +396,29 @@ def selftest():
     return 0
 
 
+def _payload_update():
+    """--payload <文件>：从 GitHub repository_dispatch 的事件里取出这一条 update。"""
+    if "--payload" not in sys.argv:
+        return None
+    index = sys.argv.index("--payload")
+    if index + 1 >= len(sys.argv):
+        print("[跳过] --payload 后面要跟事件 JSON 的路径")
+        return None
+    path = sys.argv[index + 1]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            event = json.load(handle)
+    except (OSError, ValueError) as error:
+        print(f"[跳过] 读不到事件内容：{error}")
+        return None
+    payload = event.get("client_payload") or {}
+    update = payload.get("update")
+    if not isinstance(update, dict):
+        print("[跳过] 事件里没有 client_payload.update（手动触发或类型不对）")
+        return None
+    return update
+
+
 def main():
     if "--selftest" in sys.argv:
         return selftest()
@@ -405,6 +428,26 @@ def main():
         return 0
     if not CHAT_ID:
         print("[跳过] 未配置 TG_CHAT_ID：为避免任意群都能投稿，必须指定接收的群/频道")
+        return 0
+
+    # Cloudflare Worker 收到群消息会立刻 dispatch 过来，这里只处理那一条，不用轮询
+    single = _payload_update()
+    if single is None and "--payload" in sys.argv:
+        return 0  # 手动触发或事件类型不对，不退回轮询（webhook 模式下轮询会 409）
+    if single is not None:
+        state = load_state()
+        results = process_documents([single], state)
+        state["last_run"] = {
+            "at": int(time.time()),
+            "kind": "ingest",
+            "messages": 1,
+            "results": [[a, d] for a, d, _ in results],
+        }
+        save_state(state)
+        notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=1)
+        for action, detail, _ in results:
+            print(f"[{action}] {detail}")
+        print(f"完成：{sum(1 for a, _, _ in results if a == '更新')} 个插件已更新")
         return 0
 
     state = load_state()

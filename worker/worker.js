@@ -1,0 +1,212 @@
+/**
+ * Coda 插件源 · Telegram 机器人（Cloudflare Worker）
+ *
+ * 干两件事：
+ *   1. 私聊里的指令（/status /plugins /log /menu）当场回，延迟 1 秒级；
+ *   2. 群里的投稿不在这里处理，直接转发给 GitHub，由 Actions 跑收件脚本（几秒后开始）。
+ *
+ * 需要的环境变量（Worker Secrets）：
+ *   TG_BOT_TOKEN      机器人 token
+ *   ADMIN_CHAT_ID     只回这个私聊会话
+ *   WEBHOOK_SECRET    和 setWebhook 时传的 secret_token 一致，防止别人乱打
+ *   GITHUB_TOKEN      有 repo 权限的 PAT，用来触发 repository_dispatch
+ *   REPO              默认 GJY1026/coda-plugins
+ *
+ * 说明：Worker 里不存插件数据，/status 之类现读 GitHub 上的公开 JSON（带 60 秒缓存）。
+ */
+
+const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
+const INDEX_URL = `${REPO_RAW}/index.json`;
+
+const MENU_TEXT = `🗂 Coda 插件源 · 操作面板
+
+下面每一条都能直接点，点了就等于发给我。
+
+/status    当前状态：几个插件、在跟哪些来源、上一轮什么时候跑的
+/plugins   列出源里所有插件和当前版本
+/log       最近一轮干了什么（收了哪个包、跳过了什么）
+/help      这份说明
+/menu      重新发这张面板
+
+现在是即时的：发完我马上回。`;
+
+const ICON = { 更新: '✅', 新增: '🆕', 跳过: '⏭', 失败: '❌', 拒绝: '⛔', 最新: '👍', 日志: '🔧' };
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== 'POST') return new Response('coda-bot ok');
+
+    const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
+    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) {
+      return new Response('forbidden', { status: 403 });
+    }
+
+    let update;
+    try {
+      update = await request.json();
+    } catch {
+      return new Response('bad request', { status: 400 });
+    }
+
+    const message = update.message || update.channel_post || update.edited_message;
+    if (!message) return new Response('ok');
+
+    try {
+      if ((message.chat || {}).type === 'private') {
+        await handlePrivate(message, env);
+      } else {
+        await forwardToGitHub(update, env);
+      }
+    } catch (error) {
+      console.error('处理失败', error && error.stack ? error.stack : error);
+    }
+    return new Response('ok');
+  },
+};
+
+// ---------------- 私聊 ----------------
+
+async function handlePrivate(message, env) {
+  const chatId = String((message.chat || {}).id || '');
+  if (!chatId) return;
+  // 别人私聊机器人：不回内容，只给个说明
+  if (env.ADMIN_CHAT_ID && chatId !== String(env.ADMIN_CHAT_ID)) {
+    await sendMessage(env, chatId, '这个是私人机器人，不接受外部指令。\n插件源：' + INDEX_URL);
+    return;
+  }
+
+  const text = (message.text || '').trim();
+  const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
+
+  if (['/start', '/help', '/menu', '/命令', '菜单', 'menu'].includes(command)) {
+    await sendMessage(env, chatId, MENU_TEXT, true);
+  } else if (command === '/status') {
+    await sendMessage(env, chatId, await statusText());
+  } else if (command === '/plugins' || command === '/list') {
+    await sendMessage(env, chatId, await pluginsText());
+  } else if (command === '/log') {
+    await sendMessage(env, chatId, await logText());
+  } else {
+    await sendMessage(env, chatId, '收到。我是插件同步机器人，干活的结果会主动发你。\n发 /menu 看能点哪些指令。');
+  }
+}
+
+async function statusText() {
+  const [index, state, sources] = await Promise.all([
+    fetchJson(INDEX_URL),
+    fetchJson(`${REPO_RAW}/state/telegram.json`),
+    fetchJson(`${REPO_RAW}/state/sources.json`),
+  ]);
+  const plugins = (index && index.plugins) || [];
+  const tracked = Object.keys((sources && sources.plugins) || {});
+  const last = (state && state.last_run) || null;
+  const lines = ['📊 当前状态', '', `插件源里：${plugins.length} 个插件`];
+  lines.push(tracked.length ? `定期跟的来源：${tracked.length} 个（${tracked.sort().join('、')}）` : '定期跟的来源：暂无');
+  if (last && last.at) {
+    const n = (last.results || []).length;
+    lines.push(`最近一轮：${jst(last.at)}（${n} 条结果）`);
+  } else {
+    lines.push('最近一轮：还没有记录（等下一轮投稿或巡检）');
+  }
+  lines.push('', INDEX_URL);
+  return lines.join('\n');
+}
+
+async function pluginsText() {
+  const index = await fetchJson(INDEX_URL);
+  const plugins = (index && index.plugins) || [];
+  if (!plugins.length) return '还没读到插件清单，稍后再试。';
+  const rows = plugins
+    .map((p) => `${p.id} ${p.version}`)
+    .sort();
+  return [`🎵 源里的插件（${rows.length}）`, '', ...rows].join('\n');
+}
+
+async function logText() {
+  const state = await fetchJson(`${REPO_RAW}/state/telegram.json`);
+  const last = (state && state.last_run) || null;
+  if (!last || !last.at) return '还没有运行记录，等下一条投稿进来就有了。';
+  const lines = [`📄 最近一轮：${jst(last.at)}（${last.kind === 'sync' ? '上游巡检' : '收件'}）`, ''];
+  const results = last.results || [];
+  if (results.length) {
+    for (const [action, detail] of results.slice(0, 12)) {
+      lines.push(`${ICON[action] || '•'} ${detail}`);
+    }
+  } else {
+    lines.push('这一轮没有收到插件，也没发现新版本。');
+  }
+  lines.push('', `源地址：${INDEX_URL}`);
+  return lines.join('\n');
+}
+
+// ---------------- 群里的投稿 ----------------
+
+async function forwardToGitHub(update, env) {
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  const response = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'coda-plugins-worker',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
+  });
+  if (!response.ok) {
+    console.error('dispatch 失败', response.status, await response.text());
+  }
+}
+
+// ---------------- 小工具 ----------------
+
+async function fetchJson(url) {
+  try {
+    const response = await fetch(url, { cf: { cacheTtl: 60, cacheEverything: true } });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+async function sendMessage(env, chatId, text, withCommands = false) {
+  const body = {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+  };
+  if (withCommands) {
+    const entities = commandEntities(text);
+    if (entities.length) body.entities = entities;
+  }
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) console.error('sendMessage 失败', response.status, await response.text());
+}
+
+/** 行首的 /cmd 标成可点指令；JS 字符串本身就是 UTF-16，偏移直接可用 */
+function commandEntities(text) {
+  const entities = [];
+  let offset = 0;
+  for (const line of text.split('\n')) {
+    const head = line.split(' ')[0];
+    if (/^\/[A-Za-z0-9_]+$/.test(head)) {
+      entities.push({ type: 'bot_command', offset, length: head.length });
+    }
+    offset += line.length + 1;
+  }
+  return entities;
+}
+
+function jst(seconds) {
+  const date = new Date((seconds + 9 * 3600) * 1000);
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const hh = String(date.getUTCHours()).padStart(2, '0');
+  const mi = String(date.getUTCMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi} JST`;
+}
