@@ -184,8 +184,6 @@ def sync_index(url, check_only=False):
         return [("失败", f"读取 {url} 失败：{error}" if "：" not in str(error) else f"读取源失败：{error}")]
 
     local = local_plugin_paths()
-    sources = load_sources()
-    changed = False
 
     for entry in entries:
         pid, offered = entry["id"], entry["version"]
@@ -195,6 +193,7 @@ def sync_index(url, check_only=False):
             target, installed = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin"), None
 
         if installed and version_tuple(offered) <= version_tuple(installed):
+            register_source(pid, url, "index", offered, check_only=check_only)
             results.append(("跳过", f"{pid} 已在 {installed}，源为 {offered}"))
             continue
 
@@ -229,22 +228,37 @@ def sync_index(url, check_only=False):
         with open(target, "wb") as handle:
             handle.write(data)
         local[pid] = (target, packed)
-        sources[pid] = {
-            "index": url,
-            "version": packed,
-            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        changed = True
+        register_source(pid, url, "index", packed, check_only=check_only)
 
-    if changed and not check_only:
-        save_sources(sources)
     return results
+
+
+def register_source(pid, url, kind, version, check_only=False):
+    """把「这个插件的更新来自这个地址」记进 state/sources.json。
+
+    kind 取 "index"（插件源索引）或 "package"（.codaplugin 直链）。
+    只有内容真的变了才写盘，避免每 6 小时跑一次都改文件。
+    """
+    if check_only:
+        return
+    sources = load_sources()
+    record = {
+        kind: url,
+        "version": version,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    current = sources.get(pid) or {}
+    if current.get(kind) == url and current.get("version") == version:
+        return
+    sources[pid] = record
+    save_sources(sources)
 
 
 def sync_package(url, check_only=False):
     """直接给一个 .codaplugin 直链：下来看包内 id/version，比版本再落盘。
 
-    这条路不登记来源（没有索引可跟），只做一次收取。
+    不论是新版还是同版本，只要这个地址确实指向一个合法包，就把它记成更新来源，
+    之后 sync_upstream.py 每 6 小时顺着这个地址再看一次（发布方原地换包就能收到）。
     """
     url = str(url).strip()
     try:
@@ -264,9 +278,11 @@ def sync_package(url, check_only=False):
     else:
         target, installed = os.path.join(PLUGINS_DIR, f"{pid}.codaplugin"), None
 
+    register_source(pid, url, "package", packed, check_only=check_only)
+
     if installed and version_tuple(packed) <= version_tuple(installed):
         note = "同版本不同内容，跳过" if sha256_of(data) != sha256_of(open(target, "rb").read()) else "同版本同内容"
-        return [("跳过", f"{pid} 已在 {installed}，链接包为 {packed}（{note}）")]
+        return [("跳过", f"{pid} 已在 {installed}，链接包为 {packed}（{note}），已登记来源")]
 
     if check_only:
         return [("更新", f"{pid}：{installed or '（新插件）'} -> {packed}")]
@@ -282,11 +298,15 @@ def check_tracked(check_only=False):
     results = []
     seen_urls = set()
     for pid, info in load_sources().items():
-        url = (info or {}).get("index")
+        info = info or {}
+        url = info.get("index") or info.get("package")
         if not url or url in seen_urls:
             continue
         seen_urls.add(url)
-        results.extend(sync_index(url, check_only=check_only))
+        if info.get("package") and not info.get("index"):
+            results.extend(sync_package(url, check_only=check_only))
+        else:
+            results.extend(sync_index(url, check_only=check_only))
     return results
 
 

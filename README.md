@@ -99,7 +99,7 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
 | 链接形式 | 例子 | 处理方式 |
 | --- | --- | --- |
 | 插件源索引 | `.../main/index.json` | 读索引取 `id`/`version`/`url`/`sha256`，比版本 → 下载 → 校验 → 落盘，**并记住来源**定期跟更新 |
-| 插件包直链 | `.../v1.2.1/bilibili.codaplugin` | 直接下载这个包，读包内 `plugin.json` 的 `id`/`version` 比版本 → 校验 → 落盘（没有索引可跟，不登记来源） |
+| 插件包直链 | `.../v1.2.1/bilibili.codaplugin` | 直接下载这个包，读包内 `plugin.json` 的 `id`/`version` 比版本 → 校验 → 落盘，**同样记住这条地址**定期回访 |
 
 举例：
 
@@ -111,8 +111,16 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_Bilibili/v1.2.1/bilibili.c
 两条规则一样：只有版本比仓库里高才写，包内的 `id` 必须和索引一致，同一条链接只处理一次
 （记在 `state/telegram.json` 里）。
 
-用 `index.json` 收下来的插件，来源会写进 `state/sources.json`，`sync-upstream.yml` 每 6 小时
-顺着它再核一遍，所以上游再出新版不用等群里重新发链接。也可以用命令手动核：
+**两种链接都会被登记成更新来源**（`state/sources.json`），`sync-upstream.yml` 每 6 小时回访一次：
+
+- 索引来源读索引拿新版本；
+- 包直链重新下这个地址，版本比仓库高就换包。所以对方「原地覆盖同一个文件」能自动跟上；
+  但如果对方用的是 `v1.2.1/xxx.codaplugin` 这种带版本号的固定路径，永远拿到同一份，
+  就只能靠他再发一条新地址。想稳定跟更新，让对方发索引链接最省事。
+- 群里直接发 `.codaplugin` 文件没有地址可回访，只收一次，后续更新得再发。
+
+用 `index.json` 或 `.codaplugin` 直链收下来的插件，地址会写进 `state/sources.json`，
+`sync-upstream.yml` 每 6 小时顺着它再核一遍，所以上游再出新版不用等群里重新发链接。也可以用命令手动核：
 
 ```
 python3 tools/source_sync.py --tracked            # 核对已记录的全部来源
