@@ -71,6 +71,15 @@ export default {
       return new Response('bad request', { status: 400 });
     }
 
+    if (update.chat_member) {
+      try {
+        await handleChatMember(update.chat_member, env);
+      } catch (error) {
+        console.error('处理进群事件失败', error && error.stack ? error.stack : error);
+      }
+      return new Response('ok');
+    }
+
     const message = update.message || update.channel_post || update.edited_message;
     if (!message) return new Response('ok');
 
@@ -570,6 +579,58 @@ async function answerSourceAsk(message, env, kind) {
   if (delivered && kind === 'strong' && message.message_id) {
     await deleteMessage(env, chat.id, message.message_id);
   }
+}
+
+// ---------------- 新人进群 ----------------
+
+/** 新成员第一眼要看到的东西：装什么、放哪里、源在哪 */
+function welcomeText() {
+  return [
+    '👋 欢迎来到 Coda Music',
+    '',
+    'Coda 是开源免费的原生 SwiftUI 音乐客户端（iPhone / iPad / Mac），源码在：',
+    'github.com/Wow-CaiCai/Coda',
+    '',
+    '📦 三种文件，别装错地方',
+    '· .codaplugin —— 平台插件：Coda 设置 › 插件 › 导入',
+    '· .js —— 音源文件：Coda 设置 › 自定义源管理 › 导入',
+    '· .dylib / .deb —— 第三方插件（不是必需的）：用签名软件注入，跟 Coda 设置无关',
+    '',
+    '🔗 插件源（插件和音源都在这一条源里）',
+    'raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json',
+    '粘进「自定义源管理」就能订阅',
+    '',
+    '以后在群里发「插件源」三个字，我只会回你一个人，不打扰别人。',
+    '这条消息只有你能看到，不用回复。',
+  ].join('\n');
+}
+
+/** 有人进群：只给他本人发，群里不留痕；顺便私聊告诉你一声 */
+async function handleChatMember(change, env) {
+  const chat = change.chat || {};
+  const member = change.new_chat_member || {};
+  const user = member.user || {};
+  const before = (change.old_chat_member || {}).status || '';
+  const after = member.status || '';
+  if (!user.id || user.is_bot) return;
+  if (after !== 'member' || (before !== 'left' && before !== 'kicked')) return;
+
+  const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText());
+  if (!delivered) {
+    // 客户端太旧或群里不支持，退一步私聊（对方没点过机器人就发不出去，也不吵人）
+    await sendMessage(env, String(user.id), welcomeText());
+  }
+
+  const admin = env.ADMIN_CHAT_ID;
+  if (!admin) return;
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || String(user.id);
+  const inviter = (change.from || {}).first_name || '（不认识的人）';
+  const lines = [
+    `👤 新人 ${name} 进群`,
+    `欢迎卡：${delivered ? '已私发给他本人' : 'ephemeral 不支持，改成私聊（多半也没发出去）'}`,
+    `邀请人：${inviter}`,
+  ];
+  await sendMessage(env, String(admin), lines.join('\n'));
 }
 
 // ---------------- 群里的投稿 ----------------

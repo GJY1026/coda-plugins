@@ -532,7 +532,7 @@ def main():
 
     state = load_state()
     updates = api("getUpdates", offset=state["offset"], timeout=0, limit=100,
-                  allowed_updates=json.dumps(["message", "channel_post"]))
+                  allowed_updates=json.dumps(["message", "channel_post", "chat_member"]))
     if not updates:
         print("没有新消息")
         save_state(state)
