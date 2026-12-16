@@ -252,7 +252,7 @@ async function handlePrivate(message, env) {
   if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
     await sendMessage(env, chatId, PANEL_ADMIN, true, null, ADMIN_KEYBOARD);
   } else if (command === '/diag' || command === '/自检' || command === '自检') {
-    await sendMessage(env, chatId, await diagText(env), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await diagText(env), false, null, DIAG_KEYBOARD);
   } else if (command === '/status') {
     await sendMessage(env, chatId, await statusText(env), false, null, ADMIN_KEYBOARD);
   } else if (command === '/plugins' || command === '/list' || command === '清单') {
@@ -335,7 +335,16 @@ async function diagText(env) {
     const info = hook.value.result || {};
     const urlOk = (info.url || '').includes('workers.dev');
     lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂（只能靠 GitHub 每 5 分钟轮询）'}`);
-    lines.push(`　待处理更新：${info.pending_update_count || 0} 条${info.last_error_message ? ` · 最近报错：${info.last_error_message}` : ''}`);
+    const pending = info.pending_update_count || 0;
+    lines.push(`　待处理更新：${pending} 条`);
+    if (info.last_error_message) {
+      const mins = info.last_error_date ? Math.round((Date.now() / 1000 - info.last_error_date) / 60) : null;
+      const fresh = mins !== null && mins <= 10;
+      lines.push(`　${fresh ? '⚠️' : 'ℹ️'} 最近一次投递失败：${info.last_error_message}${mins !== null ? `（${mins} 分钟前${fresh ? '，还在发生' : '，是历史残留'}）` : ''}`);
+    } else {
+      lines.push('　✅ 近期没有投递失败');
+    }
+    if (pending > 0) lines.push('　⚠️ 有积压：如果这个数字一直不降，点下面「🔧 重置 webhook」');
   } else {
     lines.push(`❌ 读不到 webhook 状态 ${hook.ms}ms`);
   }
@@ -390,6 +399,49 @@ async function diagText(env) {
   lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
 
   lines.push('', `总耗时 ${Date.now() - t0}ms`);
+  return lines.join('\n');
+}
+
+const DIAG_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: '🔄 再检一次', callback_data: 'a:diag' }],
+    [{ text: '🔧 重置 webhook', callback_data: 'a:fixhook' }],
+    [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
+  ],
+};
+
+/** webhook 卡住（连接被重置、更新一直不消化）时一键重挂：先删再挂，积压不动 */
+async function resetWebhook(env) {
+  const tgGet = async (method, payload) => {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    return response.json().catch(() => ({}));
+  };
+
+  const before = await tgGet('getWebhookInfo');
+  const url = before && before.result && before.result.url;
+  if (!url) return '⚠️ 现在没有挂 webhook，没什么可重置的。发「菜单」我再看看。';
+
+  const del = await tgGet('deleteWebhook', { drop_pending_updates: false });
+  const set = await tgGet('setWebhook', {
+    url,
+    secret_token: env.WEBHOOK_SECRET || undefined,
+    allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member'],
+  });
+  const after = await tgGet('getWebhookInfo');
+  const info = (after && after.result) || {};
+  const lines = [
+    '🔧 webhook 已重挂',
+    '',
+    `删除旧钩子：${del.ok ? '成功' : `失败（${del.description || '未知'}）`}`,
+    `挂新钩子：${set.ok ? '成功' : `失败（${set.description || '未知'}）`}`,
+    `当前地址：${info.url ? '正常' : '空的'} · 待处理 ${info.pending_update_count || 0} 条`,
+  ];
+  if (info.last_error_message) lines.push(`仍有报错：${info.last_error_message}`);
+  else lines.push('当前没有报错记录。');
   return lines.join('\n');
 }
 
@@ -883,7 +935,16 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
-    else if (action === 'diag') body = await diagText(env);
+    else if (action === 'diag') {
+      await sendMessage(env, adminChat, await diagText(env), false, null, DIAG_KEYBOARD);
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'fixhook') {
+      await sendMessage(env, adminChat, await resetWebhook(env), false, null, DIAG_KEYBOARD);
+      await answerCallback(env, cq.id, '重挂完了');
+      return;
+    }
     else if (action === 'joins') body = await joinsText(env);
     else if (action === 'donate') {
       const sent = await sendDonate(env, adminChat);
