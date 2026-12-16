@@ -4,15 +4,6 @@
  * 干两件事：
  *   1. 私聊里的指令（/status /plugins /log /menu）当场回，延迟 1 秒级；
  *   2. 群里的投稿不在这里处理，直接转发给 GitHub，由 Actions 跑收件脚本（几秒后开始）。
- *
- * 需要的环境变量（Worker Secrets）：
- *   TG_BOT_TOKEN      机器人 token
- *   ADMIN_CHAT_ID     只回这个私聊会话
- *   WEBHOOK_SECRET    和 setWebhook 时传的 secret_token 一致，防止别人乱打
- *   GITHUB_TOKEN      有 repo 权限的 PAT，用来触发 repository_dispatch
- *   REPO              默认 GJY1026/coda-plugins
- *
- * 说明：Worker 里不存插件数据，/status 之类现读 GitHub 上的公开 JSON（带 60 秒缓存）。
  */
 
 const REPO_RAW = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main';
@@ -57,8 +48,8 @@ export default {
     try {
       if ((message.chat || {}).type === 'private') {
         await handlePrivate(message, env);
-      } else if (isSourceAsk(message.text)) {
-        await handleGroupSourceAsk(message, env);
+      } else if (groupCommand(message.text)) {
+        await handleGroupCommand(message, env);
       } else if (looksLikeSubmission(message)) {
         await forwardToGitHub(update, env);
       }
@@ -176,28 +167,42 @@ async function logText() {
   return lines.join('\n');
 }
 
-// ---------------- 群里有人要插件源 ----------------
+// ---------------- 群里的命令（插件源 / start） ----------------
 
 const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
+const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单'];
 
-function isSourceAsk(text) {
+function groupCommand(text) {
   const value = String(text || '').trim();
-  return !!value && SOURCE_WORDS.includes(value);
+  if (!value) return null;
+  if (SOURCE_WORDS.includes(value)) return 'source';
+  // "/start@GuoXiaoYangCodaBot" 这种带 @ 的也认
+  const head = value.split(/[\s@]+/)[0].toLowerCase();
+  if (START_WORDS.includes(head)) return 'menu';
+  return null;
 }
 
 /**
- * 群里发「插件源」：优先私发给他。
- * Telegram 不允许机器人主动私聊没跟它说过话的人，这种情况回他一条让先点机器人 /start。
- * 同一个人一天只提示一次，不刷屏。
+ * 群里有人发「插件源」或点了 /start：
+ *   1. 先私发内容给他；
+ *   2. 私发成功就把群里那条命令消息删掉（机器人已是管理员，有删除权限）；
+ *   3. 私发失败（对方从没私聊过机器人）就回一条提示让他先 /start，每人每天一次。
  */
-async function handleGroupSourceAsk(message, env) {
+async function handleGroupCommand(message, env) {
   const chat = message.chat || {};
   const from = message.from || {};
   const userId = from.id;
   if (!userId) return;
 
-  const sent = await sendMessage(env, String(userId), await sourceText());
-  if (sent) return; // 私发成功，群里保持安静
+  const kind = groupCommand(message.text);
+  const body = kind === 'source' ? await sourceText() : MENU_TEXT;
+  const sent = await sendMessage(env, String(userId), body);
+
+  if (sent) {
+    // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
+    await deleteMessage(env, chat.id, message.message_id);
+    return;
+  }
 
   const key = `source-hint:${chat.id}:${userId}`;
   if (await cached(key)) return;
@@ -207,10 +212,25 @@ async function handleGroupSourceAsk(message, env) {
   await sendMessage(
     env,
     chat.id,
-    `${who} 插件源信息我私发不过去 —— 先点我头像发一句 /start，之后发「插件源」我就能私发给你。`,
+    `${who} 私发发不过去 —— 先点我头像发一句 /start，之后在这儿发「插件源」我就能私聊发给你。`,
     false,
     message.message_id,
   );
+}
+
+/** 删掉群里的一条消息（需要机器人是管理员且有删除消息权限） */
+async function deleteMessage(env, chatId, messageId) {
+  if (!chatId || !messageId) return false;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/deleteMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+  });
+  if (!response.ok) {
+    console.error('deleteMessage 失败', response.status, await response.text());
+    return false;
+  }
+  return true;
 }
 
 // ---------------- 群里的投稿 ----------------
