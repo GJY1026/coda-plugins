@@ -1,5 +1,5 @@
 {
-  "name": "锅小洋的coda插件源",
+  "name": "Coda 插件源（自动同步Coda Music群内插件更新）",
   "plugins": [
     {
       "id": "applemusic",
