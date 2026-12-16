@@ -278,7 +278,11 @@ const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', 
 
 /** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
-  const value = String(text || '').trim();
+  // 先把开头点名的 @机器人 去掉：「@Bot /help」和「/help」一样对待
+  const value = String(text || '')
+    .trim()
+    .replace(new RegExp(`^@${BOT_USERNAME}[,\\s]+`, 'i'), '')
+    .trim();
   if (!value) return null;
   if (SOURCE_WORDS.includes(value)) return 'source';
   if (LIST_WORDS.includes(value)) return 'plugins';
@@ -432,9 +436,19 @@ function matchSourceAsk(message) {
   const text = raw.toLowerCase();
   if (!SOURCE_NOUNS.some((w) => text.includes(w))) return null;
   if (NEGATIVE_WORDS.some((w) => text.includes(w))) return null;
-  // 明确在跟某个人说话（@别人 / 引用）就别插话；@ 机器人自己不算
+  // 明确在跟某个人说话（@别人 / 引用）就别插话；@ 机器人自己不算，那是直接点名问它
   const entities = message.entities || message.caption_entities || [];
-  if (entities.some((e) => e.type === 'mention' || e.type === 'text_mention')) return null;
+  const foreignMention = entities
+    .filter((e) => e.type === 'mention' || e.type === 'text_mention')
+    .some((e) => {
+      if (e.type === 'text_mention') {
+        const name = String(((e.user || {}).username) || '').toLowerCase();
+        return name !== BOT_USERNAME;
+      }
+      const slice = raw.slice(e.offset, e.offset + e.length).toLowerCase();
+      return slice !== `@${BOT_USERNAME}`;
+    });
+  if (foreignMention) return null;
   if (text.split(`@${BOT_USERNAME}`).join('').includes('@')) return null;
   const len = [...raw].length;
   if (len > 60) return null;
