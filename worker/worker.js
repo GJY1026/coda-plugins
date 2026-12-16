@@ -629,6 +629,47 @@ function feedKeyboard() {
   };
 }
 
+/** 人名的统一写法：名字 + @username */
+function personName(user) {
+  const u = user || {};
+  const real = [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
+  const handle = u.username ? `@${u.username}` : '';
+  if (real && handle) return `${real}（${handle}）`;
+  if (real) return real;
+  if (handle) return handle;
+  return u.id ? `id ${u.id}` : '匿名';
+}
+
+/**
+ * 记一条「投稿事件」：谁、在哪个群/频道、什么时候、传了什么文件。
+ * 结果（更新了哪个版本）由 recordFeedRun 按时间配到这一条上。
+ */
+async function recordSubmission(env, message) {
+  if (!env.STATS) return;
+  const chat = message.chat || {};
+  const from = message.from || message.sender_chat || {};
+  const doc = message.document || {};
+  const at = Number(message.date || Math.floor(Date.now() / 1000));
+  const day = dayKeyOf(at);
+  const key = `feed:${day}`;
+  let feed = {};
+  try { feed = JSON.parse((await env.STATS.get(key)) || '{}') || {}; } catch { /* 坏了重建 */ }
+  const subs = Array.isArray(feed.subs) ? feed.subs : [];
+  subs.push({
+    at,
+    name: personName(from),
+    uid: from.id || 0,
+    where: chat.title || (chat.type === 'private' ? '私聊' : chat.username || String(chat.id || '')),
+    files: doc.file_name ? [doc.file_name] : [],
+    caption: String(message.caption || '').replace(/\s+/g, ' ').slice(0, 60),
+  });
+  try {
+    await env.STATS.put(key, JSON.stringify({ ...feed, subs: subs.slice(-80) }), { expirationTtl: 60 * 60 * 24 * 35 });
+  } catch (error) {
+    console.error('写投稿事件失败', error && error.message);
+  }
+}
+
 /** 北京时间自然日，YYYY-MM-DD */
 function dayKeyOf(seconds) {
   const date = new Date(Number(seconds) * 1000 + 8 * 3600 * 1000);
@@ -690,28 +731,83 @@ async function feedText(env, arg) {
     .filter((run) => run && run.at)
     .sort((a, b) => b.at - a.at);
 
-  if (!runs.length) {
+  // 投稿事件聚批次：同一个人、同一个群、间隔 3 分钟内的多条消息算一次投稿（一次拖 11 个包就是 11 条消息）
+  const subs = (Array.isArray(feed.subs) ? feed.subs : []).slice().sort((a, b) => a.at - b.at);
+  const batches = [];
+  for (const sub of subs) {
+    const last = batches[batches.length - 1];
+    if (last && last.name === sub.name && last.where === sub.where && sub.at - last.end <= 180) {
+      last.end = sub.at;
+      last.files.push(...(sub.files || []));
+      if (!last.caption && sub.caption) last.caption = sub.caption;
+    } else {
+      batches.push({
+        at: sub.at, end: sub.at, name: sub.name, where: sub.where,
+        files: [...(sub.files || [])], caption: sub.caption || '', used: false,
+      });
+    }
+  }
+
+  if (!runs.length && !batches.length) {
     return [`📥 ${day} 没有投稿记录。\n\n（记录从今天开始按天存，只留 35 天；想看某天发「投稿 12-15」）`];
   }
 
   const all = runs.flatMap((run) => (run.results || []));
   const count = (action) => all.filter(([a]) => a === action).length;
-  const lines = [`📥 ${day} · ${runs.length} 轮投稿 · ${all.length} 个包`];
+  const lines = [
+    `📥 ${day} · ${batches.length} 次投稿 · ${runs.length} 轮处理 · ${all.length} 个包`,
+  ];
   const parts = ['更新', '新增', '失败', '拒绝', '跳过', '最新']
     .map((a) => [a, count(a)])
-    .filter(([a, n]) => n > 0)
+    .filter(([, n]) => n > 0)
     .map(([a, n]) => `${ICON[a] || '•'} ${a} ${n}`);
   if (parts.length) lines.push(parts.join(' · '));
 
-  for (const run of runs) {
+  // 每轮处理配最近的、还没配过的投稿批次（10 分钟内）
+  const ordered = runs.slice().sort((a, b) => a.at - b.at);
+  const pairs = [];
+  for (const run of ordered) {
+    let best = null;
+    for (const batch of batches) {
+      if (batch.used) continue;
+      if (batch.at > run.at + 60) continue;
+      if (run.at - batch.end > 900) continue;
+      if (!best || Math.abs(run.at - batch.end) < Math.abs(run.at - best.end)) best = batch;
+    }
+    if (best) best.used = true;
+    pairs.push({ run, batch: best });
+  }
+  for (const batch of batches) {
+    if (!batch.used) pairs.push({ run: null, batch });
+  }
+
+  const filesText = (files) => {
+    const unique = [...new Set(files.filter(Boolean))];
+    if (!unique.length) return '一条消息';
+    if (unique.length <= 2) return unique.join('、');
+    return `${unique.length} 个文件`;
+  };
+
+  for (const { run, batch } of pairs) {
+    const when = shortTime(run ? run.at : batch.at);
+    const who = batch
+      ? `${batch.name}在「${batch.where}」投稿 ${filesText(batch.files)}`
+      : `${run.kind === 'sync' ? '定时巡检' : '收到投稿'}`;
+    lines.push('', `${when} ${who}`);
+
+    if (!run) {
+      lines.push('  ⏳ 还在处理，出结果我再更新到这条');
+      continue;
+    }
     const items = (run.results || []).map(([a, d]) => [a, prettyDetail(d, names)]);
     const moved = items.filter(([a]) => ['更新', '新增', '失败', '拒绝', '日志'].includes(a));
-    const skips = items.length - moved.length;
-    const head = `${shortTime(run.at)} ${run.kind === 'sync' ? '巡检' : '投稿'} · ${items.length} 条`;
-    const tail = moved.length
-      ? moved.map(([a, d]) => `${ICON[a] || '•'} ${d}`).join('\n')
-      : (skips ? '全部同版本，没动' : '空');
-    lines.push('', head, tail);
+    if (moved.length) {
+      for (const [a, d] of moved) lines.push(`  ${ICON[a] || '•'} ${d}`);
+      const skipped = items.length - moved.length;
+      if (skipped) lines.push(`  ⏭ 另外 ${skipped} 个同版本，没动`);
+    } else {
+      lines.push(items.length ? `  ⏭ ${items.length} 个全部同版本，没动` : '  （这一轮没有包）');
+    }
   }
   return [splitText(lines.join('\n')).join('\n')];
 }
@@ -1433,6 +1529,10 @@ async function forwardToGitHub(update, env) {
     },
     body: JSON.stringify({ event_type: 'tg_update', client_payload: { update } }),
   });
+  if (response.ok) {
+    const origin = update.message || update.channel_post || {};
+    await recordSubmission(env, origin);
+  }
   if (!response.ok) {
     console.error('dispatch 失败', response.status, await response.text());
     // 转发失败 = 这条投稿进不了库，必须让管理员知道（6 小时内只提醒一次，别刷屏）
