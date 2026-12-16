@@ -160,64 +160,88 @@ export default {
       });
     }
 
-    let update;
+    // 关键：先立刻回 200，把活丢给 waitUntil。
+    // 以前是「处理完才回 200」，只要有一次处理卡住（比如转发 GitHub 慢），
+    // Telegram 就一直重投这条、后面的消息全被堵在队里 —— 表现出来就是「机器人不说话了」。
+    let update = null;
     try {
-      update = await request.json();
+      update = await request.clone().json();
     } catch {
       return new Response('bad request', { status: 400 });
     }
-
-    if (update.chat_member) {
+    // 记一笔「最近收到更新」，方便事后判断是没收到还是没处理
+    ctx.waitUntil((async () => {
       try {
-        await handleChatMember(update.chat_member, env);
-      } catch (error) {
-        console.error('处理进群事件失败', error && error.stack ? error.stack : error);
-      }
-      return new Response('ok');
-    }
-
-    if (update.callback_query) {
-      try {
-        await handleCallback(update.callback_query, env);
-      } catch (error) {
-        console.error('处理按钮失败', error && error.stack ? error.stack : error);
-      }
-      return new Response('ok');
-    }
-
-    const message = update.message || update.channel_post || update.edited_message;
-    if (!message) return new Response('ok');
-
-    try {
-      if ((message.chat || {}).type === 'private') {
-        await handlePrivate(message, env);
-      } else if (groupCommand(message.text)) {
-        await handleGroupCommand(message, env, ctx);
-      } else if (looksLikeSubmission(message)) {
-        await forwardToGitHub(update, env);
-      } else {
-        const decision = await decideAsk(message, env);
-        if (decision.rule) {
-          // 统计写进 KV，只有管理员私聊能看，不会出现在群里，也不进公开仓库
-          ctx.waitUntil(logAsk(env, message, decision));
-          if (decision.final) await answerSourceAsk(message, env, decision.final);
-        }
-      }
-    } catch (error) {
+        const kind = update.callback_query ? 'callback'
+          : update.chat_member ? 'chat_member'
+            : update.message ? 'message' : 'other';
+        await env.STATS.put('meta:last_update', JSON.stringify({
+          at: Math.floor(Date.now() / 1000), kind,
+          chat: (update.message && update.message.chat && update.message.chat.id) || null,
+        }), { expirationTtl: 60 * 60 * 24 });
+      } catch { /* 记不住不影响回复 */ }
+    })());
+    ctx.waitUntil(route(update, env, ctx).catch((error) => {
       console.error('处理失败', error && error.stack ? error.stack : error);
-    }
+    }));
     return new Response('ok');
   },
 
-  // 定时任务只干一件事：把机器人的名字和头像改成 Coda 自己的，改完就再不动了
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      // 留个心跳，出问题时能看出定时到底有没有跑
-      try { await env.STATS.put('meta:cron_tick', String(Date.now())); } catch (e) { console.log('tick 写失败', e && e.message); }
+      try { await env.STATS.put('meta:cron_tick', String(Date.now())); } catch { /* 忽略 */ }
       await applyBranding(env);
+      await rescueWebhook(env);
+      await reportHeal(env);
     })());
   },
 };
+
+/** 真正干活的地方：分发各类更新（已经回 200 了，这里慢慢来） */
+async function route(update, env, ctx) {
+  if (!update || typeof update !== 'object') return;
+
+  if (update.chat_member) {
+    try {
+      await handleChatMember(update.chat_member, env);
+    } catch (error) {
+      console.error('处理进群事件失败', error && error.stack ? error.stack : error);
+    }
+    return;
+  }
+
+  if (update.callback_query) {
+    try {
+      await handleCallback(update.callback_query, env);
+    } catch (error) {
+      console.error('处理按钮失败', error && error.stack ? error.stack : error);
+    }
+    return;
+  }
+
+  const message = update.message || update.channel_post || update.edited_message;
+  if (!message) return;
+
+  try {
+    if ((message.chat || {}).type === 'private') {
+      await handlePrivate(message, env);
+    } else if (groupCommand(message.text)) {
+      await handleGroupCommand(message, env, ctx);
+    } else if (looksLikeSubmission(message)) {
+      await forwardToGitHub(update, env);
+    } else {
+      const decision = await decideAsk(message, env);
+      if (decision.rule) {
+        // 统计写进 KV，只有管理员私聊能看，不会出现在群里，也不进公开仓库
+        ctx.waitUntil(logAsk(env, message, decision));
+        if (decision.final) await answerSourceAsk(message, env, decision.final);
+      }
+    }
+  } catch (error) {
+    console.error('处理失败', error && error.stack ? error.stack : error);
+  }
+}
+
 
 // ---------------- 私聊 ----------------
 
@@ -334,7 +358,7 @@ async function diagText(env) {
   if (hook.value && hook.value.ok) {
     const info = hook.value.result || {};
     const urlOk = (info.url || '').includes('workers.dev');
-    lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂（只能靠 GitHub 每 5 分钟轮询）'}`);
+    lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂（值守会在一分钟内自动补挂）'}`);
     const pending = info.pending_update_count || 0;
     lines.push(`　待处理更新：${pending} 条`);
     if (info.last_error_message) {
@@ -344,7 +368,16 @@ async function diagText(env) {
     } else {
       lines.push('　✅ 近期没有投递失败');
     }
-    if (pending > 0) lines.push('　⚠️ 有积压：如果这个数字一直不降，点下面「🔧 重置 webhook」');
+    if (pending > 0) lines.push('　⚠️ 有积压：值守会自己处理，等一分钟再点「🔍 再检一次」看数字降没降');
+    try {
+      const lastRaw = await env.STATS.get('meta:last_update');
+      if (lastRaw) {
+        const last = JSON.parse(lastRaw);
+        const ago = Math.max(0, Math.round(Date.now() / 1000 - last.at));
+        const when = ago < 90 ? `${ago} 秒前` : `${Math.round(ago / 60)} 分钟前`;
+        lines.push(`　最近收到消息：${when}（${last.kind === 'message' ? '消息' : last.kind === 'callback' ? '按钮' : last.kind}）`);
+      }
+    } catch { /* 读不到就不显示 */ }
   } else {
     lines.push(`❌ 读不到 webhook 状态 ${hook.ms}ms`);
   }
@@ -413,7 +446,7 @@ const DIAG_KEYBOARD = {
 
 /** webhook 卡住（连接被重置、更新一直不消化）时一键重挂：先删再挂，积压不动 */
 async function resetWebhook(env, dropPending = false) {
-  const tgGet = async (method, payload) => {
+  const tg = async (method, payload) => {
     const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -422,26 +455,38 @@ async function resetWebhook(env, dropPending = false) {
     return response.json().catch(() => ({}));
   };
 
-  const before = await tgGet('getWebhookInfo');
-  const url = before && before.result && before.result.url;
-  if (!url) return '⚠️ 现在没有挂 webhook，没什么可重置的。发「菜单」我再看看。';
+  const before = await tg('getWebhookInfo');
+  const url = (before && before.result && before.result.url) || 'https://coda-plugins-bot.2849846457.workers.dev/';
 
-  const del = await tgGet('deleteWebhook', { drop_pending_updates: Boolean(dropPending) });
-  const set = await tgGet('setWebhook', {
+  // 一条命令搞定：setWebhook 自带 drop_pending_updates，
+  // 不再先 delete 再 set —— 中间那一步失败就会把机器人弄成「地址空、彻底聋」。
+  const set = await tg('setWebhook', {
     url,
     secret_token: env.WEBHOOK_SECRET || undefined,
     allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member'],
+    drop_pending_updates: Boolean(dropPending),
   });
-  const after = await tgGet('getWebhookInfo');
-  const info = (after && after.result) || {};
+
+  let after = await tg('getWebhookInfo');
+  let info = (after && after.result) || {};
+  if (!info.url) {
+    // 万一没挂上，立刻再补一次，避免留一个空钩子
+    await tg('setWebhook', {
+      url,
+      secret_token: env.WEBHOOK_SECRET || undefined,
+      allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member'],
+    });
+    after = await tg('getWebhookInfo');
+    info = (after && after.result) || {};
+  }
+
   const lines = [
-    dropPending ? '🔧 webhook 已重挂，并清空了积压' : '🔧 webhook 已重挂',
+    dropPending ? '🔧 钩子已重挂，并清空了积压' : '🔧 钩子已重挂',
     '',
-    `删除旧钩子：${del.ok ? '成功' : `失败（${del.description || '未知'}）`}`,
     `挂新钩子：${set.ok ? '成功' : `失败（${set.description || '未知'}）`}`,
-    `当前地址：${info.url ? '正常' : '空的'} · 待处理 ${info.pending_update_count || 0} 条`,
+    `当前地址：${info.url ? '正常' : '空的（值守会自动补挂）'} · 待处理 ${info.pending_update_count || 0} 条`,
   ];
-  if (info.last_error_message) lines.push(`仍有报错：${info.last_error_message}`);
+  if (info.last_error_message) lines.push(`最近的报错：${info.last_error_message}`);
   else lines.push('当前没有报错记录。');
   return lines.join('\n');
 }
@@ -1562,7 +1607,95 @@ async function applyBranding(env) {
   return result;
 }
 
-/** 把内嵌的 base64 变成字节 */
+/** 值守：每分钟看一眼钩子状态，卡住就自己重挂并把结果写进 KV（可用诊断看到真相） */
+async function rescueWebhook(env) {
+  if (!env.STATS || !env.TG_BOT_TOKEN) return;
+  const tg = async (method, payload) => {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    return response.json().catch(() => ({}));
+  };
+
+  const diag = { at: Math.floor(Date.now() / 1000), action: 'none' };
+  try {
+    const me = await tg('getMe');
+    diag.me = me && me.ok ? (me.result && me.result.username) : `fail:${(me && me.description) || 'no-token'}`;
+
+    const info = await tg('getWebhookInfo');
+    const r = (info && info.result) || {};
+    diag.hookOk = Boolean(info && info.ok);
+    diag.url = r.url || '';
+    diag.pending = r.pending_update_count || 0;
+    diag.lastErrorAt = r.last_error_date || 0;
+    diag.lastError = r.last_error_message || '';
+
+    const expect = 'https://coda-plugins-bot.2849846457.workers.dev/';
+    const now = Math.floor(Date.now() / 1000);
+    const errFresh = diag.lastErrorAt > 0 && now - diag.lastErrorAt < 15 * 60;
+    // 上次看到的积压数：连续两次都堵着没动，说明真的卡死了
+    let prevPending = 0;
+    try { prevPending = Number((await env.STATS.get('meta:hook_prev')) || 0) || 0; } catch { /* 读不到当 0 */ }
+    const stalled = diag.pending >= 1 && prevPending >= 1;
+    // 什么时候该自救：地址丢了/不对，或者有积压且（刚报过错 / 连续两次没动）
+    const needHeal = !diag.url || diag.url !== expect || (diag.pending > 0 && (errFresh || stalled));
+
+    if (needHeal) {
+      const del = await tg('deleteWebhook', { drop_pending_updates: diag.pending > 0 });
+      const set = await tg('setWebhook', {
+        url: expect,
+        secret_token: env.WEBHOOK_SECRET || undefined,
+        allowed_updates: ['message', 'channel_post', 'callback_query', 'chat_member'],
+      });
+      const after = await tg('getWebhookInfo');
+      const ar = (after && after.result) || {};
+      diag.action = 'rehook';
+      diag.dropped = diag.pending > 0;
+      diag.deleteOk = Boolean(del && del.ok);
+      diag.setOk = Boolean(set && set.ok);
+      diag.pendingAfter = ar.pending_update_count || 0;
+      diag.urlAfter = ar.url || '';
+      console.log('钩子自救', JSON.stringify(diag));
+    }
+  } catch (error) {
+    diag.action = 'error';
+    diag.error = String((error && error.message) || error);
+  }
+
+  try {
+    await env.STATS.put('meta:hook_prev', String(diag.pendingAfter || 0), { expirationTtl: 60 * 60 });
+    await env.STATS.put('meta:hook_diag', JSON.stringify(diag), { expirationTtl: 60 * 60 * 24 * 3 });
+  } catch { /* 写不进就下次再写 */ }
+}
+
+/** 自己修好之后，私聊管理员报一声，别让人一直蒙在鼓里 */
+async function reportHeal(env) {
+  if (!env.STATS || !env.TG_BOT_TOKEN || !env.ADMIN_CHAT_ID) return;
+  const raw = await env.STATS.get('meta:hook_diag');
+  if (!raw) return;
+  let diag = {};
+  try { diag = JSON.parse(raw); } catch { return; }
+  if (diag.action !== 'rehook') return;
+  const key = `meta:heal_notice:${diag.at}`;
+  if (await env.STATS.get(key)) return;
+  const text = [
+    '🔧 机器人刚刚自己修好了',
+    '',
+    diag.url ? `发现时钩子地址不对：${diag.url}` : '发现时钩子地址是空的',
+    `堵着的消息：${diag.pending} 条（已清空，不会补回）`,
+    diag.urlAfter ? '钩子已重新挂上。' : '钩子没挂成功，值守会继续重试。',
+    '',
+    '现在随便发一条消息试试。',
+  ].join('\n');
+  try {
+    await sendMessage(env, env.ADMIN_CHAT_ID, text);
+    await env.STATS.put(key, '1', { expirationTtl: 6 * 60 * 60 });
+  } catch { /* 发不出去下次再发 */ }
+}
+
+/** 把内嵌的 base64 变成字节 *//** 把内嵌的 base64 变成字节 */
 function b64Bytes(b64) {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
