@@ -34,8 +34,13 @@ coda-plugins/
 │   ├── qq.codaplugin
 │   ├── spotify.codaplugin
 │   └── youtube-music.codaplugin
+├── state/                  # 记忆：收到哪条消息、哪些来源要定期跟、日志发到哪个私聊
 └── tools/
     ├── build_index.py      # 扫描插件、计算 SHA256、生成 index.json
+    ├── tg_ingest.py        # 从群里收插件、收链接
+    ├── source_sync.py      # 按来源核对并下载新版
+    ├── sync_upstream.py    # 定时巡检上游
+    ├── notify.py           # 把运行日志推到 Telegram 私聊
     └── 一键更新.command      # 双击即可完成全部更新
 ```
 
@@ -49,6 +54,18 @@ coda-plugins/
 ### 删除插件
 1. 把 `plugins/` 里对应的 `.codaplugin` 移到废纸篓。
 2. 双击 `一键更新.command`，清单会自动移除该插件。
+
+### 运行日志（手机上就能看到）
+机器人会在私聊里汇报它干了什么，不用去 GitHub 翻 Actions 日志：
+
+- **收到新插件**：谁发的、哪个插件、从哪个版本升到哪个版本；
+- **上游巡检**：发现新版并换包时会说；每天早上一轮「一切正常」的日报；
+- **出问题**：任何一步失败都会推一条「运行失败」，附上已完成的进度。
+
+绑定方式：私聊机器人 `@GuoXiaoYangCodaBot` 发一句 `/start`（或在聊天里点 `/start` 按钮）。
+它会在下一次收件时记住这个会话，并存进 `state/notify.json`，只认第一个绑定的会话。
+
+> 没有新动静的轮次不会发消息——平均每天 1～3 条，不会刷屏。
 
 ### 第三方插件自动跟随上游
 YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版，设备就会自己提示更新。
