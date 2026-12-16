@@ -34,13 +34,45 @@ const PANEL_KEYBOARD = {
   ],
 };
 
+// 群友能看到的每一张卡都在这里登记：群命令、按钮回调、管理员预览共用同一份定义
+const GROUP_CARDS = [
+  { kind: 'menu', label: '🗂 群友面板', build: async () => HELP_GROUP },
+  { kind: 'source', label: '🔗 插件源', build: async () => sourceText() },
+  { kind: 'plugins', label: '🎵 插件清单', build: async () => pluginsText() },
+  { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
+  { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
+];
+
+// 群 id 兜底：环境变量 → KV 里记的 → 写死的这个群
+const GROUP_CHAT_FALLBACK = '-1005717500651';
+
+async function groupChatId(env) {
+  if (env.GROUP_CHAT_ID) return String(env.GROUP_CHAT_ID);
+  if (env.STATS) {
+    try {
+      const remembered = await env.STATS.get('meta:group');
+      if (remembered) return String(remembered);
+    } catch { /* 读不到就用兜底 */ }
+  }
+  return GROUP_CHAT_FALLBACK;
+}
+
+/** 预览键盘：卡片清单变了，按钮自己跟着变 */
+function previewKeyboard() {
+  const items = GROUP_CARDS.map((card) => ({ text: card.label, callback_data: `g:${card.kind}` }));
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
+  return { inline_keyboard: rows };
+}
+
 // 管理员私聊：四行按钮，能点就不打字
 const ADMIN_KEYBOARD = {
   inline_keyboard: [
     [{ text: '📊 状态', callback_data: 'a:status' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
     [{ text: '🔗 插件源', callback_data: 'a:source' }, { text: '📜 日志', callback_data: 'a:log' }],
     [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '🔄 立即同步', callback_data: 'a:sync' }],
-    [{ text: '👥 群友面板', callback_data: 'a:help' }, { text: '📦 文件说明', callback_data: 'a:install' }],
+    [{ text: '🧪 群友面板', callback_data: 'a:help' }, { text: '📦 文件说明', callback_data: 'a:install' }],
   ],
 };
 
@@ -450,11 +482,8 @@ async function handleGroupCommand(message, env, ctx) {
 
 /** 一个 kind 对应一张卡，群命令、按钮点击、私聊共用 */
 async function cardText(kind) {
-  if (kind === 'source') return sourceText();
-  if (kind === 'plugins') return pluginsText();
-  if (kind === 'install') return installText();
-  if (kind === 'coda') return codaText();
-  return HELP_GROUP;
+  const card = GROUP_CARDS.find((c) => c.kind === kind);
+  return card ? card.build() : HELP_GROUP;
 }
 
 // ---------------- 按钮点击 ----------------
@@ -504,13 +533,33 @@ async function handleCallback(cq, env) {
     } catch { /* 诊断失败不影响按钮 */ }
   }
 
-  // 后台按钮（a:*）和日志明细按钮（l:*）只在管理员私聊里生效
-  if (data.startsWith('a:') || data.startsWith('l:')) {
+  // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
+  if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
       await answerCallback(env, cq.id, '这个按钮只对管理员开放');
       return;
     }
     const adminChat = String((chat && chat.id) || userId);
+
+    // 群友卡预览：原样发一份进群，只有点的人看得见，等于群友视角
+    if (data.startsWith('g:')) {
+      const card = GROUP_CARDS.find((c) => c.kind === data.slice(2));
+      if (!card) {
+        await answerCallback(env, cq.id, '这张卡已经没了，回面板重开');
+        return;
+      }
+      const body = await card.build();
+      const groupId = await groupChatId(env);
+      const sent = groupId && await sendEphemeral(env, groupId, userId, body, PANEL_KEYBOARD);
+      if (sent) {
+        await answerCallback(env, cq.id, '已发到群里，只有你能看见');
+      } else {
+        await sendMessage(env, adminChat, `${body}\n\n（群里发不出去，先私发你看）`, false, null, PANEL_KEYBOARD);
+        await answerCallback(env, cq.id, '群里发不出去，已私发');
+      }
+      return;
+    }
+
     await answerCallback(env, cq.id, null);
     if (data.startsWith('l:')) {
       for (const part of await logText(env, data.slice(2))) {
@@ -526,7 +575,16 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
-    else if (action === 'help') body = HELP_GROUP;   // 群友面板：发群友看到的那张，不是后台这张
+    else if (action === 'help') {
+      await sendMessage(env, adminChat, [
+        '🧪 群友面板测试',
+        '',
+        '点任意一个，就把群友实际会看到的那张卡发进群里，只有你能看见。',
+        '以后新增卡片会自动出现在这里。',
+      ].join('\n'), false, null, previewKeyboard());
+      return;
+    }
+    else if (action === 'panel') body = PANEL_ADMIN;
     else if (action === 'log') {
       for (const part of await logText(env)) {
         await sendMessage(env, adminChat, part, false, null, LOG_KEYBOARD);
