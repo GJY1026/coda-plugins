@@ -50,6 +50,16 @@ coda-plugins/
 1. 把 `plugins/` 里对应的 `.codaplugin` 移到废纸篓。
 2. 双击 `一键更新.command`，清单会自动移除该插件。
 
+### 第三方插件自动跟随上游
+YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版，设备就会自己提示更新。
+如果希望本仓库也自动跟上：
+
+1. 在 `tools/sync_upstream.py` 顶部的 `UPSTREAMS` 里加一行（包文件名 → 上游 `update.json` 地址）。
+2. 其余交给 `.github/workflows/sync-upstream.yml`：每 6 小时检查一次，有新版本就下载、
+   校验 SHA256、覆盖 `plugins/` 下的包、重建 `index.json` 并提交推送（也可在 Actions 页手动触发）。
+
+> 同步只接受上游 `update.json` 里声明的版本与哈希，哈希对不上或包结构不完整会直接跳过，不会写入半成品。
+
 > 手机端重新进入插件源即可看到最新内容；GitHub 直链推送后刷新即最新，jsdelivr 镜像由工作流自动清缓存同步。
 
 ## 工作原理

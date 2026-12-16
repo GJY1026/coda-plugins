@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+上游插件自动同步
+
+作用：对少数「插件自带 updateURL 自更新」的第三方插件，定期检查上游是否有新版，
+      有则下载、校验 SHA256、覆盖 plugins/ 下的包文件，再由 build_index.py 重建清单。
+
+用法：
+    python3 tools/sync_upstream.py          # 检查并同步
+    python3 tools/sync_upstream.py --check  # 只检查，不写文件（退出码 0 始终表示成功）
+
+约定：每个插件只需在 UPSTREAMS 里加一行。上游给的是它自己的 update.json，
+      形如 {"version": "1.2.9", "url": "...codaplugin", "sha256": "..."}。
+"""
+import hashlib
+import json
+import os
+import sys
+import urllib.request
+import zipfile
+
+# ============ 可按需增删的上游表 ============
+# 键：本仓库 plugins/ 下的文件名；值：上游 update.json 地址
+UPSTREAMS = {
+    "youtube-music.codaplugin": "https://raw.githubusercontent.com/FeoEarth/Codaplugin_YTMusic/main/update.json",
+}
+# ==========================================
+
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(TOOLS_DIR)
+PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
+
+TIMEOUT = 60
+
+
+def version_tuple(text):
+    """'1.2.10' -> (1, 2, 10)；非数字段按 0 处理，长度不足补 0。"""
+    parts = []
+    for chunk in str(text).strip().split("."):
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def local_version(path):
+    """读包内 plugin.json 的 version；文件不存在或损坏返回 None。"""
+    if not os.path.exists(path):
+        return None
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            if "plugin.json" not in archive.namelist():
+                return None
+            return json.loads(archive.read("plugin.json").decode("utf-8")).get("version")
+    except (zipfile.BadZipFile, ValueError, KeyError):
+        return None
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "coda-plugins-sync"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+def sha256_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def main():
+    check_only = "--check" in sys.argv
+    changed = []
+    failed = False
+
+    for filename, update_url in UPSTREAMS.items():
+        target = os.path.join(PLUGINS_DIR, filename)
+        installed = local_version(target)
+        try:
+            offer = json.loads(fetch(update_url).decode("utf-8"))
+        except Exception as error:  # 网络或格式问题不影响其它插件
+            print(f"[跳过] {filename}：读取上游 update.json 失败（{error}）")
+            failed = True
+            continue
+
+        offered = offer.get("version")
+        package_url = offer.get("url")
+        expected = offer.get("sha256")
+        if not offered or not package_url:
+            print(f"[跳过] {filename}：上游 update.json 缺少 version/url")
+            failed = True
+            continue
+
+        if installed and version_tuple(offered) <= version_tuple(installed):
+            print(f"[最新] {filename}：本地 {installed}，上游 {offered}")
+            continue
+
+        try:
+            data = fetch(package_url)
+        except Exception as error:
+            print(f"[失败] {filename}：下载 {offered} 失败（{error}）")
+            failed = True
+            continue
+
+        digest = sha256_of(data)
+        if expected and digest != expected:
+            print(f"[拒绝] {filename}：{offered} 的 SHA256 与上游声明不符（得到 {digest}）")
+            failed = True
+            continue
+
+        # 落盘前先确认这确实是一个含 plugin.json 的插件包，避免写入半个文件
+        temp_path = target + ".download"
+        with open(temp_path, "wb") as handle:
+            handle.write(data)
+        if not local_version(temp_path):
+            os.remove(temp_path)
+            print(f"[拒绝] {filename}：{offered} 不是有效的插件包")
+            failed = True
+            continue
+
+        print(f"[更新] {filename}：{installed or '未安装'} -> {offered}（{len(data)} B，sha256 {digest[:12]}…）")
+        if check_only:
+            os.remove(temp_path)
+        else:
+            os.replace(temp_path, target)
+        changed.append(filename)
+
+    if changed and not check_only:
+        print("[提示] 请运行 python3 tools/build_index.py 重建 index.json")
+    if failed:
+        print("[注意] 有上游未处理成功，见上方日志")
+    print(f"完成：{len(changed)} 个插件待更新")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
