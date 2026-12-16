@@ -60,6 +60,36 @@ def package_url(file_name):
     return f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{BRANCH}/{encoded}"
 
 
+RAW_BASE = f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{BRANCH}/"
+
+
+def update_feed_path(meta):
+    """插件把 updateURL 指向本仓库时，顺带维护那份更新描述文件。
+
+    这样插件自己就能在 App 里提示更新（宿主会读 updateURL 的
+    {version, url, sha256}），而且版本号永远和实际包一致，不用手动改。
+    指向外部仓库的 updateURL 一律不动。
+    """
+    address = meta.get("updateURL")
+    if not isinstance(address, str) or not address.startswith(RAW_BASE):
+        return None
+    rel = address[len(RAW_BASE):].split("?")[0].split("#")[0].strip("/")
+    parts = rel.split("/")
+    if not rel.endswith(".json") or any(part in ("", "..") for part in parts):
+        return None
+    return rel
+
+
+def write_update_feed(rel_path, entry):
+    path = os.path.join(ROOT_DIR, *rel_path.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    feed = {"version": entry["version"], "url": entry["url"], "sha256": entry["sha256"]}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(feed, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print(f"[更新源] {entry['name']}（{entry['id']}）{entry['version']} -> {rel_path}")
+
+
 def main():
     if not os.path.isdir(PLUGINS_DIR):
         print(f"[错误] 找不到插件目录：{PLUGINS_DIR}")
@@ -74,6 +104,7 @@ def main():
         sys.exit(1)
 
     entries = []
+    feeds = []
     for file_name in files:
         full = os.path.join(PLUGINS_DIR, file_name)
         try:
@@ -98,6 +129,9 @@ def main():
                 "tag": tag,
             }
             entries.append(entry)
+            feed_path = update_feed_path(meta)
+            if feed_path:
+                feeds.append((feed_path, entry))
             print(f"[OK] {name}（{pid}）{version} [{tag}]  <- {file_name}")
         except Exception as e:
             print(f"[失败] 处理 {file_name} 时出错：{e}")
@@ -112,6 +146,9 @@ def main():
         f.write("\n")
 
     print(f"\n已生成 {len(entries)} 个插件的索引：{INDEX_PATH}")
+
+    for rel_path, entry in feeds:
+        write_update_feed(rel_path, entry)
 
 
 if __name__ == "__main__":

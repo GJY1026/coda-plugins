@@ -70,6 +70,11 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
   不声明则默认为正式版（`stable`）。生成的清单条目带 `channel`（`stable`/`test`）
   与 `tag`（`正式版`/`测试版`）字段，正式版排在前面、测试版排在后面。
 - 插件下载地址指向 GitHub 原始文件：`https://raw.githubusercontent.com/用户名/仓库/分支/路径`。
+- **插件独立提示更新**：`plugin.json` 里的 `updateURL` 指向本仓库时（例如
+  `https://raw.githubusercontent.com/GJY1026/coda-plugins/main/updates/applemusic.json`），
+  `build_index.py` 会自动生成/更新 `updates/` 下那份 `{version, url, sha256}`，
+  与包的实际版本、哈希始终一致，不用手改。宿主读它就能在 App 里直接提示更新，
+  不依赖插件源是否刷新。
 - **两条入口同步**：GitHub 直链实时最新；jsdelivr 是镜像，带边缘缓存。推送后由
   `.github/workflows/purge-jsdelivr.yml`（GitHub Actions）自动清缓存，本地一键脚本也会顺手清一次，保证两条链接一致。
 
