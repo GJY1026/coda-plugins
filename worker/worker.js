@@ -225,7 +225,7 @@ async function handleGroupCommand(message, env, ctx) {
   const hintId = await sendMessage(
     env,
     chat.id,
-    `${who} 私发发不过去，删掉了 —— 先点我头像发一句 /start，之后在这儿发「插件源」我就能私聊发给你。`,
+    `${who} 我私发不过去 —— 先点我头像发一句 /start，回来在这儿发「插件源」就能收到。\n（这条提示 ${HINT_LINGER} 秒后自动消失）`,
     false,
     message.message_id,
   );
