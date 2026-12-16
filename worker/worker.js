@@ -482,7 +482,7 @@ async function handleGroupCommand(message, env, ctx) {
 // 群友私聊机器人时看到的开场（后台预览与真实回复共用这一句）
 const PRIVATE_HELLO = `👋 我是 Coda 插件源机器人
 
-点下面的按钮看，或回群里发「插件源」也行（我只回你一个人）。`;
+点下面的按钮看，或回群里发「插件源」也行。`;
 
 async function cardText(kind) {
   const card = GROUP_CARDS.find((c) => c.kind === kind);
