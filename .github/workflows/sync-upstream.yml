@@ -27,6 +27,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 检查并下载上游新版
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: python3 tools/sync_upstream.py
 
       - name: 重建 index.json
@@ -42,10 +46,17 @@ jobs:
 
       - name: 提交并推送
         if: steps.build.outputs.changed == 'true'
+        env:
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: |
           git config user.name "coda-plugins bot"
           git config user.email "actions@users.noreply.github.com"
-          git add index.json plugins updates state
+          if [ -n "$CF_KV_NAMESPACE" ]; then
+            git rm -r --cached state >/dev/null 2>&1 || true
+            git add index.json plugins updates
+          else
+            git add index.json plugins updates state
+          fi
           git commit -m "自动同步上游插件 $(date -u '+%Y-%m-%d %H:%M UTC')"
           for i in 1 2 3; do
             git fetch origin main
@@ -72,6 +83,9 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: python3 tools/notify.py
 
       # 偶发一次失败不吵：notify.py 自己查运行历史，连续挂到第 3 次才推
@@ -81,4 +95,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: python3 tools/notify.py --fail

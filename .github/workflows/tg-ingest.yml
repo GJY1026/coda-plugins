@@ -34,6 +34,9 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_ALLOWED_USERS: ${{ secrets.TG_ALLOWED_USERS }}
           TG_ALLOW_NEW_IDS: ${{ secrets.TG_ALLOW_NEW_IDS }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: |
           if [ -n "${{ github.event.client_payload.update.update_id }}" ]; then
             python3 tools/tg_ingest.py --payload "$GITHUB_EVENT_PATH"
@@ -42,6 +45,8 @@ jobs:
           fi
 
       - name: 重建清单并提交
+        env:
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: |
           if [ -z "$(git status --porcelain)" ]; then
             echo "没有变化，跳过"
@@ -52,7 +57,13 @@ jobs:
           fi
           git config user.name "coda-plugins bot"
           git config user.email "actions@users.noreply.github.com"
-          git add -A plugins index.json updates state
+          if [ -n "$CF_KV_NAMESPACE" ]; then
+            # state 已经存进 KV 了，别再往公开仓库里放
+            git rm -r --cached state >/dev/null 2>&1 || true
+            git add -A plugins index.json updates
+          else
+            git add -A plugins index.json updates state
+          fi
           git commit -m "从 Telegram 群同步插件 $(date -u '+%Y-%m-%d %H:%M UTC')"
           for i in 1 2 3; do
             git fetch origin main
@@ -78,6 +89,9 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: python3 tools/notify.py
 
       # 偶发一次失败不吵：notify.py 自己查运行历史，连续挂到第 3 次才推
@@ -87,4 +101,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: python3 tools/notify.py --fail
