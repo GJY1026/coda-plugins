@@ -396,6 +396,7 @@ def send_mail(subject, text):
     request = urllib.request.Request(MAIL_URL, data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("x-mail-key", token)
+    request.add_header("User-Agent", "CodaPluginsBot/1.0")  # Cloudflare 会拦 python-urllib 默认 UA（1010）
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             return response.status == 200
