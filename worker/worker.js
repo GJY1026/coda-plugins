@@ -113,14 +113,14 @@ async function handlePrivate(message, env) {
   if (['/start', '/help', '/menu', '/命令', '菜单', 'menu'].includes(command)) {
     await sendMessage(env, chatId, MENU_TEXT, true);
   } else if (command === '/status') {
-    await sendMessage(env, chatId, await statusText());
+    await sendMessage(env, chatId, await statusText(env));
   } else if (command === '/plugins' || command === '/list') {
     await sendMessage(env, chatId, await pluginsText());
   } else if (command === '/source' || command === '插件源' || command === '插件源链接'
              || (message.text || '').trim() === '插件源') {
     await sendMessage(env, chatId, await sourceText());
   } else if (command === '/log') {
-    await sendMessage(env, chatId, await logText());
+    await sendMessage(env, chatId, await logText(env));
   } else if (command === '/stats' || command === '/统计') {
     await sendMessage(env, chatId, await statsText(env));
   } else if (command === '/sync' || command === '/syncnow' || command === '同步') {
@@ -133,11 +133,27 @@ async function handlePrivate(message, env) {
   }
 }
 
-async function statusText() {
+/** state 优先读 KV（Actions 会写进那里），没有就回落到仓库里的旧文件 */
+async function stateJson(env, name) {
+  if (env.STATS) {
+    try {
+      const raw = await env.STATS.get(`state:${name}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (error) {
+      console.error('读 KV state 失败', name, error && error.message);
+    }
+  }
+  return fetchJson(`${REPO_RAW}/state/${name}.json`);
+}
+
+async function statusText(env) {
   const [index, state, sources] = await Promise.all([
     fetchJson(INDEX_URL),
-    fetchJson(`${REPO_RAW}/state/telegram.json`),
-    fetchJson(`${REPO_RAW}/state/sources.json`),
+    stateJson(env, 'telegram'),
+    stateJson(env, 'sources'),
   ]);
   const plugins = (index && index.plugins) || [];
   const tracked = Object.keys((sources && sources.plugins) || {});
@@ -188,8 +204,8 @@ async function sourceText() {
   return lines.join('\n');
 }
 
-async function logText() {
-  const state = await fetchJson(`${REPO_RAW}/state/telegram.json`);
+async function logText(env) {
+  const state = await stateJson(env, 'telegram');
   const last = (state && state.last_run) || null;
   if (!last || !last.at) return '还没有运行记录，等下一条投稿进来就有了。';
   const lines = [`📄 最近一轮：${jst(last.at)}（${last.kind === 'sync' ? '上游巡检' : '收件'}）`, ''];
@@ -372,6 +388,8 @@ function matchSourceAsk(message) {
  * 没接模型时弱命中一律不搭理 —— 宁可漏答，也不在群里乱插话。
  */
 const INTENT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// 一天里问到第几次，私聊提你一句「该把入口加进置顶了」
+const ASK_MILESTONES = [5, 10, 20];
 
 const INTENT_SYSTEM = [
   '你在看一个 Coda 音乐播放器插件群的聊天。判断这条消息是不是「想要插件源地址 / 想知道插件源在哪找、怎么添加」。',
@@ -458,9 +476,26 @@ async function logAsk(env, message, decision) {
       final: decision.final || 'no',
     });
     await env.STATS.put(sampleKey, JSON.stringify(list.slice(0, 30)), { expirationTtl: 60 * 60 * 24 * 60 });
+
+    if (ASK_MILESTONES.includes(stats.total)) await remindAdmin(env, stats);
   } catch (error) {
     console.error('写统计失败', error && error.message);
   }
+}
+
+/** 一天里问的人多了，私聊提你一句（群里一句话都不说） */
+async function remindAdmin(env, stats) {
+  const admin = env.ADMIN_CHAT_ID;
+  if (!admin) return;
+  const text = [
+    `📈 今天第 ${stats.total} 次有人问插件源了。`,
+    '',
+    '说明入口还是不好找。可以考虑在置顶消息里加一句：',
+    '「想看插件源，直接在群里发『插件源』三个字，机器人只回你一个人。」',
+    '',
+    '发 /stats 看今天都是谁在问什么（只有你能看）。',
+  ].join('\n');
+  await sendMessage(env, String(admin), text);
 }
 
 async function statsText(env) {
@@ -478,6 +513,27 @@ async function statsText(env) {
     `模型否掉：${stats.ai_no || 0} 次`,
   ];
   if (stats.ai_error) lines.push(`模型出错：${stats.ai_error} 次（已静默）`);
+
+  try {
+    const keys = [];
+    let cursor;
+    do {
+      const page = await env.STATS.list({ prefix: 'stats:', cursor });
+      keys.push(...page.keys.map((item) => item.name));
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    if (keys.length > 1) {
+      const recent = keys.sort().slice(-7);
+      const rows = [];
+      for (const key of recent) {
+        const day = JSON.parse((await env.STATS.get(key)) || '{}');
+        rows.push(`${key.slice(11)} ${day.total || 0}`);
+      }
+      lines.push('', `近 7 天：${rows.join(' · ')}`);
+    }
+  } catch (error) {
+    // 趋势只是锦上添花，列不出来就算了
+  }
 
   const list = JSON.parse((await env.STATS.get(`samples:${day}`)) || '[]');
   if (list.length) {

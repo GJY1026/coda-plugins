@@ -37,6 +37,7 @@ STATE_PATH = os.path.join(ROOT_DIR, "state", "telegram.json")
 
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
+import cf_kv  # noqa: E402  状态存 Cloudflare KV，别写进公开仓库
 import notify  # noqa: E402  运行日志推送到私聊
 import source_sync  # noqa: E402  同目录的插件源索引同步器
 
@@ -96,6 +97,11 @@ def local_plugin_paths():
 
 
 def load_state():
+    remote = cf_kv.get_json("state:telegram")
+    if isinstance(remote, dict):
+        remote.setdefault("offset", 0)
+        remote.setdefault("seen", [])
+        return remote
     try:
         with open(STATE_PATH, encoding="utf-8") as handle:
             state = json.load(handle)
@@ -112,6 +118,7 @@ def save_state(state):
     with open(STATE_PATH, "w", encoding="utf-8") as handle:
         json.dump(state, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+    cf_kv.put("state:telegram", state)
 
 
 # ---------------- Telegram API ----------------

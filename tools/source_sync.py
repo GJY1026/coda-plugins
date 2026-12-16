@@ -29,6 +29,10 @@ import urllib.request
 import zipfile
 from urllib.parse import urlparse
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cf_kv  # noqa: E402  状态存 Cloudflare KV，别写进公开仓库
+
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(TOOLS_DIR)
 PLUGINS_DIR = os.path.join(ROOT_DIR, "plugins")
@@ -154,6 +158,9 @@ def parse_index(data):
 # ---------------- 来源记录 ----------------
 
 def load_sources():
+    remote = cf_kv.get_json("state:sources")
+    if isinstance(remote, dict) and isinstance(remote.get("plugins"), dict):
+        return remote["plugins"]
     try:
         with open(SOURCES_PATH, encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -166,10 +173,11 @@ def load_sources():
 
 def save_sources(sources):
     os.makedirs(os.path.dirname(SOURCES_PATH), exist_ok=True)
+    payload = {"plugins": dict(sorted(sources.items()))}
     with open(SOURCES_PATH, "w", encoding="utf-8") as handle:
-        json.dump({"plugins": dict(sorted(sources.items()))},
-                  handle, ensure_ascii=False, indent=2)
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+    cf_kv.put("state:sources", payload)
 
 
 # ---------------- 同步主体 ----------------

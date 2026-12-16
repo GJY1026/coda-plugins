@@ -25,6 +25,10 @@ import time
 import urllib.parse
 import urllib.request
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cf_kv  # noqa: E402  状态存 Cloudflare KV，别写进公开仓库
+
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(TOOLS_DIR)
 STATE_DIR = os.path.join(ROOT_DIR, "state")
@@ -98,6 +102,9 @@ def to_utf16(chunk):
 # ---------------- 绑定信息 ----------------
 
 def load_notify():
+    remote = cf_kv.get_json("state:notify")
+    if isinstance(remote, dict):
+        return remote
     try:
         with open(NOTIFY_PATH, encoding="utf-8") as handle:
             return json.load(handle)
@@ -110,6 +117,7 @@ def save_notify(info):
     with open(NOTIFY_PATH, "w", encoding="utf-8") as handle:
         json.dump(info, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+    cf_kv.put("state:notify", info)
 
 
 def target_chat_id():
