@@ -117,7 +117,8 @@ const ADMIN_KEYBOARD = {
     [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '👥 进群记录', callback_data: 'a:joins' }],
     [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
       { text: '📦 文件说明', callback_data: 'a:install' }],
-    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
+    [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '👀 消息预览', callback_data: 'a:preview' }],
+    [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
   ],
 };
 
@@ -659,7 +660,7 @@ async function handleGroupCommand(message, env, ctx) {
 
   // 3) 兜底：先再试一次 ephemeral（上一次可能只是网络抖动），还是不行才公开发一条自我撤回的提示
   const who = from.username ? `@${from.username}` : (from.first_name || '你');
-  const hintText = `${who} 我私发不过去 —— 先点我头像发「菜单」两个字，再回来发「插件源」，我就只回你一个人。`;
+  const hintText = lastResortHint(who);
   if (await sendEphemeral(env, chat.id, userId, hintText)) return;
 
   const key = `source-hint:${chat.id}:${userId}`;
@@ -683,6 +684,52 @@ async function handleGroupCommand(message, env, ctx) {
       await deleteMessage(env, chat.id, hintId);
     })(),
   );
+}
+
+/** 群里那条公开、20 秒自删的兜底提示（只有极端情况才会走到） */
+function lastResortHint(who) {
+  return `${who} 我私发不过去 —— 先点我头像发「菜单」两个字，再回来发「插件源」，我就只回你一个人。`;
+}
+
+/** 投稿转发失败时私聊管理员的告警 */
+function dispatchFailText(status) {
+  return [
+    '⚠️ 群里有投稿，但转发 GitHub 失败。',
+    '',
+    `状态码 ${status}。多半是 Worker 里的 GITHUB_TOKEN 过期了。`,
+    '这条投稿没进库；换完令牌前，可以本机手动跑一次收件，或让作者重发。',
+    '点「🩺 自检」能确认令牌到底行不行。',
+  ].join('\n');
+}
+
+// ---------------- 消息预览：机器人会发的每一句话，管理员都能先看一遍 ----------------
+// where: 'group' = 群里只有一个人可见；'private' = 私聊；'photo' = 图片+文字
+const PREVIEWS = [
+  { id: 'menu', label: '🗂 菜单卡', where: 'group', text: async () => HELP_GROUP, kb: 'panel' },
+  { id: 'source', label: '🔗 插件源卡', where: 'group', text: async () => sourceText(), kb: 'panel' },
+  { id: 'plugins', label: '🎵 插件清单', where: 'group', text: async () => pluginsText(), kb: 'panel' },
+  { id: 'install', label: '📦 文件说明', where: 'group', text: async () => installText(), kb: 'panel' },
+  { id: 'coda', label: '📲 怎么装 Coda', where: 'group', text: async () => codaText(), kb: 'panel' },
+  { id: 'ask', label: '💬 随口问的回复', where: 'group', text: async () => sourceBrief(), kb: 'panel' },
+  { id: 'welcome', label: '👋 新人欢迎卡', where: 'group', text: async () => welcomeText(), kb: 'panel' },
+  { id: 'donate-cold', label: '🚫 没私聊过点赞助', where: 'group', text: async () => DONATE_FALLBACK, kb: 'donate' },
+  { id: 'donate-ok', label: '✅ 赞助已私发确认', where: 'group', text: async () => DONATE_DM_OK, kb: 'panel' },
+  { id: 'donate-photo', label: '❤️ 赞助双码图', where: 'photo', text: async () => DONATE_TEXT },
+  { id: 'hello', label: '👋 私聊开场', where: 'private', text: async () => PRIVATE_HELLO, kb: 'panel' },
+  { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
+  { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(403), kb: 'admin' },
+  { id: 'milestone', label: '📈 问答里程碑提醒', where: 'private', text: async () => milestoneText(5), kb: 'admin' },
+];
+
+const PREVIEW_BY_ID = Object.fromEntries(PREVIEWS.map((item) => [item.id, item]));
+
+/** 预览面板的按钮：新增一条预览会自动多一个按钮 */
+function previewListKeyboard() {
+  const items = PREVIEWS.map((item) => ({ text: item.label, callback_data: `v:${item.id}` }));
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
+  return { inline_keyboard: rows };
 }
 
 /** 一个 kind 对应一张卡，群命令、按钮点击、私聊共用 */
@@ -744,12 +791,35 @@ async function handleCallback(cq, env) {
   }
 
   // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
-  if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:')) {
+  if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:') || data.startsWith('v:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
       await answerCallback(env, cq.id, '这个按钮只对管理员开放');
       return;
     }
     const adminChat = String((chat && chat.id) || userId);
+
+    // 消息预览：机器人会发的每一句，按真实形态发到这里/群里，只有你能看见
+    if (data.startsWith('v:')) {
+      const item = PREVIEW_BY_ID[data.slice(2)];
+      if (!item) {
+        await answerCallback(env, cq.id, '这条预览没了，重开面板');
+        return;
+      }
+      const text = await item.text();
+      const kb = item.kb === 'panel' ? PANEL_KEYBOARD : item.kb === 'admin' ? ADMIN_KEYBOARD : item.kb === 'donate' ? DONATE_KB : null;
+      let ok = false;
+      if (item.where === 'private') {
+        ok = await sendMessage(env, adminChat, text, false, null, kb);
+      } else if (item.where === 'photo') {
+        ok = await sendDonate(env, adminChat);
+      } else {
+        const groupId = await groupChatId(env);
+        ok = Boolean(groupId) && await sendEphemeral(env, groupId, userId, text, kb);
+        if (!ok) ok = await sendMessage(env, adminChat, `${text}\n\n（群里发不出去，先私发你看）`, false, null, kb);
+      }
+      await answerCallback(env, cq.id, ok ? '就是这条' : '没发出去，重试一次');
+      return;
+    }
 
     // 群友卡预览：原样发一份进群，只有点的人看得见，等于群友视角
     if (data.startsWith('g:')) {
@@ -822,6 +892,17 @@ async function handleCallback(cq, env) {
         '· 私聊面板 → 直接私发给你',
         '以后新增卡片会自动出现在这里。',
       ].join('\n'), false, null, previewKeyboard());
+      return;
+    }
+    else if (action === 'preview') {
+      await sendMessage(env, adminChat, [
+        '👀 消息预览',
+        '',
+        '机器人会发的每一句话都在这儿。点一条，就按真实形态发一遍：',
+        '· 群里的 → 发进群里，只有你能看见',
+        '· 私聊的 → 直接私发给你',
+        '· 双码图 → 直接发图',
+      ].join('\n'), false, null, previewListKeyboard());
       return;
     }
     else if (action === 'panel') body = PANEL_ADMIN;
@@ -1082,18 +1163,22 @@ async function logAsk(env, message, decision) {
 }
 
 /** 一天里问的人多了，私聊提你一句（群里一句话都不说） */
-async function remindAdmin(env, stats) {
-  const admin = env.ADMIN_CHAT_ID;
-  if (!admin) return;
-  const text = [
-    `📈 今天第 ${stats.total} 次有人问插件源了。`,
+/** 一天里问到第 N 次时提醒管理员（预览面板也用这条，保证看到的就是真实那条） */
+function milestoneText(total) {
+  return [
+    `📈 今天第 ${total} 次有人问插件源了。`,
     '',
     '说明入口还是不好找。可以考虑在置顶消息里加一句：',
     '「想看插件源，直接在群里发『插件源』三个字，机器人只回你一个人。」',
     '',
     '点「📈 问答统计」能看今天都是谁在问什么（只有你能看）。',
   ].join('\n');
-  await sendMessage(env, String(admin), text);
+}
+
+async function remindAdmin(env, stats) {
+  const admin = env.ADMIN_CHAT_ID;
+  if (!admin) return;
+  await sendMessage(env, String(admin), milestoneText(stats.total));
 }
 
 async function statsText(env) {
@@ -1307,14 +1392,9 @@ async function forwardToGitHub(update, env) {
     // 转发失败 = 这条投稿进不了库，必须让管理员知道（6 小时内只提醒一次，别刷屏）
     if (!(await cached('dispatch-fail-alert'))) {
       await remember('dispatch-fail-alert', 6 * 3600);
-      const text = [
-        '⚠️ 群里有投稿，但转发 GitHub 失败。',
-        '',
-        `状态码 ${response.status}。多半是 Worker 里的 GITHUB_TOKEN 过期了。`,
-        '这条投稿没进库；换完令牌前，可以本机手动跑一次收件，或让作者重发。',
-        '点「🩺 自检」能确认令牌到底行不行。',
-      ].join('\n');
-      if (env.ADMIN_CHAT_ID) await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, ADMIN_KEYBOARD);
+      if (env.ADMIN_CHAT_ID) {
+        await sendMessage(env, String(env.ADMIN_CHAT_ID), dispatchFailText(response.status), false, null, ADMIN_KEYBOARD);
+      }
     }
     return false;
   }
