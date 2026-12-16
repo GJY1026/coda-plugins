@@ -31,8 +31,32 @@ const PANEL_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 插件清单', callback_data: 'p:plugins' }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
+    [{ text: '❤️ 赞助 Coda 作者', callback_data: 'p:donate' }],
   ],
 };
+
+// 赞助二维码直接取 Coda 官方仓库里的图，不另存、不改动
+// 主用 jsDelivr（国内快），它抽风时回落到 GitHub 原始地址
+const DONATE_PAIRS = [
+  ['https://cdn.jsdelivr.net/gh/Wow-CaiCai/Coda@main/site/assets/donate-wechat.png',
+    'https://cdn.jsdelivr.net/gh/Wow-CaiCai/Coda@main/site/assets/donate-alipay.png'],
+  ['https://raw.githubusercontent.com/Wow-CaiCai/Coda/main/site/assets/donate-wechat.png',
+    'https://raw.githubusercontent.com/Wow-CaiCai/Coda/main/site/assets/donate-alipay.png'],
+];
+
+const DONATE_TEXT = `❤️ 赞助 Coda 作者
+
+Coda 开源免费，一直靠作者自己维护。
+如果它帮到了你，可以自愿捐赠，支持后续开发。
+
+第一张：微信扫一扫
+第二张：支付宝扫一扫
+
+（收款码来自 Coda 官方仓库 README）`;
+
+const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝扫一扫就行。
+
+谢谢支持 Coda，也谢谢你用这个插件源。`;
 
 // 群友能看到的每一张卡都在这里登记：群命令、按钮回调、管理员预览共用同一份定义
 const GROUP_CARDS = [
@@ -41,6 +65,7 @@ const GROUP_CARDS = [
   { kind: 'plugins', label: '🎵 插件清单', build: async () => pluginsText() },
   { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
+  { kind: 'donate', label: '❤️ 赞助 Coda 作者', scope: 'private', build: async () => DONATE_TEXT },
   { kind: 'private', label: '💬 私聊面板', scope: 'private', build: async () => PRIVATE_HELLO },
   { kind: 'welcome', label: '👋 欢迎卡', build: async () => welcomeText() },
 ];
@@ -76,6 +101,7 @@ const ADMIN_KEYBOARD = {
     [{ text: '📈 问答统计', callback_data: 'a:stats' }, { text: '👥 进群记录', callback_data: 'a:joins' }],
     [{ text: '🔄 立即同步', callback_data: 'a:sync' }, { text: '🧪 群友面板', callback_data: 'a:help' },
       { text: '📦 文件说明', callback_data: 'a:install' }],
+    [{ text: '❤️ 赞助 Coda 作者', callback_data: 'a:donate' }],
   ],
 };
 
@@ -405,6 +431,7 @@ const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/sourc
 const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];
 const INSTALL_WORDS = ['装法', '安装', '怎么装', '怎么安装', '/install'];
 const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', '面板'];
+const DONATE_WORDS = ['赞助', '赞助coda', '赞助 Coda', '捐赠', '打赏'];
 
 /** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
@@ -418,6 +445,7 @@ function groupCommand(text) {
   if (LIST_WORDS.includes(value)) return 'plugins';
   if (INSTALL_WORDS.includes(value)) return 'install';
   if (START_WORDS.includes(value)) return 'menu';
+  if (DONATE_WORDS.includes(value)) return 'donate';
   // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
   if (head === '/source') return 'source';
@@ -443,6 +471,21 @@ async function handleGroupCommand(message, env, ctx) {
 
   const kind = groupCommand(message.text);
   const body = await cardText(kind);
+
+  // 赞助：图不能走 ephemeral，先私发两张码；私发不出去再给一条带说明的文字卡
+  if (kind === 'donate') {
+    if (chat.id && env.STATS) {
+      try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
+    }
+    const sent = await sendDonate(env, String(userId));
+    if (sent) {
+      await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
+    } else {
+      await sendEphemeral(env, chat.id, userId, DONATE_TEXT, PANEL_KEYBOARD);
+    }
+    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    return;
+  }
   // 顺手记下群 id：ephemeral 的按钮回调可能不带 message，兜底要用
   if (chat.id && env.STATS) {
     try { await env.STATS.put('meta:group', String(chat.id), { expirationTtl: 60 * 60 * 24 * 30 }); } catch { /* 记不住就算了 */ }
@@ -510,7 +553,7 @@ async function cardText(kind) {
 
 // ---------------- 按钮点击 ----------------
 
-const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu' };
+const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate' };
 
 async function answerCallback(env, id, text) {
   const body = { callback_query_id: id };
@@ -566,6 +609,11 @@ async function handleCallback(cq, env) {
     // 群友卡预览：原样发一份进群，只有点的人看得见，等于群友视角
     if (data.startsWith('g:')) {
       const card = GROUP_CARDS.find((c) => c.kind === data.slice(2));
+      if (card && card.kind === 'donate') {
+        const sent = await sendDonate(env, adminChat);
+        await answerCallback(env, cq.id, sent ? '已私发，这就是群友点按钮收到的' : '二维码没发出去，图床可能抽风');
+        return;
+      }
       if (!card) {
         await answerCallback(env, cq.id, '这张卡已经没了，回面板重开');
         return;
@@ -606,6 +654,12 @@ async function handleCallback(cq, env) {
     else if (action === 'coda') body = codaText();
     else if (action === 'stats') body = await statsText(env);
     else if (action === 'joins') body = await joinsText(env);
+    else if (action === 'donate') {
+      const sent = await sendDonate(env, adminChat);
+      if (!sent) await sendMessage(env, adminChat, '二维码没发出去，图床可能抽风，稍后再点一次。');
+      await answerCallback(env, cq.id, null);
+      return;
+    }
     else if (action === 'help') {
       await sendMessage(env, adminChat, [
         '🧪 群友面板测试',
@@ -644,6 +698,22 @@ async function handleCallback(cq, env) {
   }
 
   const body = await cardText(kind);
+
+  // 赞助卡是图片：私聊直接发两张码
+  if (kind === 'donate') {
+    const sent = await sendDonate(env, String(userId), null);
+    if (sent) {
+      if (chat.type !== 'private') await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    // 私发不出去（没点过机器人）：群里给一条只有他看得见的说明
+    if (chat.type === 'private') await sendMessage(env, String(chat.id), body, false, null, PANEL_KEYBOARD);
+    else await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD);
+    await answerCallback(env, cq.id, null);
+    return;
+  }
+
   if (chat.type === 'private') {
     await sendMessage(env, String(chat.id), body, false, null, PANEL_KEYBOARD);
     await answerCallback(env, cq.id, null);
@@ -1111,6 +1181,35 @@ async function fetchJson(url) {
   } catch {
     return null;
   }
+}
+
+/** 发图片（赞助二维码用，图床在 jsDelivr，Telegram 会自己抓） */
+async function sendPhoto(env, chatId, photo, caption = '', replyTo = null, keyboard = null) {
+  const body = { chat_id: chatId, photo };
+  if (caption) body.caption = caption;
+  if (replyTo) body.reply_to_message_id = replyTo;
+  if (keyboard) body.reply_markup = keyboard;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendPhoto`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    console.error('sendPhoto 失败', response.status, await response.text());
+    return false;
+  }
+  return true;
+}
+
+/** 赞助卡：两张官方收款码，微信在前、支付宝在后；一条地址挂了就换另一条 */
+async function sendDonate(env, chatId, replyTo = null) {
+  for (const [wechat, alipay] of DONATE_PAIRS) {
+    const first = await sendPhoto(env, chatId, wechat, DONATE_TEXT, replyTo, null);
+    if (!first) continue;
+    await sendPhoto(env, chatId, alipay, '', replyTo, PANEL_KEYBOARD);
+    return true;
+  }
+  return false;
 }
 
 async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null) {
