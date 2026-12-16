@@ -61,7 +61,13 @@ const DONATE_FALLBACK = `❤️ 赞助 Coda 作者
 Coda 开源免费，一直靠作者自己维护。
 如果它帮到了你，可以自愿捐赠，支持后续开发。
 
-收款码没法直接发在群里 —— 先点我头像进私聊，随便发个「菜单」，再回来点「❤️ 赞助 Coda 作者」，微信和支付宝两张码就会私发给你。`;
+图和码不能直接发在群里（Telegram 只允许机器人发文字给你一个人看）。
+点下面「💬 领收款码」，进去按一下「开始」，微信和支付宝两张码就自动发你。`;
+
+// 兜底提示只有一个按钮：直接把这个人的私聊窗口带出来，省得他去找
+const DONATE_KB = {
+  inline_keyboard: [[{ text: '💬 领收款码', url: `https://t.me/${BOT_USERNAME}?start=donate` }]],
+};
 
 const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝扫一扫就行。
 
@@ -220,6 +226,14 @@ async function handlePrivate(message, env) {
   // 群友私聊：只给「源 / 清单 / 装法 / 面板」，后台指令一律不给。
   // 顺手把话说明白 —— 之前这里回「不接受外部指令」，但群里又提示「点我头像发 /start」，自相矛盾。
   if (env.ADMIN_CHAT_ID && chatId !== String(env.ADMIN_CHAT_ID)) {
+    // 从群里「💬 领收款码」进来的人带的是 /start donate —— 进门就把码发给他，不用再点按钮
+    const raw = String(message.text || '').trim();
+    const [head, ...rest] = raw.split(/\s+/);
+    if (/^\/start(@\w+)?$/i.test(head || '') && (rest[0] || '').toLowerCase() === 'donate') {
+      const okSent = await sendDonate(env, chatId, null);
+      if (!okSent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
+      return;
+    }
     const kind = groupCommand(message.text);
     if (!kind) {
       await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
@@ -611,7 +625,7 @@ async function handleGroupCommand(message, env, ctx) {
     if (sent) {
       await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
     } else {
-      await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, PANEL_KEYBOARD);
+      await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, DONATE_KB);
     }
     if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
@@ -846,7 +860,7 @@ async function handleCallback(cq, env) {
       return;
     }
     // 没跟机器人私聊过，图发不进去：句子只给他一个人看，图只能公开（不然谁都拿不到码）
-    await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, PANEL_KEYBOARD);
+    await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, DONATE_KB);
     await answerCallback(env, cq.id, '先点我头像发个「菜单」，就能私发给你');
     return;
   }
