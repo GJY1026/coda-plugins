@@ -4,11 +4,11 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "0.4.1",
+      "version": "0.4.3",
       "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手。AM 曲目受 FairPlay 保护，无法在 Coda 内播放。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "c8bf684f625b23edcd5b9b6df117e324da47f1b373accd7ca60c4749a47623bd",
+      "sha256": "b46274037dc79490aa1bbb022c24e5b71673c899a48c1de772ac354da49a899f",
       "channel": "stable",
       "tag": "正式版"
     },
