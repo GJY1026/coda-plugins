@@ -4,11 +4,11 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "0.8.4",
+      "version": "0.8.6",
       "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手。播放时插件自己到网易云 / 咪咕找同一录音的完整音频，歌词也跟着实际出声的那条录音取，都没有再交回宿主换源。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "adfbbbca7f6ac8336672dc2f73ad057c4952a10abc0176d95c18aaa38e664d92",
+      "sha256": "00a5c52cc9cc13cbb191953594182a4e7baf7755a9f7522720748de43b0616b2",
       "channel": "stable",
       "tag": "正式版"
     },
