@@ -1453,6 +1453,8 @@ async function logText(env, arg) {
 const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
 const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];   // 清单已并进插件源卡
 const AUDIO_WORDS = ['音源', '/audio', '音源文件', '音源链接', '音源地址', '音源在哪', '音源消息'];
+// 群里也常把音源叫「自定义源」，认这个说法，但这几个词不能单独当整条命令
+const AUDIO_NOUNS = ['音源', '自定义源', '自定源'];
 const INSTALL_WORDS = ['装法', '安装', '怎么装', '怎么安装', '/install'];
 const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', '面板'];
 const DONATE_WORDS = ['赞助', '赞助coda', '赞助 Coda', '捐赠', '打赏'];
@@ -1482,7 +1484,7 @@ function groupCommand(text) {
   const head = value.split(/[\s@]+/)[0].toLowerCase();
   const bare = head.replace(/^\//, '');   // 「/菜单」「/帮助」和「菜单」「帮助」一样处理
   if (bare === 'source') return 'source';
-  if (bare === 'plugins' || bare === 'list') return 'plugins';
+  if (bare === 'plugins' || bare === 'list') return 'source';   // 清单已并进插件源卡
   if (bare === 'install') return 'install';
   if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'menu';
   if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'donate';
@@ -2261,13 +2263,13 @@ async function answerIslandAsk(message, env, kind) {
 // 音源：只认「在问音源文件在哪/怎么装」，聊音源插件好坏不插话
 const AUDIO_ASK_WORDS = ['在哪', '哪里', '哪儿', '地址', '链接', '文件', '下载', '要', '求', '有没有',
   '谁有', '给我', '发个', '分享', '怎么加', '怎么装', '怎么用', '安装', '入口', '打不开', '找不到',
-  '没找到', '怎么获取'];
+  '没找到', '怎么获取', '导入', '怎么导', '咋导', '怎么弄'];
 
 function matchAudioAsk(message) {
   const raw = (message.text || message.caption || '').trim();
   if (!raw || raw.startsWith('/')) return null;
   const text = raw.toLowerCase();
-  if (!text.includes('音源')) return null;
+  if (!AUDIO_NOUNS.some((w) => text.includes(w))) return null;
   if ([...raw].length > 60) return null;
   const entities = message.entities || message.caption_entities || [];
   const foreignMention = entities
