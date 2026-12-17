@@ -795,6 +795,23 @@ async function diagText(env) {
     lines.push('　读不受影响；钩子状态等少量记账写不进，机器人照常回消息');
   } else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
 
+  // KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读
+  const usage = await timed(async () => {
+    const raw = await env.STATS.get('meta:kv_usage');
+    if (!raw) throw new Error('还没记账');
+    const data = JSON.parse(raw);
+    if (!data || typeof data.writes !== 'number') throw new Error('记账格式不对');
+    return data;
+  });
+  if (usage.value) {
+    const limit = Number(usage.value.limit) || 1000;
+    const used = Math.max(0, Number(usage.value.writes) || 0);
+    const ageMin = Math.max(0, Math.round((Date.now() / 1000 - Number(usage.value.at || 0)) / 60));
+    lines.push(`📦 KV 写入余额：剩 ${Math.max(limit - used, 0)} / ${limit}（今日已用 ${used}，${ageMin} 分钟前统计，北京 8 点重置）`);
+  } else {
+    lines.push('📦 KV 写入余额：暂时查不到（Actions 每小时记一次账，稍后再看）');
+  }
+
   // 6) Workers AI（弱命中复核用）
   lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
 
