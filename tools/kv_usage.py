@@ -4,7 +4,7 @@
 （GraphQL Analytics），自己记账不准——写入失败时连账都记不上。
 
 写进 KV 的键：meta:kv_usage = {at, day, writes, limit}
-成本：默认每小时最多写一次（tg-ingest 每 5 分钟跑一轮，脚本内部判重），一天约 24 次写。
+成本：默认每小时最多写一次（kv-usage 工作流每小时跑，脚本内部 45 分钟判重），一天约 24 次写。
 
 环境变量（都在 GitHub Secrets 里，已有）：
   CF_API_TOKEN     带 Account Analytics 读权限的令牌
@@ -23,7 +23,7 @@ import cf_kv
 GRAPHQL = "https://api.cloudflare.com/client/v4/graphql"
 KEY = "meta:kv_usage"
 LIMIT = 1000
-FRESH_SEC = 55 * 60          # 同一份数据 55 分钟内不重复写
+FRESH_SEC = 45 * 60          # 同一份数据 45 分钟内不重复写（小时窗口跑得再飘，每轮都能刷新）
 UA = "coda-kv-usage/1.0"
 
 
