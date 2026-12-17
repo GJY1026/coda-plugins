@@ -28,6 +28,15 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v4
 
+      # 每小时把 Cloudflare 统计的「今天 KV 写了几次」记进 KV，供机器人自检显示余额
+      # （脚本内部判重，55 分钟内不重复写，一天约 24 次写；查询失败就跳过，不影响收件）
+      - name: 记 KV 当天用量
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
+        run: python3 tools/kv_usage.py || true
+
       - name: 处理这一条消息
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
