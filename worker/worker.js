@@ -22,17 +22,22 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
+// 音源文件所在的那条群消息（群内链接，群外账号打不开）
+const AUDIO_MSG_URL = 'https://t.me/c/5717500651/25083';
+
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
 const HELP_GROUP = `🗂 Coda 插件源 · 小助理
 
-要源、看清单、学装法、赞助作者，都在下面这几个按钮里。
+要源、要音源、学装法、CarPlay / 灵动岛说明、赞助作者，都在下面这几个按钮里。
 点一下就行，不用打字。`;
 
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
   inline_keyboard: [
-    [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 插件清单', callback_data: 'p:plugins' }],
+    [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', url: AUDIO_MSG_URL }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
+    [{ text: '📢 关于 CarPlay', callback_data: 'p:carplay' }, { text: '📢 关于灵动岛', callback_data: 'p:island' }],
+    // 赞助永远放最后一行，不跟别的按钮挤位置
     [{ text: '❤️ 赞助 Coda 作者', callback_data: 'p:donate' }],
   ],
 };
@@ -48,6 +53,45 @@ const DONATE_PAIRS = [
   ['https://raw.githubusercontent.com/Wow-CaiCai/Coda/main/site/assets/donate-wechat.png',
     'https://raw.githubusercontent.com/Wow-CaiCai/Coda/main/site/assets/donate-alipay.png'],
 ];
+
+// CarPlay 说明：群友反复问「支不支持 CarPlay」，文案只留这一份，按钮、关键词、私聊都取它
+const CARPLAY_TEXT = `📢 关于本音乐 App CarPlay 相关说明
+
+1、官方原生 CarPlay 规则
+苹果原生 CarPlay 音频扩展，正常要求应用上架 App Store 走官方审核，普通自签证书打包的 IPA，默认不支持直接出现在车机 CarPlay 列表。
+
+2、巨魔（TrollStore）版本说明
+计划后续单独提供巨魔专用 IPA 尝试适配 CarPlay；但不是写了就一定稳定可用，还受系统版本、CarPlay校验机制影响，属于探索性功能，不保证全版本、所有车型都正常。
+
+3、其他方案（第三方插件）
+也有越狱/巨魔插件可以强制把任意 App 投射到 CarPlay（例如 OpenAnyApp 这类），属于第三方破解方案，不属于本软件官方支持范围，稳定性、安全风险自行承担，我们不提供该插件的教程与技术支持。
+
+4、CarPlay功能自行研究，可以群内交流，但请勿反复询问是否适配和相关bug`;
+
+// 灵动岛说明：自签包跳不过去是证书限制，问的人一样多，文案同样只留这一份
+const ISLAND_TEXT = `📢关于灵动岛：
+灵动岛无法跳转coda是自签限制，和软件无关。（如果跳转全能签，也是全能签自己的问题）
+
+⬇️自签软件如何强行灵动岛跳转？
+可以在签名coda时，修改bundle ID为你自己的证书里的专属bundle ID，然后安装即可。
+
+部分签名软件点击证书详情就能看到bundle ID，找不到的把自己的证书文件发给ai分析
+
+图文教程点击链接https://t.me/c/5717500651/4522/4918
+
+（感谢群友zhay 分享的方法👏）`;
+
+// 音源文件：群文件里那批 .js 音源，统一指到那条群消息，链接在群里点得开
+
+const AUDIO_TEXT = `🎵 音源文件
+
+音源都在下面这条群消息里，点链接直接跳过去：
+${AUDIO_MSG_URL}
+
+装法：Coda → 设置 → 自定义源管理 → 本地导入，选下载好的 .js
+装完在源列表里挑一个用，某个源没声音或加载不出来，换一个再试。
+
+点不开多半是账号不在群里 —— 这是群内消息链接，群外打不开。`;
 
 const DONATE_TEXT = `❤️ 赞助 Coda 作者
 
@@ -80,9 +124,11 @@ const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝�
 const GROUP_CARDS = [
   { kind: 'menu', label: '🗂 群友面板', build: async () => HELP_GROUP },
   { kind: 'source', label: '🔗 插件源', build: async () => sourceText() },
-  { kind: 'plugins', label: '🎵 插件清单', build: async () => pluginsText() },
+  { kind: 'audio', label: '🎵 音源', build: async () => AUDIO_TEXT },
   { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
+  { kind: 'carplay', label: '📢 关于 CarPlay', build: async () => CARPLAY_TEXT },
+  { kind: 'island', label: '📢 关于灵动岛', build: async () => ISLAND_TEXT },
   { kind: 'donate', label: '❤️ 赞助 Coda 作者', scope: 'private', build: async () => DONATE_TEXT },
   { kind: 'private', label: '💬 私聊面板', scope: 'private', build: async () => PRIVATE_HELLO },
   { kind: 'welcome', label: '👋 欢迎卡', build: async () => welcomeText() },
@@ -169,17 +215,92 @@ async function adminPanelText(env) {
   return lines.join('\n');
 }
 
-/** 群内入口卡被刷走了群友就找不到入口：一键重发 + 置顶 */
+/** 上一次发出去的入口卡 id：重发时先把它撤下来，群里不留两张一样的钉住入口 */
+const ENTRY_KEY = 'meta:group_entry';
+
+async function readGroupEntry(env) {
+  if (!env.STATS) return 0;
+  try { return Number(await env.STATS.get(ENTRY_KEY)) || 0; } catch { return 0; }
+}
+
+async function saveGroupEntry(env, messageId) {
+  if (!env.STATS || !messageId) return;
+  try {
+    await env.STATS.put(ENTRY_KEY, String(messageId), { expirationTtl: 60 * 60 * 24 * 90 });
+  } catch { /* KV 写额度用完就算了，下次重发再记 */ }
+}
+
+/** 群内入口卡被刷走了群友就找不到入口：一键重发 + 置顶（真静默：不弹通知） */
 async function repostGroupEntry(env) {
   const groupId = await groupChatId(env);
   if (!groupId) return '⚠️ 不知道群 id，先在群里发一次「菜单」再来。';
-  const sent = await sendMessage(env, groupId, HELP_GROUP, true, null, PANEL_KEYBOARD); // 静默发，别把 3800 人炸一遍
+
+  // 先把上一张入口卡收掉：撤钉 + 尽量删除（超过 48 小时删不掉，但钉已经撤了）
+  const prevId = await readGroupEntry(env);
+  let cleared = false;
+  if (prevId) {
+    await unpinMessage(env, groupId, prevId);
+    await deleteMessage(env, groupId, prevId);
+    cleared = true;
+  } else {
+    // 没有记账（老版本发过的卡）：看看群里现在钉的是不是机器人自己那张入口卡
+    // 只认「机器人发 + 文案是入口卡」，别人钉的公告一律不碰
+    const stale = await pinnedEntryId(env, groupId);
+    if (stale) {
+      await unpinMessage(env, groupId, stale);
+      await deleteMessage(env, groupId, stale);
+      cleared = true;
+    }
+  }
+
+  // 第 4 个参数是「给 /命令 加高亮」，静默要看第 7 个参数
+  const sent = await sendMessage(env, groupId, HELP_GROUP, false, null, PANEL_KEYBOARD, true);
   if (!sent) return '⚠️ 群里发不出去：先确认我还是群管理员，且没被禁言。';
   const messageId = typeof sent === 'number' ? sent : 0;
+  if (messageId) await saveGroupEntry(env, messageId);
   const pinned = messageId ? await pinMessage(env, groupId, messageId) : false;
-  return pinned
-    ? '📌 入口卡已重发到群里并置顶。群友点「插件源」就能取。'
-    : '📌 入口卡已重发到群里，置顶没成功（可能缺「置顶消息」权限），手动置顶一下即可。';
+  const lines = [
+    pinned
+      ? '📌 入口卡已重发到群里并置顶（静默发，不弹通知）。群友点「插件源」就能取。'
+      : '📌 入口卡已重发到群里（静默发），置顶没成功（可能缺「置顶消息」权限），手动置顶一下即可。',
+  ];
+  if (cleared) lines.push('（上一张入口卡已撤钉并删除，群里不会留两张）');
+  return lines.join('\n');
+}
+
+/** 群里当前置顶的那条如果是机器人自己的入口卡，就返回它的 id（别人的置顶不认） */
+async function pinnedEntryId(env, groupId) {
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/getChat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: groupId }),
+    });
+    if (!response.ok) return 0;
+    const data = await response.json();
+    const pinned = data && data.result && data.result.pinned_message;
+    if (!pinned || !pinned.message_id) return 0;
+    const from = pinned.from || {};
+    const mine = String(from.username || '').toLowerCase() === BOT_USERNAME;
+    const looksEntry = String(pinned.text || '').includes('Coda 插件源 · 小助理');
+    return mine || looksEntry ? Number(pinned.message_id) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 撤掉某条消息的置顶（置顶是多条共存，重发前必须显式撤） */
+async function unpinMessage(env, chatId, messageId) {
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/unpinChatMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function pinMessage(env, chatId, messageId) {
@@ -503,8 +624,14 @@ export default {
       const fake = { text, chat: { id: -1 }, from: { id: 0 } };
       const rule = matchSourceAsk(fake);
       const verdict = rule === 'weak' ? await classifyAsk(env, text, model) : null;
+      const carplay = matchCarPlayAsk(fake);
+      const island = matchIslandAsk(fake);
+      const audio = matchAudioAsk(fake);
       return Response.json({
         text,
+        carplay,
+        island,
+        audio,
         rule,
         final: rule === 'weak' ? (verdict && verdict.yes ? 'weak' : null) : rule,
         ai: Boolean(env.AI),
@@ -585,6 +712,12 @@ async function route(update, env, ctx) {
       // 源里没有的插件先拦下来私聊问管理员，别默默丢掉（见 holdUnknownPlugin）
       const held = await holdUnknownPlugin(update, env);
       if (!held) await forwardToGitHub(update, env);
+    } else if (matchCarPlayAsk(message)) {
+      await answerCarPlayAsk(message, env, 'strong');
+    } else if (matchIslandAsk(message)) {
+      await answerIslandAsk(message, env, 'strong');
+    } else if (matchAudioAsk(message)) {
+      await answerAudioAsk(message, env, 'strong');
     } else {
       const decision = await decideAsk(message, env);
       if (decision.rule) {
@@ -617,6 +750,18 @@ async function handlePrivate(message, env) {
     }
     const kind = groupCommand(message.text);
     if (!kind) {
+      if (matchCarPlayAsk(message)) {
+        await sendMessage(env, chatId, CARPLAY_TEXT, false, null, PANEL_KEYBOARD);
+        return;
+      }
+      if (matchIslandAsk(message)) {
+        await sendMessage(env, chatId, ISLAND_TEXT, false, null, PANEL_KEYBOARD);
+        return;
+      }
+      if (matchAudioAsk(message)) {
+        await sendMessage(env, chatId, AUDIO_TEXT, false, null, PANEL_KEYBOARD);
+        return;
+      }
       await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
       return;
     }
@@ -807,9 +952,10 @@ async function diagText(env) {
     const limit = Number(usage.value.limit) || 1000;
     const used = Math.max(0, Number(usage.value.writes) || 0);
     const ageMin = Math.max(0, Math.round((Date.now() / 1000 - Number(usage.value.at || 0)) / 60));
-    lines.push(`📦 KV 写入余额：剩 ${Math.max(limit - used, 0)} / ${limit}（今日已用 ${used}，${ageMin} 分钟前统计，北京 8 点重置）`);
+    const left = Math.max(limit - used, 0);
+    lines.push(`${left > 0 ? '✅' : '⚠️'} KV 写入余额：剩 ${left} / ${limit}（今日已用 ${used}，${ageMin} 分钟前统计，北京 8 点重置）`);
   } else {
-    lines.push('📦 KV 写入余额：暂时查不到（Actions 每小时记一次账，稍后再看）');
+    lines.push('⚠️ KV 写入余额：暂时查不到（Actions 每小时记一次账，稍后再看）');
   }
 
   // 6) Workers AI（弱命中复核用）
@@ -900,17 +1046,18 @@ async function statusText(env) {
   return lines.join('\n');
 }
 
-async function pluginsText() {
+/** 源里的插件逐条列出来（用 App 导入后真正显示的名字 name，不是内部 id） */
+async function pluginRows() {
   const index = await fetchJson(INDEX_URL);
   const plugins = (index && index.plugins) || [];
-  if (!plugins.length) return '没读到插件清单，稍后再试。';
-  const rows = plugins
-    .map((p) => {
-      // 用 App 导入后真正显示的名字（name），不是内部 id
-      const title = String(p.name || p.id || '').trim();
-      return `${title} ${p.version}`;
-    })
+  return plugins
+    .map((p) => `${String(p.name || p.id || '').trim()} ${p.version}`)
     .sort((a, b) => a.localeCompare(b, 'zh'));
+}
+
+async function pluginsText() {
+  const rows = await pluginRows();
+  if (!rows.length) return '没读到插件清单，稍后再试。';
   return [`🎵 ${rows.length} 个插件`, '', ...rows].join('\n');
 }
 
@@ -945,8 +1092,8 @@ function codaText() {
   ].join('\n');
 }
 
-function sourceText() {
-  return [
+async function sourceText() {
+  const lines = [
     '🔗 插件源合集-自动同步',
     '（复制下方任意一条链接添加）',
     '',
@@ -960,7 +1107,13 @@ function sourceText() {
     '',
     '⚠️ 插件安装不上或更新不了时：把这条插件源删掉，再用上面的链接重新添加一次',
     '（多数是本地缓存的旧清单卡住了，重加一遍就好，插件本身不用卸载）',
-  ].join('\n');
+  ];
+  // 清单原来是一个单独按钮，现在并在这一条里：加完源就能直接看到源里有什么
+  const rows = await pluginRows();
+  if (rows.length) {
+    lines.push('', '———— 源里现在有什么 ————', '', `🎵 ${rows.length} 个插件`, '', ...rows);
+  }
+  return lines.join('\n');
 }
 
 /** 日志：默认只给一条汇总，细分走下面的按钮（回调 l:*），分类表见 LOG_SECTIONS */
@@ -1298,11 +1451,14 @@ async function logText(env, arg) {
 // ---------------- 群里的命令 ----------------
 
 const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
-const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];
+const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];   // 清单已并进插件源卡
+const AUDIO_WORDS = ['音源', '/audio', '音源文件', '音源链接', '音源地址', '音源在哪', '音源消息'];
 const INSTALL_WORDS = ['装法', '安装', '怎么装', '怎么安装', '/install'];
 const START_WORDS = ['/start', '/menu', '/help', '/命令', '菜单', '帮助', '面板'];
 const DONATE_WORDS = ['赞助', '赞助coda', '赞助 Coda', '捐赠', '打赏'];
 const WELCOME_WORDS = ['/welcome', '/hello', '重新欢迎我', '欢迎我', '再看欢迎卡', '欢迎卡'];
+const CARPLAY_WORDS = ['carplay', '/carplay', 'car play', '关于carplay', 'carplay说明'];
+const ISLAND_WORDS = ['灵动岛', '/island', '关于灵动岛', '灵动岛说明', 'dynamic island'];
 
 /** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
@@ -1314,11 +1470,14 @@ function groupCommand(text) {
     .trim();
   if (!value) return null;
   if (SOURCE_WORDS.includes(value)) return 'source';
-  if (LIST_WORDS.includes(value)) return 'plugins';
+  if (LIST_WORDS.includes(value)) return 'source';
   if (INSTALL_WORDS.includes(value)) return 'install';
   if (START_WORDS.includes(value)) return 'menu';
   if (DONATE_WORDS.includes(value)) return 'donate';
   if (WELCOME_WORDS.includes(value)) return 'welcome';
+  if (CARPLAY_WORDS.includes(value.toLowerCase())) return 'carplay';
+  if (ISLAND_WORDS.includes(value.toLowerCase())) return 'island';
+  if (AUDIO_WORDS.includes(value.toLowerCase())) return 'audio';
   // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
   const bare = head.replace(/^\//, '');   // 「/菜单」「/帮助」和「菜单」「帮助」一样处理
@@ -1328,6 +1487,9 @@ function groupCommand(text) {
   if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'menu';
   if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'donate';
   if (WELCOME_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'welcome';
+  if (bare === 'carplay') return 'carplay';
+  if (bare === 'island' || bare === '灵动岛') return 'island';
+  if (bare === 'audio' || bare === '音源') return 'audio';
 
   // 点名了（@机器人）或者写了斜杠命令，就当他是在问这件事：
   // 「@机器人 怎么装插件」「/菜单 一下」这种不再因为多了几个字被无视
@@ -1335,8 +1497,9 @@ function groupCommand(text) {
   const addressed = new RegExp(`@${BOT_USERNAME}`, 'i').test(raw) || value.startsWith('/');
   if (addressed) {
     const groups = [
-      ['source', SOURCE_WORDS], ['plugins', LIST_WORDS], ['install', INSTALL_WORDS],
+      ['source', [...SOURCE_WORDS, ...LIST_WORDS]], ['install', INSTALL_WORDS],
       ['menu', START_WORDS], ['donate', DONATE_WORDS], ['welcome', WELCOME_WORDS],
+      ['carplay', CARPLAY_WORDS], ['island', ISLAND_WORDS],
     ];
     const lower = value.toLowerCase();
     for (const [kind, words] of groups) {
@@ -1515,7 +1678,7 @@ async function cardText(kind) {
 
 // ---------------- 按钮点击 ----------------
 
-const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'plugins', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate' };
+const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'source', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate', 'p:carplay': 'carplay', 'p:island': 'island' };
 
 async function answerCallback(env, id, text) {
   const body = { callback_query_id: id };
@@ -2000,13 +2163,130 @@ async function answerSourceAsk(message, env, kind) {
   if (await cached(key)) return;
   await remember(key, 600);
 
-  const body = sourceBrief();
+  const body = await sourceBrief();
   const delivered = (await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD))
     || (await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD)); // 私聊也算安静，发不出去就算了
 
   if (delivered && kind === 'strong' && message.message_id) {
     await deleteMessage(env, chat.id, message.message_id);
   }
+}
+
+/**
+ * 有人问「支不支持 CarPlay」：这是群里被问烂的同一件事，统一给这份说明，不在群里公开回。
+ * 只认「提到 CarPlay + 明显在问支持/适配」的短句；单纯提到 CarPlay 聊两句、或在讨论报错，不插话。
+ */
+const CARPLAY_Q_WORDS = ['支持', '适配', '能用', '可用', '能不能', '可不可以', '有没有', '行不行',
+  '可以吗', '会不会', '什么时候', '何时', '后续', '以后', '吗', '呢', '?', '？'];
+
+function matchCarPlayAsk(message) {
+  const raw = (message.text || message.caption || '').trim();
+  if (!raw || raw.startsWith('/')) return null;
+  const text = raw.toLowerCase();
+  const hasNoun = text.includes('carplay') || text.includes('car play')
+    || (text.includes('车机') && /支持|适配|能不能|可不可以|能用|可用|行不行|吗|呢|？|\?/.test(text));
+  if (!hasNoun) return null;
+  const len = [...raw].length;
+  if (len > 60) return null;
+  // 明确在跟别人说话就别接（@ 机器人自己不算）
+  const entities = message.entities || message.caption_entities || [];
+  const foreignMention = entities
+    .filter((e) => e.type === 'mention' || e.type === 'text_mention')
+    .some((e) => {
+      if (e.type === 'text_mention') {
+        const name = String(((e.user || {}).username) || '').toLowerCase();
+        return name !== BOT_USERNAME;
+      }
+      const slice = raw.slice(e.offset, e.offset + e.length).toLowerCase();
+      return slice !== `@${BOT_USERNAME}`;
+    });
+  if (foreignMention) return null;
+  if (!CARPLAY_Q_WORDS.some((w) => text.includes(w))) return null;
+  return 'strong';
+}
+
+/** 只给他本人发一份 CarPlay 说明，然后把那条问句删掉（别人看不到答案，留着只是一句悬空提问） */
+async function answerQuietAsk(message, env, keyPrefix, text, kind) {
+  const chat = message.chat || {};
+  const userId = (message.from || {}).id;
+  if (!userId) return;
+
+  const key = `${keyPrefix}:${chat.id}:${userId}`;
+  if (await cached(key)) return;
+  await remember(key, 600);
+
+  const delivered = (await sendEphemeral(env, chat.id, userId, text, PANEL_KEYBOARD))
+    || (await sendMessage(env, String(userId), text, false, null, PANEL_KEYBOARD));
+
+  if (delivered && kind === 'strong' && message.message_id) {
+    await deleteMessage(env, chat.id, message.message_id);
+  }
+}
+
+async function answerCarPlayAsk(message, env, kind) {
+  return answerQuietAsk(message, env, 'ask-carplay', CARPLAY_TEXT, kind);
+}
+
+// 灵动岛：问「能不能跳」「怎么设置」「跳不过去」都算，同一套只给本人看的处理
+const ISLAND_Q_WORDS = ['跳转', '跳不', '不跳', '无法', '不能', '支持', '适配', '怎么', '如何',
+  '能不能', '可不可以', '有没有', '行不行', '可以吗', '会不会', '吗', '呢', '?', '？',
+  '报错', '失败', '打不开', '没反应', '设置'];
+
+function matchIslandAsk(message) {
+  const raw = (message.text || message.caption || '').trim();
+  if (!raw || raw.startsWith('/')) return null;
+  const text = raw.toLowerCase();
+  if (!text.includes('灵动岛') && !text.includes('dynamic island') && !text.includes('灵岛')) return null;
+  if ([...raw].length > 60) return null;
+  const entities = message.entities || message.caption_entities || [];
+  const foreignMention = entities
+    .filter((e) => e.type === 'mention' || e.type === 'text_mention')
+    .some((e) => {
+      if (e.type === 'text_mention') {
+        const name = String(((e.user || {}).username) || '').toLowerCase();
+        return name !== BOT_USERNAME;
+      }
+      const slice = raw.slice(e.offset, e.offset + e.length).toLowerCase();
+      return slice !== `@${BOT_USERNAME}`;
+    });
+  if (foreignMention) return null;
+  if (!ISLAND_Q_WORDS.some((w) => text.includes(w))) return null;
+  return 'strong';
+}
+
+async function answerIslandAsk(message, env, kind) {
+  return answerQuietAsk(message, env, 'ask-island', ISLAND_TEXT, kind);
+}
+
+// 音源：只认「在问音源文件在哪/怎么装」，聊音源插件好坏不插话
+const AUDIO_ASK_WORDS = ['在哪', '哪里', '哪儿', '地址', '链接', '文件', '下载', '要', '求', '有没有',
+  '谁有', '给我', '发个', '分享', '怎么加', '怎么装', '怎么用', '安装', '入口', '打不开', '找不到',
+  '没找到', '怎么获取'];
+
+function matchAudioAsk(message) {
+  const raw = (message.text || message.caption || '').trim();
+  if (!raw || raw.startsWith('/')) return null;
+  const text = raw.toLowerCase();
+  if (!text.includes('音源')) return null;
+  if ([...raw].length > 60) return null;
+  const entities = message.entities || message.caption_entities || [];
+  const foreignMention = entities
+    .filter((e) => e.type === 'mention' || e.type === 'text_mention')
+    .some((e) => {
+      if (e.type === 'text_mention') {
+        const name = String(((e.user || {}).username) || '').toLowerCase();
+        return name !== BOT_USERNAME;
+      }
+      const slice = raw.slice(e.offset, e.offset + e.length).toLowerCase();
+      return slice !== `@${BOT_USERNAME}`;
+    });
+  if (foreignMention) return null;
+  if (!AUDIO_ASK_WORDS.some((w) => text.includes(w))) return null;
+  return 'strong';
+}
+
+async function answerAudioAsk(message, env, kind) {
+  return answerQuietAsk(message, env, 'ask-audio', AUDIO_TEXT, kind);
 }
 
 // ---------------- 新人进群 ----------------
@@ -3233,12 +3513,14 @@ async function sendDonate(env, chatId, replyTo = null) {
   return false;
 }
 
-async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null) {
+async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null, silent = false) {
   const body = {
     chat_id: chatId,
     text,
     disable_web_page_preview: true,
   };
+  // 真静默：消息照常出现在群里，但手机不弹推送（第 4 个参数是命令高亮，不是这个）
+  if (silent) body.disable_notification = true;
   if (withCommands) {
     const entities = commandEntities(text);
     if (entities.length) body.entities = entities;
