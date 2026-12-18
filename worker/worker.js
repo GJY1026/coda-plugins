@@ -2482,12 +2482,12 @@ async function spamTellSender(env, chat, message, verdict, deleted) {
 
   const limit = spamKickLimit(env);
   const strike = verdict.strike;
-  const lines = ['🔇 你刚发的那条被当成广告删掉了。', ''];
+  const lines = ['🔇 我是 Coda 小助理，刚把你那条当广告删了。', ''];
   lines.push(`判定：${verdict.reason || '广告特征'}`);
   const quote = spamText(message).slice(0, 120);
   if (quote) lines.push(`原文：${quote}`);
   lines.push('');
-  lines.push('这个群只聊 Coda 插件本身：招募、拉人、带单、导流到私聊，一律不留。');
+  lines.push('这里只聊 Coda：招募、拉人、带单、导流到私聊，一律不留。');
   if (strike) {
     if (strike.kicked) lines.push(`这已经是第 ${strike.count} 次，所以把你移出群了。`);
     else if (limit) lines.push(`这是第 ${strike.count}/${limit} 次，满 ${limit} 次会自动移出。`);
