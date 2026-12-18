@@ -15,22 +15,22 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "0.9.3",
+      "version": "0.9.8",
       "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手。播放时插件自己到网易云 / 咪咕找同一录音的完整音频，歌词也跟着实际出声的那条录音取，都没有再交回宿主换源。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "9876230368f24db5af4989be3da431a6a52fac8b88b42051db63cc35894fcbf2",
+      "sha256": "dbab20310680d8eb4b8b48943e1bea2151f8f09c540b88fe6a7c4e142b87b808",
       "channel": "stable",
       "tag": "正式版"
     },
     {
       "id": "applemusic-cn",
       "name": "Apple Music 国区",
-      "version": "0.9.3",
+      "version": "0.9.8",
       "description": "【国区特供】目录内容固定取中国大陆区：搜索、浏览、榜单、首页推荐=账号推荐（音乐新发现等 Apple 编辑组）+国区编辑精选+国区榜单，登录外区 Apple Music 账号也显示国区资源；资料库仍是该账号自己的歌单与收藏；登录后的昵称后面显示该账号的真实区服（如「· 美区」）。播放时插件到网易云 / 咪咕找同一录音的完整音频，歌词取同一条录音。可与国际版同时安装、各自独立登录。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
-      "sha256": "68958ef8f3995a431351c656c620220eff2519c0030acc29d5f2a71724c1e178",
+      "sha256": "e176221c8ff5f84fbbb296d42210bd01ef505108475bb1d2bdabab38da09215a",
       "channel": "stable",
       "tag": "正式版"
     },
