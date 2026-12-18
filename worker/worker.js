@@ -22,8 +22,12 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
-// 音源文件所在的那条群消息（群内链接，群外账号打不开）
-const AUDIO_MSG_URL = 'https://t.me/c/5717500651/26612';
+// 音源列表：群友每发一条新音源，只在这个数组里加一行，面板会自动多一个「音源 N」按钮，
+// 主面板、私聊回复、群内问句的安静回复、后台预览都用这同一份，不用到处改。
+const AUDIO_SOURCES = [
+  { label: '① 早前合集', url: 'https://t.me/c/5717500651/26612' },
+  { label: '② 最新上传', url: 'https://t.me/c/5717500651/28430' },
+];
 
 // 群内消息直达：统一用 t.me/c/ 链接（tg://openmessage 实测在手机上打不开，别再用）。
 function msgDeepLink(messageId) {
@@ -54,7 +58,7 @@ const PANEL_TTL = 1 * 60 * 1000;              // 公开面板活 1 分钟（cron
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
   inline_keyboard: [
-    [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', url: AUDIO_MSG_URL }],
+    [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', callback_data: 'p:audio' }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
     [{ text: '📢 关于 CarPlay', callback_data: 'p:carplay' }, { text: '📢 关于灵动岛', callback_data: 'p:island' }],
     [{ text: '🎧 Coda 原版', callback_data: 'p:orig' }],
@@ -103,17 +107,29 @@ const ISLAND_TEXT = `📢关于灵动岛：
 
 （感谢群友zhay 分享的方法👏）`;
 
-// 音源文件：群文件里那批 .js 音源，统一指到那条群消息，链接在群里点得开
-
+// 音源卡：编号按钮由 AUDIO_SOURCES 生成，源多了自动换行，加源只管改那个数组
 const AUDIO_TEXT = `🎵 音源文件
 
-音源都在下面这条群消息里，点链接直接跳过去：
-${AUDIO_MSG_URL}
+群里能用的音源都收在这张卡上，一条编号对应一条群消息，点哪个直接跳过去。
+
+① 早前合集：之前群里陆续发的那批，源多但老，个别可能失效。
+② 最新上传：最近这次新传的，优先试这个。
 
 装法：Coda → 设置 → 自定义源管理 → 本地导入，选下载好的 .js
-装完在源列表里挑一个用，某个源没声音或加载不出来，换一个再试。
+装完在源列表里挑一个用；某个源没声音、加载不出来、搜不到歌，就换另一条再试。
 
-点不开多半是账号不在群里 —— 这是群内消息链接，群外打不开。`;
+点开提示登录或者打不开：这些都是群内消息，得用群里那个账号打开。
+以后再有新音源会往后加编号，这张卡自己会多出按钮，不用重新找。`;
+
+function audioListKeyboard() {
+  const buttons = (AUDIO_SOURCES || [])
+    .filter((item) => item && item.url)
+    .map((item, i) => ({ text: item.label || `音源 ${i + 1}`, url: item.url }));
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  rows.push([{ text: '⬅️ 回菜单', callback_data: 'p:help' }]);
+  return { inline_keyboard: rows };
+}
 
 // Coda 原版：正式版 / 测试版各指一条群消息，同样是 KV 说了算，作者发新版自动跟上
 const ORIGINAL_MSG_KEY = 'meta:original_msg';          // { stable: {...}, beta: {...} }
@@ -327,7 +343,7 @@ const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝�
 const GROUP_CARDS = [
   { kind: 'menu', label: '🗂 群友面板', build: async () => HELP_GROUP },
   { kind: 'source', label: '🔗 插件源', build: async () => sourceText() },
-  { kind: 'audio', label: '🎵 音源', build: async () => AUDIO_TEXT },
+  { kind: 'audio', label: '🎵 音源', build: async () => ({ text: AUDIO_TEXT, kb: audioListKeyboard() }) },
   { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
   { kind: 'carplay', label: '📢 关于 CarPlay', build: async () => CARPLAY_TEXT },
@@ -1068,7 +1084,7 @@ async function handlePrivate(message, env) {
         return;
       }
       if (matchAudioAsk(message)) {
-        await sendMessage(env, chatId, AUDIO_TEXT, false, null, PANEL_KEYBOARD);
+        await sendMessage(env, chatId, AUDIO_TEXT, false, null, audioListKeyboard());
         return;
       }
       await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
@@ -2933,7 +2949,7 @@ const PREVIEWS = [
   { id: 'install', label: '📦 文件说明', where: 'group', text: async () => installText(), kb: 'panel' },
   { id: 'coda', label: '📲 怎么装 Coda', where: 'group', text: async () => codaText(), kb: 'panel' },
   { id: 'ask', label: '💬 随口问的回复', where: 'group', text: async () => sourceBrief(), kb: 'panel' },
-  { id: 'audio', label: '🎵 音源卡', where: 'group', text: async () => AUDIO_TEXT, kb: 'panel' },
+  { id: 'audio', label: '🎵 音源卡', where: 'group', text: async () => AUDIO_TEXT, kb: async () => audioListKeyboard() },
   { id: 'carplay', label: '📢 CarPlay 卡', where: 'group', text: async () => CARPLAY_TEXT, kb: 'panel' },
   { id: 'island', label: '📢 灵动岛卡', where: 'group', text: async () => ISLAND_TEXT, kb: 'panel' },
   { id: 'modified', label: '🧩 群友二改版', where: 'group', text: async () => MODIFIED_TEXT, kb: 'modified' },
@@ -3021,7 +3037,7 @@ async function cardText(kind, env) {
 
 // ---------------- 按钮点击 ----------------
 
-const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'source', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate', 'p:carplay': 'carplay', 'p:island': 'island', 'p:orig': 'original', 'p:modified': 'modified' };
+const CALLBACK_KINDS = { 'p:audio': 'audio', 'p:source': 'source', 'p:plugins': 'source', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate', 'p:carplay': 'carplay', 'p:island': 'island', 'p:orig': 'original', 'p:modified': 'modified' };
 
 async function answerCallback(env, id, text) {
   const body = { callback_query_id: id };
@@ -3903,7 +3919,7 @@ function matchCarPlayAsk(message) {
 }
 
 /** 只给他本人发一份 CarPlay 说明，然后把那条问句删掉（别人看不到答案，留着只是一句悬空提问） */
-async function answerQuietAsk(message, env, keyPrefix, text, kind) {
+async function answerQuietAsk(message, env, keyPrefix, text, kind, kb) {
   const chat = message.chat || {};
   const userId = (message.from || {}).id;
   if (!userId) return;
@@ -3912,8 +3928,8 @@ async function answerQuietAsk(message, env, keyPrefix, text, kind) {
   if (await cached(key)) return;
   await remember(key, 600);
 
-  const delivered = (await sendEphemeral(env, chat.id, userId, text, PANEL_KEYBOARD))
-    || (await sendMessage(env, String(userId), text, false, null, PANEL_KEYBOARD));
+  const delivered = (await sendEphemeral(env, chat.id, userId, text, kb || PANEL_KEYBOARD))
+    || (await sendMessage(env, String(userId), text, false, null, kb || PANEL_KEYBOARD));
 
   if (delivered && kind === 'strong' && message.message_id) {
     await deleteMessage(env, chat.id, message.message_id);
@@ -3983,7 +3999,7 @@ function matchAudioAsk(message) {
 }
 
 async function answerAudioAsk(message, env, kind) {
-  return answerQuietAsk(message, env, 'ask-audio', AUDIO_TEXT, kind);
+  return answerQuietAsk(message, env, 'ask-audio', AUDIO_TEXT, kind, audioListKeyboard());
 }
 
 // ---------------- 新人进群 ----------------
