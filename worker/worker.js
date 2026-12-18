@@ -1877,7 +1877,20 @@ async function handleGroupCommand(message, env, ctx) {
       await guardGroupSpam(message, env);
       return;
     }
-    await sendEphemeral(env, chat.id, userId, await spamTestText(env, arg));
+    const target = message.reply_to_message || null;
+    if (arg) {
+      await sendEphemeral(env, chat.id, userId, await spamTestText(env, arg));
+    } else if (target) {
+      // 回复某条广告 +「@我 广告」：这是在给这条定性，不只想看结论
+      await sendEphemeral(env, chat.id, userId, await spamActOnReply(env, chat, target));
+    } else {
+      await sendEphemeral(env, chat.id, userId, [
+        '想让我判哪条，两种说法都行：',
+        '',
+        '· 点那条消息「回复」，发「广告」',
+        '· 或者把原文跟在我后面：@我 广告 原文',
+      ].join('\n'));
+    }
     if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
@@ -2150,6 +2163,84 @@ async function spamTestText(env, raw) {
   if (verdict.cached) lines.push('（用的是 6 小时内的旧结论）');
   lines.push('');
   lines.push('注意：这条要是刚进群的新人发的，可疑会直接升级成删。');
+  return lines.join('\n');
+}
+
+/**
+ * 管理员「回复某条消息 + @我 广告」：判定 + 处理。
+ * 这种场景几乎全是自动规则漏网之后人工发现的，所以管理员的话算数——能删就删，
+ * 只留一个例外：规则和模型都明确说「不是广告」，那是他自己的规则在反对，别硬删。
+ * 顺手把原文回显出来，他直接复制转发就能让我补规则。
+ */
+async function spamActOnReply(env, chat, target) {
+  const text = spamText(target);
+  const from = (target && target.from) || {};
+  const who = [from.first_name, from.last_name].filter(Boolean).join(' ') || '这个人';
+  const uname = from.username ? ` @${from.username}` : '';
+  const lines = ['🧪 判完了', '', `对象：${who}${uname}`];
+
+  if (!text) {
+    lines.push('', '这条没有文字内容（纯图/文件/语音），我不判这种东西。要删就长按手动删。');
+    return lines.join('\n');
+  }
+  if (from.is_bot) {
+    lines.push('', '这是我自己的消息，不判。');
+    return lines.join('\n');
+  }
+
+  const shaped = spamScore(text);
+  lines.push(`结构得分 ${shaped.score} 分${shaped.why.length ? `（${shaped.why.join('、')}）` : '（没有任何特征）'}`);
+  lines.push('');
+
+  const newbie = from.id ? await spamNewbie(from.id) : false;
+  const blocked = from.id ? (await spamBlockList(env)).includes(String(from.id)) : false;
+  const exempt = spamExemptAuthor(target);
+  const hit = spamRules(text, newbie);
+  let willDelete = false;
+
+  if (blocked) {
+    lines.push('🚫 此人在黑名单里 → 删');
+    willDelete = true;
+  } else if (exempt) {
+    lines.push('⚠️ 这个人是已知作者（二改/管理员），平时我不判他的消息');
+    lines.push('既然你说了，就按你的来 → 删');
+    willDelete = true;
+  } else if (!hit) {
+    lines.push('⚠️ 我的规则漏了这条（没有特征命中）');
+    lines.push('按你的判定 → 删');
+    willDelete = true;
+  } else if (hit.level === 'hard') {
+    lines.push(`🚫 硬特征（${hit.reason}）→ 删`);
+    willDelete = true;
+  } else {
+    lines.push(`⚠️ 可疑（${hit.reason}）`);
+    const verdict = await spamJudge(env, text);
+    if (verdict.verdict === false) {
+      lines.push('🤖 模型：不是广告 → 没动');
+    } else {
+      lines.push(verdict.verdict === true ? '🤖 模型：是广告 → 删' : '🤖 模型没给结论 → 按你的判定，删');
+      willDelete = true;
+    }
+  }
+
+  if (!willDelete) {
+    lines.push('', '这条我没删。你要是坚持，长按自己删就行。');
+    return lines.join('\n');
+  }
+
+  const ok = await deleteMessage(env, chat.id, target.message_id);
+  lines.push('');
+  if (!ok) {
+    lines.push('⚠️ 删不掉 —— 我在这个群没有「删除消息」权限，去群设置给我勾上。');
+    await spamNoteNoPerm(env);
+    return lines.join('\n');
+  }
+
+  lines.push('🧹 删掉了');
+  if (!hit && !blocked) {
+    lines.push('', '这条是漏网的。把下面原文发我，我补进规则：');
+    lines.push(`「${text.slice(0, 300)}」`);
+  }
   return lines.join('\n');
 }
 
