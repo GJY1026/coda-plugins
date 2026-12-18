@@ -242,6 +242,13 @@ const MODIFIED_SLOTS = [
     defaultUrl: 'https://t.me/c/5717500651/27731',
     hint: /haoziweizi|耗子尾汁/i,
   },
+  {
+    // 五月天（@TheSkyJie，ID 5223276656）：映匣 UI 版二改
+    key: 'dyn-5223276656',
+    who: '五月天',
+    defaultUrl: 'https://t.me/c/5717500651/27844',
+    hint: /TheSkyJie|五月天/i,
+  },
 ];
 
 /** 每位作者的版本路子，一句话写在按钮上；没登记的就只显示「昵称 二改」 */
@@ -251,6 +258,7 @@ const MODIFIED_TAGS = {
   'dyn-8839627849': '插件注入版', // Jiu Meizi
   'dyn-581826304': 'UI优化版',    // zhay
   'dyn-2140932684': '安卓车机版', // 耗子尾汁
+  'dyn-5223276656': '映匣UI版',   // 五月天
 };
 
 /** 按钮文字只有一种写法：作者昵称 + 二改 · 备注 */
