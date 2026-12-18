@@ -26,11 +26,11 @@
     {
       "id": "applemusic-cn",
       "name": "Apple Music 国区",
-      "version": "0.8.7",
+      "version": "0.9.0",
       "description": "【国区特供】目录内容固定取中国大陆区：搜索、浏览、榜单、首页推荐都按国区下发，登录外区 Apple Music 账号也显示国区资源；资料库仍是该账号自己的歌单与收藏。播放时插件到网易云 / 咪咕找同一录音的完整音频，歌词取同一条录音。可与国际版同时安装、各自独立登录。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
-      "sha256": "cc89c1ae7161c29e276c5a89c6279823f3efcfe9904da0602b22b2e1a55d5f61",
+      "sha256": "9fddf276f89115f2afb9650dfc41781793049b92a28dc9195ad9ee6e3b20e7c6",
       "channel": "stable",
       "tag": "正式版"
     },
