@@ -1074,7 +1074,22 @@ async function handlePrivate(message, env) {
   const text = (message.text || '').trim();
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
-  if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
+  if (command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
+    const arg = text.replace(/^\/(?:测|测广告|spamtest|test)(?:@\w+)?\s*/i, '').trim();
+    await sendMessage(env, chatId, await spamTestText(env, arg), false, null, ADMIN_KEYBOARD);
+  } else if (command === '/广告关' || command === '/关广告' || command === '/spamoff') {
+    const ok = await spamSwitch(env, true);
+    await sendMessage(env, chatId, ok
+      ? '⏸ 广告拦截已关。\n群里不会再删任何消息，也不会再拿可疑的来问你。\n要开回来发「/广告开」。'
+      : '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+  } else if (command === '/广告开' || command === '/开广告' || command === '/spamon') {
+    const ok = await spamSwitch(env, false);
+    await sendMessage(env, chatId, ok
+      ? '✅ 广告拦截已开。\n照旧：硬特征直接删，可疑的先问模型，拿不准的才发卡给你。'
+      : '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+  } else if (command === '/广告' || command === '/广告状态' || command === '/spam') {
+    await sendMessage(env, chatId, await spamStatusText(env), false, null, ADMIN_KEYBOARD);
+  } else if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
     // 面板 + 按钮一起发；万一按钮被 Telegram 拒了，退回纯文字也得让他看见东西
     const panel = await adminPanelText(env);
     const sentOk = await sendMessage(env, chatId, panel, false, null, adminKeyboard(await intakePaused(env)));
@@ -1115,8 +1130,14 @@ async function handlePrivate(message, env) {
     const sent = await sendDonate(env, chatId, null);
     if (!sent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
   } else {
-    // 不认识的私聊内容 → 就是开场白（关于/简介用的是同一份，别让人三处看到三种话）
-    await sendMessage(env, chatId, PRIVATE_HELLO, false, null, ADMIN_KEYBOARD);
+    // 直接把广告原文粘过来，就当他想让我试判——不用记命令。
+    // 不是广告才走开场白，免得「发什么都是欢迎语」让人以为机器人没听
+    if (spamRules(text, false)) {
+      await sendMessage(env, chatId, await spamTestText(env, text), false, null, ADMIN_KEYBOARD);
+    } else {
+      // 不认识的私聊内容 → 就是开场白（关于/简介用的是同一份，别让人三处看到三种话）
+      await sendMessage(env, chatId, PRIVATE_HELLO, false, null, ADMIN_KEYBOARD);
+    }
   }
 }
 
@@ -1789,6 +1810,8 @@ function groupCommand(text) {
   if (bare === 'source') return 'source';
   if (bare === 'plugins' || bare === 'list') return 'source';   // 清单已并进插件源卡
   if (bare === 'install') return 'install';
+  // 「/测 原文」：试判一条消息，只回管理员
+  if (bare === '测' || bare === '测广告' || bare === 'test' || bare === 'spamtest') return 'probe';
   if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'menu';
   if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'donate';
   if (WELCOME_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'welcome';
@@ -1833,6 +1856,23 @@ async function handleGroupCommand(message, env, ctx) {
   if (!userId) return;
 
   const kind = groupCommand(message.text);
+
+  // 试判：群里 @我 发「/测 原文」，结论只给管理员一个人看，他那条指令也撤掉，不在群里刷屏
+  if (kind === 'probe') {
+    const arg = String(message.text || '')
+      .replace(new RegExp(`^@${BOT_USERNAME}[,\\s]+`, 'i'), '')
+      .replace(/^\/(?:测|测广告|test|spamtest)(?:@\w+)?\s*/i, '')
+      .trim();
+    const isAdmin = env.ADMIN_CHAT_ID && String(userId) === String(env.ADMIN_CHAT_ID);
+    if (!isAdmin) {
+      await sendEphemeral(env, chat.id, userId, '这个命令只有管理员能用。');
+    } else {
+      await sendEphemeral(env, chat.id, userId, await spamTestText(env, arg));
+    }
+    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    return;
+  }
+
   const card = await cardPayload(kind, env);
 
   // 赞助：图不能走 ephemeral，先私发两张码；私发不出去再给一条带说明的文字卡
@@ -2019,6 +2059,89 @@ async function spamAddBlock(env, uid) {
   } catch {
     return false;
   }
+}
+
+/** 一键开关：写完 KV 顺手把 5 分钟读缓存对齐，点完立刻生效，不用等下一轮 */
+async function spamSwitch(env, off) {
+  try {
+    if (off) await env.STATS.put(SPAM_OFF_KEY, String(Date.now()));
+    else await env.STATS.delete(SPAM_OFF_KEY);
+    await rememberValue('spam-flag', off ? 'on' : 'off', 300);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function spamStatusText(env) {
+  const off = await spamOff(env);
+  const blocked = await spamBlockList(env);
+  return [
+    '🛡 广告拦截',
+    '',
+    off ? '⏸ 已关——一条都不删，也不会来问你' : '✅ 开着',
+    `黑名单：${blocked.length ? blocked.join('、') : '空'}`,
+    '',
+    '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
+    '开关：「/广告关」「/广告开」。',
+  ].join('\n');
+}
+
+/**
+ * 试判：把一条原文交给现在的规则跑一遍，只回结论。
+ * 不删消息、不动黑名单。唯一的副作用是把「这条文案模型怎么判」写进 6 小时缓存，
+ * 以后同一条真发到群里就不用再花一次 AI 调用。
+ * 新人身份这里按老成员算（试判时不知道是谁发的），所以命中可疑时会额外提醒一句。
+ */
+async function spamTestText(env, raw) {
+  const text = String(raw || '').trim().slice(0, 1200);
+  if (!text) {
+    return [
+      '🧪 试判',
+      '',
+      '把消息原文直接粘给我就行，不用加命令；群里可以 @我 发「/测 原文」，结论只有你看得见。',
+      '',
+      '我会告诉你：命中哪一档、结构得几分、模型怎么判、换个普通群友发会不会被删。',
+      '只判不删，也不会拉黑谁。',
+    ].join('\n');
+  }
+
+  const shaped = spamScore(text);
+  const lines = ['🧪 试判结果', ''];
+  lines.push(`结构得分 ${shaped.score} 分${shaped.why.length ? `（${shaped.why.join('、')}）` : '（没有任何特征）'}`);
+  lines.push('');
+
+  if (await spamOff(env)) {
+    lines.push('⏸ 不过拦截整体是关着的，这条不会被删。要开回来发「/广告开」。');
+    return lines.join('\n');
+  }
+
+  const hit = spamRules(text, false);
+  if (!hit) {
+    lines.push('✅ 拦不住');
+    lines.push('');
+    lines.push('换个普通群友发，这条会原样留在群里。要拦就把原文发我，我给它补一条。');
+    return lines.join('\n');
+  }
+
+  if (hit.level === 'hard') {
+    lines.push(`🚫 直接删（${hit.reason}）`);
+    lines.push('');
+    lines.push('硬特征，不过模型，发出来就删，顺带给你一张卡。');
+    lines.push('刚进群 30 分钟内的新人发同一个词，也是这一档。');
+    return lines.join('\n');
+  }
+
+  lines.push(`⚠️ 可疑 · ${hit.reason}`);
+  lines.push('');
+  const verdict = await spamJudge(env, text);
+  if (verdict.verdict === true) lines.push('🤖 模型：是广告 → 删掉并报你');
+  else if (verdict.verdict === false) lines.push('🤖 模型：不是广告 → 放行');
+  else lines.push('🤖 模型没给出结论 → 不删，只发卡问你');
+  if (verdict.cached) lines.push('（用的是 6 小时内的旧结论）');
+  lines.push('');
+  lines.push('注意：这条要是刚进群的新人发的，可疑会直接升级成删。');
+  return lines.join('\n');
 }
 
 /** 入群时间（进群欢迎时记的），用来给新人抬一档敏感度；读不到就当老成员 */
