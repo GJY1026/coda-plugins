@@ -1,4 +1,4 @@
-run: 50334187583  commit: 274c7bcca380bd06ddd4f9a3c4ede0e0284b8baa
+run: 50334573641  commit: d92b53e144198cf036281479d0b1f10babea5aa5
 --- 部署输出 ---
 [1/5] 上传 worker.js
 [提醒] 读不到现有绑定，按默认绑定上传： 缺少 CF_ACCOUNT_ID
