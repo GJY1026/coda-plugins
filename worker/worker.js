@@ -1931,6 +1931,28 @@ const SPAM_SOFT = [
 // 所以它只负责「把消息送去让模型看一眼」，删不删由模型说了算
 const SPAM_HINT = /(?:私我|私信我|加我|名额|限时|免费领|领券|优惠券|带你赚|月入|接单)/;
 
+// 第四档：招募/引流结构。这类广告不写「日赚」「刷单」，改用同音字（收洣=收米、吴须压=无需押）
+// 加 @用户名 拉人，单看哪个词都正常，所以改成凑分：够 4 分才送去让模型读语义。
+const SPAM_RECRUIT = /(?:来做|过来做|找人|招人|需要人|都可做|都可以做|散户|车队|群演|兼职|代理|跟着做|带你做)/;
+const SPAM_PAY = /(?:给\s*[一二三四五六七八九十百千\d]+|[一二三四五六七八九十百千\d]+\s*(?:元|块|个|条|次|天|单|群|一个))/;
+const SPAM_AVOID = /(?:无需|吴须|不用押|免押|包过|包教|零门槛|无门槛)/;
+const SPAM_TOPIC_OK = /(?:插件|歌词|音源|安装|装法|封面|播放|版本|更新|Coda|CarPlay|灵动岛|歌单|专辑)/i;
+const SPAM_ASK_WORD = /(?:怎么|如何|为什么|能不能|可以吗|[?？])/;
+
+/** 结构打分：只决定「要不要请模型看一眼」，绝不直接删。分数够了就走 soft。 */
+function spamScore(text) {
+  let score = 0;
+  const why = [];
+  if (/@[A-Za-z0-9_]{4,}/.test(text)) { score += 2; why.push('@账号'); }
+  if (SPAM_RECRUIT.test(text)) { score += 2; why.push('招募话术'); }
+  if (SPAM_PAY.test(text)) { score += 2; why.push('报酬承诺'); }
+  if (SPAM_AVOID.test(text)) { score += 1; why.push('规避表述'); }
+  if (text.length <= 80) { score += 1; why.push('短消息'); }
+  if (SPAM_TOPIC_OK.test(text)) { score -= 2; why.push('本群主题'); }
+  if (SPAM_ASK_WORD.test(text)) { score -= 3; why.push('在提问'); }
+  return { score, why };
+}
+
 // 正常语境里本来就有的域名，带这些就不算「可疑外链」
 // 特别注意 t.me/c/：群内消息深链，插件源和二改面板天天在用，绝不能当广告
 const SPAM_HOST_OK = /(?:github\.com|githubusercontent\.com|gitee\.com|doubao\.com|doubaocdn\.com|bilibili\.com|youtube\.com|pan\.baidu\.com|aliyundrive\.com|123pan\.com|lanzou[a-z]?\.com|quark\.cn|weiyun\.com|icloud\.com|t\.me\/c\/)/i;
@@ -2019,6 +2041,8 @@ function spamRules(text, newbie) {
     return { level: 'soft', reason: why };
   }
   if (SPAM_HINT.test(text)) return { level: 'soft', reason: '推广语气' };
+  const shaped = spamScore(text);
+  if (shaped.score >= 4) return { level: 'soft', reason: `招募/引流结构（${shaped.why.join('、')}）` };
   return null;
 }
 
@@ -2032,10 +2056,23 @@ async function spamJudge(env, text) {
   try {
     const result = await env.AI.run(INTENT_MODEL, {
       messages: [
-        { role: 'system', content: '判断一条群消息是不是广告、推广或引流。只回 YES 或 NO。讨论插件、求助、反馈问题、闲聊都回 NO。' },
+        {
+          role: 'system',
+          content:
+            '判断一条群消息是不是广告、推广或引流，只回 YES 或 NO。'
+            + '注意对方会用同音字、错别字、生僻字规避（如「收洣」=收米、「吴须压」=无需押、「码邦」=码帮），'
+            + '读意思不要读字面。招募兼职、拉人进群给报酬、留 @用户名 让人私聊的，都算广告。'
+            + '讨论插件、求助、反馈问题、闲聊、互相 @ 问题，都回 NO。',
+        },
         { role: 'user', content: '消息：「出个稳赚项目，日结，私我」' },
         { role: 'assistant', content: 'YES' },
+        { role: 'user', content: '消息：「徕点码邦收洣，散户个马或车对都可 @tus25a」' },
+        { role: 'assistant', content: 'YES' },
+        { role: 'user', content: '消息：「手脚灵活的过来做群演 一个群给二十，吴须压 @mrisa158」' },
+        { role: 'assistant', content: 'YES' },
         { role: 'user', content: '消息：「这个插件的封面图为什么是灰的」' },
+        { role: 'assistant', content: 'NO' },
+        { role: 'user', content: '@某人 这个源怎么加，一直提示失败' },
         { role: 'assistant', content: 'NO' },
         { role: 'user', content: '消息：「新版本 0.8.6 修了逐字歌词，链接在置顶」' },
         { role: 'assistant', content: 'NO' },
