@@ -1074,7 +1074,10 @@ async function handlePrivate(message, env) {
   const text = (message.text || '').trim();
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
-  if (command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
+  // 私聊也认「广告 原文」这个前缀，跟群里 @我 广告 一致，省得两处记两套说法
+  if (/^广告[\s,，:：]/.test(text)) {
+    await sendMessage(env, chatId, await spamTestText(env, text.replace(/^广告[\s,，:：]+/, '').trim()), false, null, ADMIN_KEYBOARD);
+  } else if (command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
     const arg = text.replace(/^\/(?:测|测广告|spamtest|test)(?:@\w+)?\s*/i, '').trim();
     await sendMessage(env, chatId, await spamTestText(env, arg), false, null, ADMIN_KEYBOARD);
   } else if (command === '/广告关' || command === '/关广告' || command === '/spamoff') {
@@ -1794,6 +1797,9 @@ function groupCommand(text) {
     .replace(new RegExp(`@${BOT_USERNAME}$`, 'i'), '') // 「/菜单@机器人」这种结尾点名的也认
     .trim();
   if (!value) return null;
+  // 「@我 广告 原文」= 试判一条消息。必须「广告」单独成词（后面跟空白/冒号，或者就到头），
+  // 「广告词」「这个广告怎么样」这类正常说话不能误伤
+  if (value === '广告' || /^广告[\s,，:：]/.test(value)) return 'probe';
   if (SOURCE_WORDS.includes(value)) return 'source';
   if (LIST_WORDS.includes(value)) return 'source';
   if (INSTALL_WORDS.includes(value)) return 'install';
@@ -1861,14 +1867,17 @@ async function handleGroupCommand(message, env, ctx) {
   if (kind === 'probe') {
     const arg = String(message.text || '')
       .replace(new RegExp(`^@${BOT_USERNAME}[,\\s]+`, 'i'), '')
+      .replace(/^广告[\s,，:：]*/i, '')
       .replace(/^\/(?:测|测广告|test|spamtest)(?:@\w+)?\s*/i, '')
       .trim();
     const isAdmin = env.ADMIN_CHAT_ID && String(userId) === String(env.ADMIN_CHAT_ID);
     if (!isAdmin) {
-      await sendEphemeral(env, chat.id, userId, '这个命令只有管理员能用。');
-    } else {
-      await sendEphemeral(env, chat.id, userId, await spamTestText(env, arg));
+      // 别人发这句不能白放过——否则「@我 广告 <广告正文>」就成了一条绕过拦截的后门，
+      // 所以照样交回广告检测，只是不给判定结果
+      await guardGroupSpam(message, env);
+      return;
     }
+    await sendEphemeral(env, chat.id, userId, await spamTestText(env, arg));
     if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
