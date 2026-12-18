@@ -2215,12 +2215,12 @@ async function spamActOnReply(env, chat, target) {
   } else {
     lines.push(`⚠️ 可疑（${hit.reason}）`);
     const verdict = await spamJudge(env, text);
-    if (verdict.verdict === false) {
-      lines.push('🤖 模型：不是广告 → 没动');
-    } else {
-      lines.push(verdict.verdict === true ? '🤖 模型：是广告 → 删' : '🤖 模型没给结论 → 按你的判定，删');
-      willDelete = true;
-    }
+    // 管理员亲手指认过了，模型的意见就只当参考，不再一票否决——
+    // 不然「我说这是广告」和「它没删」自相矛盾，谁都不知道该信谁
+    if (verdict.verdict === true) lines.push('🤖 模型：也判成广告 → 删');
+    else if (verdict.verdict === false) lines.push('🤖 模型：觉得不像广告，但你是管理员 → 按你说的删');
+    else lines.push('🤖 模型没给结论 → 按你的判定，删');
+    willDelete = true;
   }
 
   if (!willDelete) {
