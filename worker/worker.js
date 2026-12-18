@@ -4147,15 +4147,11 @@ function welcomeText() {
   return [
     '👋 欢迎来到 Coda Music',
     '',
-    'Coda 是开源的原生 SwiftUI 音乐客户端支持（iPhone / iPad / Mac），源码在：',
-    'github.com/Wow-CaiCai/Coda',
+    'Coda 是开源的原生 iOS / iPadOS / macOS 音乐客户端',
+    '源码：github.com/Wow-CaiCai/Coda',
     '',
-    '新版登录页空白是因为没有装 Coda 插件，可以点击下方按钮获取插件源',
-    '',
-    '💬 要找 Coda 小助理帮手的话',
-    '',
-    '在群里或私聊我发「菜单」两字',
-    '或者点击下方按钮',
+    '登录页空白就是还没装插件：点「🔗 插件源」加源，功能才会出现',
+    '要听歌，再点「🎵 音源」',
   ].join('\n');
 }
 
