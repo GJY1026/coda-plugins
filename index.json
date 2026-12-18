@@ -2,6 +2,17 @@
   "name": "锅小洋的coda插件源",
   "plugins": [
     {
+      "id": "aloha-channels",
+      "name": "映匣",
+      "version": "2.3.4",
+      "description": "映匣：只做播放解析——运行时读取 bright-harbor.pages.dev/v1/tvbox.json 的 yingxiaMusic，全部六个通道咪咕/念心/VKeys/GD音乐台/星海/HYW 按源的 order/primaries 顺序解析，不删减；HYW 填密钥后启用。GD音乐台仅限个人非商业、每5分钟50次；星海只在其他通道失败时用。内容目录（QQ/网易/酷我/咪咕/Apple 搜索、排行榜、推荐歌单、新专辑、专辑与歌手、歌词）在宿主本身，按映匣；安装后来源与账号音乐类的推荐音源对应这里的渠道。无登录。",
+      "author": "Aloha",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/aloha-channels.codaplugin",
+      "sha256": "cbcd6f70bae8781d37f9b0b827eb6daf3d813bb0f71f28f5cea16dc92049b717",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "applemusic",
       "name": "Apple Music",
       "version": "0.8.6",
@@ -108,6 +119,17 @@
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/spotify.codaplugin",
       "sha256": "c7b4cab534f2d3c71d28f1f6c9790ec29ee7c7f598734531b26f977338143a2f",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "version": "1.3.23",
+      "description": "Aloha 的 YouTube 插件：可收藏公开播放列表（粘贴公开歌单链接即可收藏播放），支持搜索歌曲/歌单/MV、登录、音乐库、推荐、探索、歌词与评论；未登录也可游客使用。部分曲目需用官方播放器。",
+      "author": "Aloha",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/youtube.codaplugin",
+      "sha256": "3757f017c73933020bff79eafe80f39d70fe8cd1e5c79bc99f14a875453769e8",
       "channel": "stable",
       "tag": "正式版"
     },
