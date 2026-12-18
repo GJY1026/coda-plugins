@@ -24,6 +24,17 @@
       "tag": "正式版"
     },
     {
+      "id": "applemusic-cn",
+      "name": "Apple Music 国区",
+      "version": "0.8.6",
+      "description": "【国区特供】目录内容固定取中国大陆区：搜索、浏览、榜单、首页推荐都按国区下发，登录外区 Apple Music 账号也显示国区资源；资料库仍是该账号自己的歌单与收藏。播放时插件到网易云 / 咪咕找同一录音的完整音频，歌词取同一条录音。可与国际版同时安装、各自独立登录。",
+      "author": "锅小洋",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
+      "sha256": "4ab9217f9734edcf3d95b250a11adc81e19e60018ee0e8adf77c2759622a8dfb",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "bilibili",
       "name": "Bilibili",
       "version": "1.2.6",
