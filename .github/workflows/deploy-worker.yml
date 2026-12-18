@@ -1,0 +1,67 @@
+name: 部署 Worker
+
+# 只保留手动触发和本文件自身变更；worker.js 回填产生的提交不会再触发，避免自己套自己
+on:
+  workflow_dispatch:
+    inputs:
+      worker_src:
+        description: 'worker.js 下载地址（留空用默认分发直链）'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-worker.yml'
+      - 'tools/deploy_worker.py'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 取最新 worker.js
+        env:
+          SRC: ${{ github.event.inputs.worker_src }}
+        run: |
+          URL="${SRC:-https://aka.doubaocdn.com/s/IOPptMnvHI}"
+          echo "下载：$URL"
+          curl -fsSL "$URL" -o worker/worker.js
+
+      - name: 内容闸门
+        run: |
+          node --check worker/worker.js
+          grep -q "p:audio" worker/worker.js
+          grep -q "AUDIO_SOURCES" worker/worker.js
+          echo "OK，$(wc -c < worker/worker.js) 字节"
+
+      - name: 部署到 Cloudflare
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python3 tools/deploy_worker.py
+
+      - name: worker.js 回填仓库
+        run: |
+          git config user.name "coda-plugins bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add worker/worker.js
+          if git diff --cached --quiet; then
+            echo "内容一致，不用回填"
+          else
+            git commit -m "worker.js 回填（来自部署源）"
+            git push
+          fi
