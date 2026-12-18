@@ -23,13 +23,33 @@ const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json
 const BOT_USERNAME = 'codaxiaozhulibot';
 
 // 音源文件所在的那条群消息（群内链接，群外账号打不开）
-const AUDIO_MSG_URL = 'https://t.me/c/5717500651/25083';
+const AUDIO_MSG_URL = 'https://t.me/c/5717500651/26612';
+
+// 群内消息直达：统一用 t.me/c/ 链接（tg://openmessage 实测在手机上打不开，别再用）。
+function msgDeepLink(messageId) {
+  // 群里的普通消息链接：TG 客户端里点会直接跳到那条，网页端未登录会提示登录
+  return `https://t.me/c/5717500651/${messageId}`;
+}
 
 // 群友看到的面板：一个按钮顶一条指令，不想打字就点
 const HELP_GROUP = `🗂 Coda 插件源 · 小助理
 
-要源、要音源、学装法、CarPlay / 灵动岛说明、赞助作者，都在下面这几个按钮里。
+要源、要音源、学装法、CarPlay / 灵动岛说明、Coda 原版、群友二改版、赞助作者，都在下面这几个按钮里。
 点一下就行，不用打字。`;
+
+// 群里有人 @ 机器人但没说具体东西：把面板公开摆出来，让不会触发的人也能看见；
+// 他们点按钮后的回复还是只有自己可见（p:* 走 ephemeral），这张卡片和引它的那条 @ 1 分钟后自动撤
+// 面板正文分两种：只推给本人的（删不掉，就别承诺撤）、公开摆出来的（1 分钟连 @ 一起撤）
+const PUBLIC_PANEL_TEXT = `${HELP_GROUP}
+
+（点下面的按钮，回复只有你自己看得见。这张卡也只推给你一个人，群里别人看不到。）`;
+const PUBLIC_PANEL_TEXT_PUB = `${HELP_GROUP}
+
+（点下面的按钮，回复只有你自己看得见。这张卡和我头上那条 @，1 分钟后一起撤掉。）`;
+
+const PANEL_KEY_PREFIX = 'panel:';            // 一批待删消息一个 key：panel:<到期毫秒>:<群id>:<消息id,消息id…>
+const PANEL_DUE_KEY = 'meta:panel_due';       // 最早要到期的时刻；没有它就不 list，省 KV 的 list 额度
+const PANEL_TTL = 1 * 60 * 1000;              // 公开面板活 1 分钟（cron 每分钟扫，实际 1~2 分钟内消失）
 
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
@@ -37,6 +57,8 @@ const PANEL_KEYBOARD = {
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', url: AUDIO_MSG_URL }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
     [{ text: '📢 关于 CarPlay', callback_data: 'p:carplay' }, { text: '📢 关于灵动岛', callback_data: 'p:island' }],
+    [{ text: '🎧 Coda 原版', callback_data: 'p:orig' }],
+    [{ text: '🧩 群友二改版', callback_data: 'p:modified' }],
     // 赞助永远放最后一行，不跟别的按钮挤位置
     [{ text: '❤️ 赞助 Coda 作者', callback_data: 'p:donate' }],
   ],
@@ -93,6 +115,179 @@ ${AUDIO_MSG_URL}
 
 点不开多半是账号不在群里 —— 这是群内消息链接，群外打不开。`;
 
+// Coda 原版：正式版 / 测试版各指一条群消息，同样是 KV 说了算，作者发新版自动跟上
+const ORIGINAL_MSG_KEY = 'meta:original_msg';          // { stable: {...}, beta: {...} }
+const ORIGINAL_UID = '7927277791';                     // 糖纸 包不住的甜（原版作者），只有他发的算原版
+const ORIGINAL_DEFAULT = {
+  stable: { msgId: 16615, url: 'https://t.me/c/5717500651/16615' },
+  beta: { msgId: 19138, url: 'https://t.me/c/5717500651/19138' },
+};
+
+const ORIGINAL_TEXT = `🎧 Coda 原版
+
+作者自己发的原版，不掺群友改动。
+
+正式版：日常用，稳定。
+测试版：新功能先上，可能崩、可能闪退，介意就别装。
+
+按钮每次都指向作者最新发的那条，不用自己翻历史。`;
+
+/** 原版卡上的两个按钮：正式版在上，测试版在下；链接全从 KV 读，改了链接不用重发卡 */
+async function originalKb(env) {
+  const map = await readOriginalMap(env);
+  const rows = [];
+  if (map.stable && map.stable.url) rows.push([{ text: '最新正式版', url: map.stable.url }]);
+  if (map.beta && map.beta.url) rows.push([{ text: '最新测试版', url: map.beta.url }]);
+  return { inline_keyboard: rows };
+}
+
+// 群友二改版：每个作者一个按钮，指到哪条由 KV 说了算，换链接不用重发置顶卡
+const MODIFIED_MSG_KEY = 'meta:modified_msg';          // { "<slot>": {url,msgId,at,fromId,fromName,file} }
+const MODIFIED_AUTHOR_KEY = 'meta:modified_author';    // { "<uid>": {slot,name,at} }
+const MODIFIED_NOTE_KEY = 'meta:modified_note';        // { "<slot>": {at,msgId,url,brief,ver} } 作者发过的文字说明
+const MODIFIED_PLAT_KEY = 'meta:modified_plat';        // { "<slot>:<plat>": {url,msgId,at,fromId,fromName,file} }
+const MODIFIED_LINK_KEY = 'meta:modified_link';        // { "<uid>_<msgId>": {url,at} } 作者只发链接时，等他自己点确认
+
+// 作者发链接说更新的两种形态：
+//   ① t.me 的消息链接（含论坛群 /c/<群>/<话题>/<消息>）
+//   ② GitHub Release（他把自己那份二改版放自己仓库里发版，本群只丢一条 release 链接）
+const MODIFIED_TG_LINK_RE = /https?:\/\/t\.me\/(?:c\/\d+|[A-Za-z0-9_]{4,})\/(?:\d+\/)?\d+/i;
+const MODIFIED_GH_RELEASE_RE = /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases(?:\/(?:tag|latest|download)[^\s)]*)?/i;
+
+/** 正文里那条能当「新版」的链接：必须同时有更新字样或版本号，闲聊里随手贴的链接不认 */
+function modifiedLinkTarget(text) {
+  const said = String(text || '');
+  if (!said) return null;
+  // GitHub Release 本身就是「发版」这个动作，不用再要求写更新日志
+  const gh = said.match(MODIFIED_GH_RELEASE_RE);
+  if (gh) return gh[0];
+  // 群里那条 t.me 链接只是「指路」，得配一句更新说明或版本号才算
+  const tg = said.match(MODIFIED_TG_LINK_RE);
+  if (!tg) return null;
+  if (!MODIFIED_NOTE_RE.test(said) && !MODIFIED_VER_RE.test(said)) return null;
+  return tg[0];
+}
+
+/** 链接更新的待确认表：过一天自动清掉，免得一直堆在 KV 里 */
+async function readModifiedPending(env) {
+  try {
+    const raw = await env.STATS.get(MODIFIED_LINK_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return {};
+    const now = Date.now();
+    const out = {};
+    for (const [key, value] of Object.entries(data)) {
+      if (value && Number(value.at) && now - Number(value.at) < 24 * 3600 * 1000) out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** 跨平台版本的叫法：按钮、卡片、询问卡统一从这里取，别再各处手写 */
+const MODIFIED_PLATS = {
+  android: { label: '安卓版' },
+  windows: { label: 'Windows 版' },
+};
+
+// 文件名怎么认平台。iOS 只认 ipa；安卓认 apk/xapk；Windows 必须带 windows/x64 这类字样，
+// 否则群里随便一个 .zip（插件包、素材包）都会被当成 Windows 安装包
+const MODIFIED_PLAT_RULES = [
+  ['ios', /\.(ipa|tipa)$/i],
+  ['android', /\.(apk|apks|xapk)$/i],
+  ['windows', /(windows|win64|win32|x64|x86_64)[^/]*\.(exe|msi|zip|7z)$/i],
+  ['windows', /\.(exe|msi)$/i],
+];
+
+function modifiedPackPlat(fileName) {
+  const name = String(fileName || '');
+  if (!name) return null;
+  for (const [plat, re] of MODIFIED_PLAT_RULES) {
+    if (re.test(name)) return plat;
+  }
+  return null;
+}
+
+/** 二改版的各个作者：key 只在本文件里用，按钮文字统一是「昵称二改版」，不额外加符号 */
+const MODIFIED_SLOTS = [
+  {
+    key: '7obu',
+    who: '7obu',
+    defaultUrl: 'https://t.me/c/5717500651/25193',
+    hint: /7obu/i,
+  },
+  {
+    key: 'robinson',
+    who: 'ℛℴ𝒷𝓈ℴ𝓃',
+    defaultUrl: 'https://t.me/c/5717500651/25496',
+    hint: /robinson|ℛℴ𝒷𝓈ℴ𝓃|罗宾逊/i,
+    // 这位作者同时发安卓版和 Windows 版：点他这行不是直跳，先开他自己的面板，
+    // 面板里 iOS / 安卓 / Windows 各一个按钮，点哪个跳哪条
+    plats: ['android', 'windows'],
+    // 他暂时没做 iOS 版：作者面板里先不摆 iOS 那个按钮。
+    // 哪天他真发了 ipa、确认换上之后，KV 里就有了 iOS 记录，按钮会自动回来
+    hideIos: true,
+    // 默认值可以写消息 id，也可以写完整链接（论坛群的 topic 链接要原样保留 /1/ 那段）
+    platDefaults: {
+      windows: 26776,
+      android: 'https://t.me/c/5717500651/1/24052',
+    },
+  },
+  {
+    // 耗子尾汁（@haoziweizi2022，ID 2140932684）：安卓车机版二改，作品发在群里那条消息里
+    key: 'dyn-2140932684',
+    who: '耗子尾汁',
+    defaultUrl: 'https://t.me/c/5717500651/27731',
+    hint: /haoziweizi|耗子尾汁/i,
+  },
+];
+
+/** 每位作者的版本路子，一句话写在按钮上；没登记的就只显示「昵称 二改」 */
+const MODIFIED_TAGS = {
+  '7obu': '增强Pro版',
+  robinson: '安卓 / Windows 移植版',
+  'dyn-8839627849': '插件注入版', // Jiu Meizi
+  'dyn-581826304': 'UI优化版',    // zhay
+  'dyn-2140932684': '安卓车机版', // 耗子尾汁
+};
+
+/** 按钮文字只有一种写法：作者昵称 + 二改 · 备注 */
+function slotLabel(who, key) {
+  const tag = (key && MODIFIED_TAGS[key]) || '';
+  return tag ? `${who} 二改 · ${tag}` : `${who} 二改`;
+}
+
+const MODIFIED_TEXT = `🧩 群友二改版
+
+这里收的是群友自己改的 Coda，不是官方发行，也不归小助理维护。
+
+点下面的按钮直接跳到群里那条消息，说明和下载都在里面。
+
+⚠️ 二改版可能动过界面或音源逻辑，稳定性和兼容性没人担保；装出问题先找对应的作者，别当成官方 bug。`;
+
+/** 二改版卡上的按钮：一个作者一行；内置两位在前，后来新增的作者接在后面 */
+async function modifiedKb(env) {
+  const map = await readModifiedMap(env);
+  const slots = await readModifiedSlots(env);
+  const rows = [];
+  for (const slot of slots) {
+    const item = map && map[slot.key];
+    const msgId = (item && item.msgId) || Number(String(slot.defaultUrl || '').split('/').pop());
+    // 记录里存的是完整链接就用它（作者的 GitHub Release 直接跳过去），否则按消息 id 拼群内链接
+    const url = (item && item.url) || (msgId ? msgDeepLink(msgId) : '');
+    // 多平台作者：这一行不直跳，点开是他自己的面板，里面再按平台分按钮
+    if ((slot.plats || []).length) {
+      rows.push([{ text: slot.label, callback_data: `p:mods:${slot.key}` }]);
+      continue;
+    }
+    if (!url) continue;
+    rows.push([{ text: slot.label, url }]);
+  }
+  return { inline_keyboard: rows };
+}
+
 const DONATE_TEXT = `❤️ 赞助 Coda 作者
 
 Coda 开源免费，一直靠作者自己维护。
@@ -129,6 +324,8 @@ const GROUP_CARDS = [
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
   { kind: 'carplay', label: '📢 关于 CarPlay', build: async () => CARPLAY_TEXT },
   { kind: 'island', label: '📢 关于灵动岛', build: async () => ISLAND_TEXT },
+  { kind: 'original', label: '🎧 Coda 原版', build: async (env) => ({ text: ORIGINAL_TEXT, kb: await originalKb(env) }) },
+  { kind: 'modified', label: '🧩 群友二改版', build: async (env) => ({ text: MODIFIED_TEXT, kb: await modifiedKb(env) }) },
   { kind: 'donate', label: '❤️ 赞助 Coda 作者', scope: 'private', build: async () => DONATE_TEXT },
   { kind: 'private', label: '💬 私聊面板', scope: 'private', build: async () => PRIVATE_HELLO },
   { kind: 'welcome', label: '👋 欢迎卡', build: async () => welcomeText() },
@@ -139,12 +336,20 @@ const GROUP_CHAT_FALLBACK = '-1005717500651';
 
 async function groupChatId(env) {
   if (env.GROUP_CHAT_ID) return String(env.GROUP_CHAT_ID);
+  // 记在函数自己身上，60 秒内不再读 KV：群消息每条都要问一次「是不是本群」，读额度经不起这么花
+  const now = Date.now();
+  const memo = groupChatId._memo;
+  if (memo && memo.id && now - memo.at < 60 * 1000) return memo.id;
   if (env.STATS) {
     try {
       const remembered = await env.STATS.get('meta:group');
-      if (remembered) return String(remembered);
+      if (remembered) {
+        groupChatId._memo = { id: String(remembered), at: now };
+        return String(remembered);
+      }
     } catch { /* 读不到就用兜底 */ }
   }
+  groupChatId._memo = { id: GROUP_CHAT_FALLBACK, at: now };
   return GROUP_CHAT_FALLBACK;
 }
 
@@ -158,6 +363,7 @@ function adminKeyboard(paused = false) {
       [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
       [{ text: '📜 运行记录', callback_data: 'a:run' }, { text: '👀 预览消息', callback_data: 'a:preview' }],
       [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📌 重发群入口', callback_data: 'a:pin' }],
+      [{ text: '🧩 二改版指向', callback_data: 'a:mod' }],
       [{ text: paused ? '▶️ 恢复收件（现在暂停中）' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
     ],
   };
@@ -450,6 +656,7 @@ export default {
         return indexMirrorResponse(env);
       }
       if (url.pathname === HEALTH_PATH) {
+        const runsKey = request.headers.get('x-selftest-key') || '';
         const out = {
           ok: true,
           bindings: { kv: Boolean(env.STATS), ai: Boolean(env.AI), token: Boolean(env.TG_BOT_TOKEN), repo: Boolean(env.REPO) },
@@ -485,8 +692,47 @@ export default {
         } catch (error) {
           out.pendingCacheError = String(error);
         }
+        // ?ailine=1 + x-selftest-key：看夸/怼今天放行了几条、某个人还在不在冷却（只读，不发消息）
+        if (url.searchParams.has('ailine') && runsKey && runsKey === env.WEBHOOK_SECRET) {
+          const clock = beijingClock();
+          const state = await readAiLineState(env);
+          out.aiLine = {
+            day: clock.day,
+            hour: clock.hour,
+            sentToday: state.total,
+            lastAt: state.all || 0,
+            targets: Object.keys(state.t || {}).length,
+            whitelist: AI_LINE_WHITELIST,
+            froms: Object.keys(state.f || {}).length,
+          };
+          const uid = url.searchParams.get('uid');
+          if (uid) {
+            const rec = state.t[uid] || { at: 0, n: 0 };
+            out.aiLine.targetCooling = Boolean(rec.at) && Date.now() - rec.at < AI_LINE_GAP_TARGET * 1000;
+            out.aiLine.targetToday = Number(rec.n) || 0;
+          }
+        }
         // ?runs=1 + x-selftest-key：看最近几次收件工作流的真实耗时（判断同步快不快，只读）
-        const runsKey = request.headers.get('x-selftest-key') || '';
+        // ?aiprobe=1 + x-selftest-key：看哪个夸人模型现在能用（只读，不往任何聊天里发）
+        if (url.searchParams.has('aiprobe') && runsKey && runsKey === env.WEBHOOK_SECRET) {
+          const models = ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/qwen/qwen2.5-7b-instruct', '@cf/meta/llama-4-scout-17b-16e-instruct'];
+          out.aiProbe = [];
+          for (const model of models) {
+            const startedAt = Date.now();
+            try {
+              const res = await env.AI.run(model, {
+                messages: [
+                  { role: 'system', content: '你只输出一句中文夸奖，20 到 30 个字，不用 emoji，不加引号和解释。' },
+                  { role: 'user', content: '夸夸一个在群里分享自己歌单的人' },
+                ],
+                max_tokens: 80,
+              });
+              out.aiProbe.push({ model, ms: Date.now() - startedAt, text: String((res && (res.response || res.result)) || '').trim() });
+            } catch (error) {
+              out.aiProbe.push({ model, ms: Date.now() - startedAt, error: String((error && error.message) || error) });
+            }
+          }
+        }
         if (url.searchParams.has('runs') && runsKey && runsKey === env.WEBHOOK_SECRET) {
           try {
             const repo = env.REPO || 'GJY1026/coda-plugins';
@@ -562,6 +808,39 @@ export default {
               text: '同步自测（可忽略）',
             },
           });
+        }
+        // 自测口：?mod=1 + x-selftest-key 只看二改版这条线算不算得对，不发任何消息
+        // 用法带参数：?mod=1&name=Coda二改版.ipa&said=新版本
+        if (out.selftest && url.searchParams.has('mod')) {
+          try {
+            const name = url.searchParams.get('name') || '';
+            const said = url.searchParams.get('said') || '';
+            const map = await readModifiedMap(env);
+            const fromName = url.searchParams.get('from') || '';
+            const fromUid = url.searchParams.get('uid') || '';
+            const authors = await readModifiedAuthors(env);
+            const bound = Object.values(authors).filter((a) => a && a.slot).map((a) => a.slot);
+            out.modified = {
+              urls: (await readModifiedSlots(env)).map((slot) => ({
+                key: slot.key,
+                label: slot.label,
+                url: (map[slot.key] && map[slot.key].url) || slot.defaultUrl || '',
+                custom: Boolean(map[slot.key] && map[slot.key].url),
+                dynamic: Boolean(slot.dynamic),
+              })),
+              authors,
+              whitelist: bound,
+              isPack: MODIFIED_PACK_RE.test(name),
+              slot: guessModifiedSlot(`${name}\n${said}`),
+              nameSlot: fromName ? guessModifiedSlot(fromName) : null,
+              authorSlot: fromUid ? ((authors[fromUid] && authors[fromUid].slot) || null) : null,
+              claimByName: Boolean(fromName && guessModifiedSlot(fromName) && !bound.includes(guessModifiedSlot(fromName))),
+              hit: MODIFIED_PACK_RE.test(name)
+                && (MODIFIED_HINT_RE.test(name) || MODIFIED_HINT_RE.test(said)),
+            };
+          } catch (error) {
+            out.modifiedError = String((error && error.message) || error);
+          }
         }
         // 自测口：?reviewdemo=1 + x-selftest-key 发一张「源里没有的插件」样例卡（按钮是真的，数据是假的）
         if (out.selftest && url.searchParams.has('reviewdemo')) {
@@ -657,6 +936,12 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    // 每分钟那条 cron 只干一件事：删到期的公开面板。别让它把整轮巡检也带着跑
+    const cronExpr = String((event && event.cron) || '');
+    if (cronExpr === '* * * * *') {
+      ctx.waitUntil(purgePanelQueue(env));
+      return;
+    }
     ctx.waitUntil((async () => {
       // 健康口要能看到「上一次定时任务什么时候跑的」；半小时写一次就够，不跟 KV 写额度抢
       try {
@@ -692,6 +977,11 @@ async function route(update, env, ctx) {
   }
 
   if (update.callback_query) {
+    // Webhook 响应慢的时候 Telegram 会把同一次点击重投一遍，去重挡住，
+    // 否则一下点击会变成两条「已更新」通知、卡片被改两次
+    const stamp = update.update_id ? `cb-once-${update.update_id}` : '';
+    if (stamp && await cached(stamp)) return;
+    if (stamp) await remember(stamp, 15 * 60);
     try {
       await handleCallback(update.callback_query, env);
     } catch (error) {
@@ -708,6 +998,15 @@ async function route(update, env, ctx) {
       await handlePrivate(message, env);
     } else if (groupCommand(message.text)) {
       await handleGroupCommand(message, env, ctx);
+    } else if (await answerPraise(env, message)) {
+      // 回复某人 + 「夸他 / 怼他」（@ 可选）：生成一句，公开回复被回复的那个人
+    } else if (await publishPublicPanel(env, message)) {
+      // 只 @ 了机器人、没说具体东西：公开一张面板让所有人看见，5 分钟后自动撤
+    } else if (await maybeTrackOriginal(env, message.chat || {}, message)) {
+      // 原版作者发版：按钮已经指过去，这条不是插件、不往下走收件
+    } else if (await maybeAskModifiedUpdate(env, message.chat || {}, message)) {
+      // 二改作者发了新版：安装包或 GitHub Release 链接都归这里，只问他本人一句。
+      // 必须排在收件前面——他自己仓库的 release 链接不是插件投稿，别拿去问管理员
     } else if (looksLikeSubmission(message)) {
       // 源里没有的插件先拦下来私聊问管理员，别默默丢掉（见 holdUnknownPlugin）
       const held = await holdUnknownPlugin(update, env);
@@ -765,8 +1064,8 @@ async function handlePrivate(message, env) {
       await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
       return;
     }
-    const body = await cardText(kind);
-    await sendMessage(env, chatId, `${body}\n\n（私发已开通，以后回群里发「插件源」就行）`, false, null, PANEL_KEYBOARD);
+    const card = await cardPayload(kind, env);
+    await sendMessage(env, chatId, `${card.text}\n\n（私发已开通，以后回群里发「插件源」就行）`, false, null, card.kb);
     return;
   }
 
@@ -806,9 +1105,10 @@ async function handlePrivate(message, env) {
   } else if (command === '/待审' || command === '待审' || command === '/pending' || command === '收件箱') {
     const inbox = await reviewInbox(env);
     await sendMessage(env, chatId, inbox.text, false, null, inbox.keyboard);
-  } else if (['source', 'plugins', 'install'].includes(groupCommand(text))) {
-    // 你自己在私聊发「插件源 / 清单 / 装法」，回的就是群友会拿到的那张卡，方便先看一眼再决定要不要发群
-    await sendMessage(env, chatId, await cardText(groupCommand(text)), false, null, PANEL_KEYBOARD);
+  } else if (['source', 'plugins', 'install', 'modified', 'carplay', 'island'].includes(groupCommand(text))) {
+    // 你自己在私聊发「插件源 / 清单 / 装法 / 二改版」，回的就是群友会拿到的那张卡，方便先看一眼再决定要不要发群
+    const card = await cardPayload(groupCommand(text), env);
+    await sendMessage(env, chatId, card.text, false, null, card.kb);
   } else if (groupCommand(text) === 'donate') {
     const sent = await sendDonate(env, chatId, null);
     if (!sent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
@@ -863,9 +1163,9 @@ async function diagText(env) {
   const me = await timed(() => tg('getMe'));
   if (me.value && me.value.ok) {
     const u = me.value.result || {};
-    lines.push(`✅ 机器人在线：@${u.username}（${u.first_name || ''}） ${me.ms}ms`);
+    lines.push(`✅ 机器人：@${u.username}（${u.first_name || ''}） · ${me.ms}ms`);
   } else {
-    lines.push(`❌ 连不上 Telegram：${(me.error || (me.value && me.value.error) || '未知')} ${me.ms}ms`);
+    lines.push(`❌ 机器人：连不上 Telegram · ${(me.error || (me.value && me.value.error) || '未知')} · ${me.ms}ms`);
   }
 
   // 2) webhook：有没有挂、有没有堆积、最近报错
@@ -873,19 +1173,18 @@ async function diagText(env) {
   if (hook.value && hook.value.ok) {
     const info = hook.value.result || {};
     const urlOk = (info.url || '').includes('workers.dev');
-    lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂（值守会在一分钟内自动补挂）'}`);
     const pending = info.pending_update_count || 0;
-    lines.push(`　待处理更新：${pending} 条`);
+    lines.push(`${urlOk ? '✅' : '⚠️'} webhook：${info.url ? '已挂' : '没挂 · 值守会在一分钟内自动补挂'} · 待处理 ${pending} 条`);
     if (info.last_error_message) {
       const mins = info.last_error_date ? Math.round((Date.now() / 1000 - info.last_error_date) / 60) : null;
       const fresh = mins !== null && mins <= 10;
-      lines.push(`　${fresh ? '⚠️' : 'ℹ️'} 最近一次投递失败：${info.last_error_message}${mins !== null ? `（${mins} 分钟前${fresh ? '，还在发生' : '，是历史残留'}）` : ''}`);
+      lines.push(`${fresh ? '⚠️' : 'ℹ️'} 投递：最近一次失败 · ${info.last_error_message}${mins !== null ? ` · ${mins} 分钟前${fresh ? ' · 还在发生' : ' · 是历史残留'}` : ''}`);
     } else {
-      lines.push('　✅ 近期没有投递失败');
+      lines.push('✅ 投递：近期没有失败');
     }
-    if (pending > 0) lines.push('　⚠️ 有积压：值守会自己处理，等一分钟再点「🔍 再检一次」看数字降没降');
+    if (pending > 0) lines.push('⚠️ 积压：值守会自己处理 · 等一分钟再点「🔄 再检一次」看数字降没降');
   } else {
-    lines.push(`❌ 读不到 webhook 状态 ${hook.ms}ms`);
+    lines.push(`❌ webhook：读不到状态 · ${hook.ms}ms`);
   }
 
   // 3) GitHub 令牌（投稿转发、立即同步都靠它）
@@ -897,12 +1196,12 @@ async function diagText(env) {
     return { status: response.status, body: await response.text() };
   });
   if (gh.value && gh.value.status === 200) {
-    lines.push(`✅ GitHub 令牌可用 ${gh.ms}ms`);
+    lines.push(`✅ GitHub 令牌：可用 · ${gh.ms}ms`);
   } else if (gh.value) {
     const hint = gh.value.status === 401 ? '令牌过期或被撤销' : gh.value.status === 403 ? '限流或权限不足' : `HTTP ${gh.value.status}`;
-    lines.push(`❌ GitHub 令牌有问题：${hint} ${gh.ms}ms（投稿转发和「立即同步」会失败）`);
+    lines.push(`❌ GitHub 令牌：${hint} · ${gh.ms}ms · 投稿转发和「立即同步」会失败`);
   } else {
-    lines.push(`❌ GitHub 连不上：${gh.error} ${gh.ms}ms`);
+    lines.push(`❌ GitHub 令牌：连不上 · ${gh.error} · ${gh.ms}ms`);
   }
 
   // 4) 插件清单：主地址 + 镜像各拉一次
@@ -911,8 +1210,8 @@ async function diagText(env) {
     const data = await response.json();
     return { count: (data.plugins || []).length, name: data.name };
   });
-  if (idx.value) lines.push(`✅ 清单主地址：${idx.value.count} 个插件 ${idx.ms}ms`);
-  else lines.push(`❌ 清单主地址读不到：${idx.error}`);
+  if (idx.value) lines.push(`✅ 清单主地址：${idx.value.count} 个插件 · ${idx.ms}ms`);
+  else lines.push(`❌ 清单主地址：读不到 · ${idx.error}`);
 
   // 镜像在本机上验：直接走镜像自己的处理逻辑，不去 fetch 自己的域名（Worker 请求自己的路由会被拦，会误报）
   const mirror = await timed(async () => {
@@ -922,8 +1221,8 @@ async function diagText(env) {
     const data = JSON.parse(text);
     return (data.plugins || []).length;
   });
-  if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 ${mirror.ms}ms`);
-  else lines.push(`⚠️ 清单镜像有问题：${mirror.error}（群友先用 GitHub 主地址也能装）`);
+  if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 · ${mirror.ms}ms`);
+  else lines.push(`⚠️ 清单镜像：读不到 · ${mirror.error} · 群友先用 GitHub 主地址也能装`);
 
   // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
   const kv = await timed(async () => {
@@ -934,11 +1233,11 @@ async function diagText(env) {
     await env.STATS.delete(key);
     return back;
   });
-  if (kv.value === 'ok') lines.push(`✅ KV 读写正常 ${kv.ms}ms`);
+  if (kv.value === 'ok') lines.push(`✅ KV 读写：正常 · ${kv.ms}ms`);
   else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
-    lines.push('⚠️ KV 写入额度今天用完了（免费版每天 1000 次写，UTC 0 点重置）');
-    lines.push('　读不受影响；钩子状态等少量记账写不进，机器人照常回消息');
-  } else lines.push(`❌ KV 不可用：${kv.error || '读回来是空的'}`);
+    lines.push('⚠️ KV 读写：写额度今天用完了 · 免费版每天 1000 次写 · UTC 0 点重置');
+    lines.push('ℹ️ KV 读写：读不受影响 · 少量记账写不进 · 机器人照常回消息');
+  } else lines.push(`❌ KV 读写：不可用 · ${kv.error || '读回来是空的'}`);
 
   // KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读
   const usage = await timed(async () => {
@@ -953,15 +1252,15 @@ async function diagText(env) {
     const used = Math.max(0, Number(usage.value.writes) || 0);
     const ageMin = Math.max(0, Math.round((Date.now() / 1000 - Number(usage.value.at || 0)) / 60));
     const left = Math.max(limit - used, 0);
-    lines.push(`${left > 0 ? '✅' : '⚠️'} KV 写入余额：剩 ${left} / ${limit}（今日已用 ${used}，${ageMin} 分钟前统计，北京 8 点重置）`);
+    lines.push(`${left > 0 ? '✅' : '⚠️'} KV 写入余额：剩 ${left} / ${limit} · 今日已用 ${used} · ${ageMin} 分钟前统计 · 北京 8 点重置`);
   } else {
-    lines.push('⚠️ KV 写入余额：暂时查不到（Actions 每小时记一次账，稍后再看）');
+    lines.push('⚠️ KV 写入余额：暂时查不到 · Actions 每小时记一次账 · 稍后再看');
   }
 
   // 6) Workers AI（弱命中复核用）
   lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
 
-  lines.push('', `总耗时 ${Date.now() - t0}ms`);
+  lines.push('', `⏱ 总耗时：${Date.now() - t0}ms`);
   return lines.join('\n');
 }
 
@@ -1450,7 +1749,7 @@ async function logText(env, arg) {
 
 // ---------------- 群里的命令 ----------------
 
-const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source'];
+const SOURCE_WORDS = ['插件源', '插件源链接', '插件源地址', '/source', '插件', '平台插件'];
 const LIST_WORDS = ['清单', '插件清单', '插件列表', '/plugins', '/list'];   // 清单已并进插件源卡
 const AUDIO_WORDS = ['音源', '/audio', '音源文件', '音源链接', '音源地址', '音源在哪', '音源消息'];
 // 群里也常把音源叫「自定义源」，认这个说法，但这几个词不能单独当整条命令
@@ -1461,6 +1760,7 @@ const DONATE_WORDS = ['赞助', '赞助coda', '赞助 Coda', '捐赠', '打赏']
 const WELCOME_WORDS = ['/welcome', '/hello', '重新欢迎我', '欢迎我', '再看欢迎卡', '欢迎卡'];
 const CARPLAY_WORDS = ['carplay', '/carplay', 'car play', '关于carplay', 'carplay说明'];
 const ISLAND_WORDS = ['灵动岛', '/island', '关于灵动岛', '灵动岛说明', 'dynamic island'];
+const MODIFIED_WORDS = ['二改版', '群友二改版', 'coda二改版', '/modified', '7obu', '7obu修改版'];
 
 /** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
 function groupCommand(text) {
@@ -1479,6 +1779,7 @@ function groupCommand(text) {
   if (WELCOME_WORDS.includes(value)) return 'welcome';
   if (CARPLAY_WORDS.includes(value.toLowerCase())) return 'carplay';
   if (ISLAND_WORDS.includes(value.toLowerCase())) return 'island';
+  if (MODIFIED_WORDS.includes(value.toLowerCase())) return 'modified';
   if (AUDIO_WORDS.includes(value.toLowerCase())) return 'audio';
   // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
   const head = value.split(/[\s@]+/)[0].toLowerCase();
@@ -1530,7 +1831,7 @@ async function handleGroupCommand(message, env, ctx) {
   if (!userId) return;
 
   const kind = groupCommand(message.text);
-  const body = await cardText(kind);
+  const card = await cardPayload(kind, env);
 
   // 赞助：图不能走 ephemeral，先私发两张码；私发不出去再给一条带说明的文字卡
   if (kind === 'donate') {
@@ -1550,16 +1851,16 @@ async function handleGroupCommand(message, env, ctx) {
   // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
   // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
   const removable = Boolean(message.message_id);
-  const privateBody = body;
+  const privateBody = card.text;
 
   // 1) 首选：群内只有他可见的临时消息
-  if (await sendEphemeral(env, chat.id, userId, privateBody, PANEL_KEYBOARD)) {
+  if (await sendEphemeral(env, chat.id, userId, privateBody, card.kb)) {
     if (removable) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
 
   // 2) 退路：私聊
-  const sent = await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD);
+  const sent = await sendMessage(env, String(userId), card.text, false, null, card.kb);
   if (sent) {
     // 私发成功：把群里那条命令抹掉，别让闲聊里堆满 /start@Bot
     if (removable) await deleteMessage(env, chat.id, message.message_id);
@@ -1597,6 +1898,404 @@ async function handleGroupCommand(message, env, ctx) {
   );
 }
 
+/**
+ * 把公开面板（以及引它的那条 @ 消息）记进待删名单：cron 每分钟扫一次，到点一起撤。
+ * 一条消息一个 key，不做「整数组读出来改完写回去」——KV 最终一致，cron 读到旧快照会把刚写进来的新记录写没。
+ */
+async function enqueuePanelDeletion(env, chatId, msgIds, ttlMs = PANEL_TTL) {
+  const ids = (Array.isArray(msgIds) ? msgIds : [msgIds]).map(Number).filter((n) => n > 0);
+  if (!ids.length) return;
+  const expire = Date.now() + (Number(ttlMs) > 0 ? Number(ttlMs) : PANEL_TTL);
+  // 同一批的一次写进同一个 key（id 用逗号串），一次加拍就够，不必一条消息一次写
+  const unique = [...new Set(ids)];
+  await env.STATS
+    .put(`${PANEL_KEY_PREFIX}${expire}:${chatId}:${unique.join(',')}`, '1', { expirationTtl: 7200 })
+    .catch((error) => console.error('记录待删消息失败', unique.join(','), error && error.message));
+  // 留个「最早几点该干活」的标记：cron 每分钟只读这一条，没活儿就不 list（list 额度一天只有 1000）
+  try {
+    const prev = Number(await env.STATS.get(PANEL_DUE_KEY)) || 0;
+    if (!prev || expire < prev) await env.STATS.put(PANEL_DUE_KEY, String(expire), { expirationTtl: 7200 });
+  } catch (error) {
+    console.error('记录面板到期时间失败', error && error.message);
+  }
+}
+
+/**
+ * cron 每分钟跑一次：先看到期标记，没活儿直接返回（不 list，省额度）；
+ * 到点了才按前缀扫一遍，把面板和那条 @ 一起删掉。只逐个 DELETE，不读改同一个键。
+ * 删不掉（早被别人删了 / 超过 48 小时）也照样清 key，不反复试。
+ */
+async function purgePanelQueue(env) {
+  const now = Date.now();
+  let due = 0;
+  try {
+    due = Number(await env.STATS.get(PANEL_DUE_KEY)) || 0;
+  } catch {
+    return;
+  }
+  if (!due || due > now) return;
+
+  let cursor = null;
+  let nextDue = 0;
+  for (let guard = 0; guard < 5; guard += 1) {
+    let page;
+    try {
+      page = await env.STATS.list({ prefix: PANEL_KEY_PREFIX, cursor: cursor || undefined });
+    } catch (error) {
+      console.error('扫待删面板失败', error && error.message);
+      return;
+    }
+    const keys = (page && page.keys) || [];
+    for (const key of keys) {
+      const name = String((key && key.name) || '');
+      const parts = name.slice(PANEL_KEY_PREFIX.length).split(':');
+      const expire = Number(parts[0]) || 0;
+      const chatId = parts[1] || '';
+      const msgIds = String(parts[2] || '').split(',').filter(Boolean);
+      if (!chatId || !msgIds.length) { await env.STATS.delete(name).catch(() => {}); continue; }
+      if (expire > now) { if (!nextDue || expire < nextDue) nextDue = expire; continue; }
+      for (const msgId of msgIds) await deleteMessage(env, chatId, msgId);
+      await env.STATS.delete(name).catch(() => {});
+    }
+    if (!page || page.list_complete || !page.cursor) break;
+    cursor = page.cursor;
+  }
+
+  // 还有没到点的，把标记挪到最早那一条；全清完了就把标记撤掉，明天也不用为此 list
+  try {
+    if (nextDue) await env.STATS.put(PANEL_DUE_KEY, String(nextDue), { expirationTtl: 7200 });
+    else await env.STATS.delete(PANEL_DUE_KEY);
+  } catch { /* 下分钟再来 */ }
+}
+
+/**
+ * 群里有人 @ 机器人、但没带任何具体命令：公开摆一张面板。
+ * 目的是让不会触发的人也能看见入口；点按钮后的回复依旧只有本人可见（ephemeral）。
+ * 两个闸：全群每分钟最多一张、同一个人十分钟一次。
+ */
+// ---------------- 群友互动：夸一句 / 怼一句 ----------------
+// 夸/怼一句话生成后留 1 分钟就撤（他和机器人这两条都撤），群里不积玩梗记录
+const AI_LINE_TTL_MS = 60 * 1000;
+// 用法：回复某人的消息发「夸他」/「怼他」，@机器人在不在都行（整条消息只有这几个字才算）；
+// 发「夸我」「怼我」则是夸/怼自己。
+// 只在群里、只认回复对象，生成一句就公开回复给他，永久留在群里（不进待删队列）。
+// 刷屏护栏：全群 60 秒一条、同一人 10 分钟一次、单对象每天 3 次、单人每天 10 次、全群每天 80 条、凌晨 1–7 点不出声。
+const PRAISE_WORDS = ['夸他', '夸她', '夸一下', '夸一夸', '夸夸', '夸夸他', '夸夸她'];
+const ROAST_WORDS = ['怼他', '怼她', '怼一下', '怼一怼', '怼怼', '怼怼他', '怼怼她'];
+const AI_LINE_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// 防刷屏：整体节奏、单对象、单人、每天总量，四道闸全走缓存不耗 KV 额度
+const AI_LINE_GAP_ALL = 60;          // 全群 60 秒最多一条
+const AI_LINE_GAP_TARGET = 10 * 60;  // 同一个人 10 分钟内只被夸/怼一次
+const AI_LINE_GAP_FROM = 2 * 60;     // 同一个人 2 分钟内只能点一次
+const AI_LINE_DAY_TARGET = 3;        // 同一个人一天最多被点名 3 次
+const AI_LINE_DAY_FROM = 10;         // 同一个人一天最多点 10 次
+const AI_LINE_DAY_TOTAL = 80;        // 全群一天最多 80 条
+const AI_LINE_QUIET = null;          // 静默期已按你的要求关掉；要恢复改成 [1, 7] 即可（北京时间 1:00–7:00 不出声）
+const AI_LINE_STATE_KEY = 'meta:ailine';   // 计数放 KV 单键：Cache 每个机房各存一份，跨机房挡不住
+// 白名单：自己人调试、演示时不受任何闸门限制，也不写进今天的用量
+const AI_LINE_WHITELIST = [
+  '6510569958',   // 锅小洋（你自己）
+  '7927277791',   // 糖纸 包不住的甜（原版作者）
+  '1504822441',   // 7obu
+  '8326740430',   // ℛℴ𝒷𝓈ℴ𝓃
+  '8839627849',   // Jiu Meizi
+  '581826304',    // zhay
+];
+// 兜底与过滤：模型偶尔会跑偏，这里最后拦一道
+const AI_LINE_BLOCK = ['傻', '蠢', '死', '滚', '妈的', '他妈', '神经', '废物', '丑', '胖', '穷', '贱', '垃圾', '狗'];
+
+/** 只认「夸他 / 怼他 / 夸我 / 怼我」这种两三个字，避免把长句当指令 */
+function aiLineAsk(text) {
+  const value = String(text || '')
+    .replace(new RegExp(`@${BOT_USERNAME}`, 'ig'), ' ')
+    .replace(/[，。！？、,.!?~～\s]+/g, '')
+    .trim();
+  if (!value || value.length > 5) return null;
+  if (PRAISE_WORDS.includes(value)) return { kind: 'praise', self: false };
+  if (ROAST_WORDS.includes(value)) return { kind: 'roast', self: false };
+  if (value === '夸我') return { kind: 'praise', self: true };
+  if (value === '怼我') return { kind: 'roast', self: true };
+  return null;
+}
+
+function beijingClock() {
+  const now = new Date(Date.now() + 8 * 60 * 60 * 1000);
+  return { hour: now.getUTCHours(), day: now.toISOString().slice(0, 10) };
+}
+
+/** 夸/怼的计数全放一条 KV 里：跨机房一致，一条消息只花 1 读 + 1 写 */
+async function readAiLineState(env) {
+  const clock = beijingClock();
+  const blank = { day: clock.day, total: 0, all: 0, t: {}, f: {} };
+  try {
+    const raw = await env.STATS.get(AI_LINE_STATE_KEY);
+    if (!raw) return blank;
+    const data = JSON.parse(raw) || {};
+    if (data.day !== clock.day) return blank;
+    return {
+      day: clock.day,
+      total: Number(data.total) || 0,
+      all: Number(data.all) || 0,
+      t: data.t && typeof data.t === 'object' ? data.t : {},
+      f: data.f && typeof data.f === 'object' ? data.f : {},
+    };
+  } catch {
+    return blank;
+  }
+}
+
+async function saveAiLineState(env, state) {
+  const now = Date.now();
+  const keep = 24 * 60 * 60 * 1000;
+  for (const bucket of ['t', 'f']) {
+    for (const [uid, rec] of Object.entries(state[bucket] || {})) {
+      if (!rec || !rec.at || now - rec.at > keep) delete state[bucket][uid];
+    }
+  }
+  try {
+    await env.STATS.put(AI_LINE_STATE_KEY, JSON.stringify(state), { expirationTtl: 2 * 24 * 60 * 60 });
+  } catch (error) {
+    console.error('记录夸/怼计数失败', error && error.message);
+  }
+}
+
+function aiLineName(user) {
+  const u = user || {};
+  const full = [u.first_name, u.last_name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  return (full || u.username || '这位群友').slice(0, 20);
+}
+
+/** 被回复的那句话：去链接、去 @、压成一行，最多 80 字，防止把奇怪内容喂给模型 */
+function aiLineSnippet(message) {
+  const raw = String((message && (message.text || message.caption)) || '');
+  const clean = raw
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(new RegExp(`@[A-Za-z0-9_]+`, 'g'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.slice(0, 80);
+}
+
+async function aiLineGenerate(env, kind, name, snippet) {
+  const praise = kind === 'praise';
+  const system = praise
+    ? '你是中文群里的一位老群友，负责用一句话夸人。只输出一句话，18 到 40 个字；口语、真诚、不肉麻；不用 emoji，不加引号，不做解释；不评价对方的外貌、身材、年龄、身份、地域；不复述对方原话。'
+    : '你是中文群里的一位老群友，负责用一句话损人。只输出一句话，12 到 35 个字；像熟人之间开玩笑的毒舌，好笑、有梗、不刻薄；不用 emoji，不加引号，不做解释；严禁攻击外貌、身材、年龄、家人、地域、职业、疾病；严禁脏话、侮辱和诅咒；不复述对方原话。';
+  const situation = snippet ? `群友「${name}」刚在群里说：${snippet}` : `群友「${name}」刚在群里冒了个泡`;
+  try {
+    const res = await env.AI.run(AI_LINE_MODEL, {
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: `${situation}。${praise ? '夸他一句。' : '损他一句。'}` },
+      ],
+      max_tokens: 120,
+      temperature: 0.9,
+    });
+    const line = String((res && (res.response || res.result)) || '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/^["“”'「」『』]+|["“”'「」『』]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!line || line.length > 60) return '';
+    if (AI_LINE_BLOCK.some((word) => line.includes(word))) return '';
+    return line;
+  } catch (error) {
+    console.error('生成夸/怼失败', error && error.message);
+    return '';
+  }
+}
+
+/** 还要等多久：说得像人话 */
+function aiLineWait(ms) {
+  const total = Math.max(1, Math.ceil(ms / 1000));
+  if (total < 60) return `${total} 秒`;
+  return `${Math.ceil(total / 60)} 分钟`;
+}
+
+/** 被限制挡下时的那段话：说清原因、说清消息有没有撤掉 */
+function aiLineBlockedText(reason, gone) {
+  let tail = '这条只有你自己看得见。';
+  if (gone === true) tail = '你刚发的那条我已经撤掉了，这条只有你自己看得见。';
+  else if (gone === false) tail = '你刚发的那条我没能撤掉（可能太久或权限不够），这条只有你自己看得见。';
+  return ['🧩 这句没发出去', '', reason, '', tail].join('\n');
+}
+
+/** 没回复任何人就想夸/怼：引导他先回复 */
+function aiLineTargetHint(kind) {
+  const say = kind === 'praise' ? '夸他' : '怼他';
+  return `要${say}谁？先回复他那条消息，再 @我 发「${say}」。`;
+}
+
+/**
+ * 被限制挡下时：只告诉他本人为什么、还差多久，并把他刚发的那句撤掉。
+ * 撤不掉（超过 48 小时、权限问题）就照实说，不假装删了。
+ */
+async function aiLineBlocked(env, chat, message, from, reason, deleteIt = true) {
+  const chatId = chat && chat.id;
+  const uid = from && from.id;
+  const mid = Number(message && message.message_id) || 0;
+  if (!chatId || !uid) return true;
+  // 同一个人 30 秒内只解释一次，反复刷的人不会收到一串重复说明
+  const quietKey = `ailine-blocked:${uid}`;
+  const already = await cached(quietKey);
+  if (!already) await remember(quietKey, 30);
+  // 他自己 @ 了机器人 = 明确在叫它，可以撤；只是随口说了两个字就不动人家的消息
+  const gone = deleteIt ? (mid ? await deleteMessage(env, chatId, mid) : false) : null;
+  if (already) return true;
+  const text = aiLineBlockedText(reason, gone);
+  // 群里那张 ephemeral 只有他本人看得见，且删不掉（message_id 恒为 0），发出去就算完
+  if (await sendEphemeral(env, chatId, uid, text)) return true;
+  // 退回私聊的那条能删，就只留一分钟
+  const dm = await sendMessage(env, String(uid), text, false, null, null);
+  const holder = Number(dm) || 0;
+  if (!holder) console.error('夸/怼被挡后没能通知本人', uid);
+  if (holder) await enqueuePanelDeletion(env, String(uid), [holder], AI_LINE_TTL_MS);
+  return true;
+}
+
+async function answerPraise(env, message) {
+  const chat = message.chat || {};
+  if (!chat || chat.type === 'private') return false;
+  const raw = String(message.text || '');
+  // 先做纯文本判断：群消息九成不是夸/怼，命中之前不读 KV、不占任何额度
+  const ask = aiLineAsk(raw);
+  if (!ask) return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+  // 不 @ 也行：整条消息去掉标点后就正好是「怼他 / 夸他」那两个字才算，
+  // 所以「这也太离谱了怼他吧」这种长句不会被当成指令，@ 只是让他自己更确定
+  const explicit = new RegExp(`@${BOT_USERNAME}`, 'i').test(raw);
+  const from = message.from || {};
+  if (from.is_bot) return false;
+
+  const boss = AI_LINE_WHITELIST.includes(String(from.id || ''));
+  // 同一条消息被 Telegram 重投时不重复生成（白名单也走这一道，防手抖连点出两条）
+  const mid = Number(message.message_id) || 0;
+  if (mid) {
+    if (await cached(`ailine:mid:${chat.id}:${mid}`)) return true;
+    await remember(`ailine:mid:${chat.id}:${mid}`, 60);
+  }
+
+  // 粗闸：静默期（现已关闭，AI_LINE_QUIET 为 null 时整段跳过）。白名单本来就不受这道闸
+  if (!boss && AI_LINE_QUIET) {
+    const clock = beijingClock();
+    if (clock.hour >= AI_LINE_QUIET[0] && clock.hour < AI_LINE_QUIET[1]) {
+      return await aiLineBlocked(env, chat, message, from,
+        `现在是 ${AI_LINE_QUIET[0]}:00–${AI_LINE_QUIET[1]}:00 的静默时段，这个点我不在群里接话。`);
+    }
+  }
+
+  const replied = message.reply_to_message || null;
+  const repliedFrom = (replied && replied.from) || {};
+  let target = null;
+  let anchor = Number(message.message_id) || 0;
+  if (replied && !repliedFrom.is_bot) {
+    target = repliedFrom;
+    anchor = Number(replied.message_id) || anchor;
+  } else if (ask.self) {
+    target = from;
+  }
+  if (!target) {
+    // 没 @我、也没回复谁：多半是群友之间随口说的，这句就当我没听见，
+    // 也不往下走随口问（否则机器人会对「怼他」两个字回一段无关的话）
+    if (!explicit) return true;
+    const say = ask.kind === 'praise' ? '夸他' : '怼他';
+    const hint = await sendMessage(env, chat.id, aiLineTargetHint(ask.kind), false, Number(message.message_id) || null);
+    if (hint) await enqueuePanelDeletion(env, chat.id, [hint, Number(message.message_id)].filter(Boolean));
+    return true;
+  }
+
+  // 闸门：全群节奏、单对象、单人、每天总量。白名单整段跳过，连计数都不写
+  const targetId = target.id || 0;
+  const fromId = from.id || 0;
+  if (!boss) {
+    const now = Date.now();
+    const state = await readAiLineState(env);
+    const targetKey = String(targetId);
+    const fromKey = String(fromId);
+    const targetRec = (targetId && state.t[targetKey]) || { at: 0, n: 0 };
+    const fromRec = (fromId && state.f[fromKey]) || { at: 0, n: 0 };
+    const sayWord = ask.kind === 'praise' ? '夸' : '怼';
+    let blockReason = '';
+    if (state.all && now - state.all < AI_LINE_GAP_ALL * 1000) {
+      blockReason = `群里刚有人夸/怼过一句，全群一分钟只能一条，还要等 ${aiLineWait(AI_LINE_GAP_ALL * 1000 - (now - state.all))}。`;
+    } else if (targetId && targetRec.at && now - targetRec.at < AI_LINE_GAP_TARGET * 1000) {
+      blockReason = `${aiLineName(target)} 十分钟内已经被${sayWord}过一次了，还要等 ${aiLineWait(AI_LINE_GAP_TARGET * 1000 - (now - targetRec.at))}。`;
+    } else if (fromId && fromRec.at && now - fromRec.at < AI_LINE_GAP_FROM * 1000) {
+      blockReason = `你两分钟内已经点过一次了，还要等 ${aiLineWait(AI_LINE_GAP_FROM * 1000 - (now - fromRec.at))}。`;
+    } else if (targetId && (Number(targetRec.n) || 0) >= AI_LINE_DAY_TARGET) {
+      blockReason = `${aiLineName(target)} 今天已经被点名 ${AI_LINE_DAY_TARGET} 次了，明天再说吧。`;
+    } else if (fromId && (Number(fromRec.n) || 0) >= AI_LINE_DAY_FROM) {
+      blockReason = `你今天已经点了 ${AI_LINE_DAY_FROM} 次，到上限了，明天再来。`;
+    } else if (state.total >= AI_LINE_DAY_TOTAL) {
+      blockReason = `今天全群 ${AI_LINE_DAY_TOTAL} 条的额度用完了，明天零点恢复。`;
+    }
+    if (blockReason) return await aiLineBlocked(env, chat, message, from, blockReason, explicit);
+
+    // 放行之后才记数，被挡掉的不占额度
+    state.all = now;
+    state.total += 1;
+    if (targetId) state.t[targetKey] = { at: now, n: (Number(targetRec.n) || 0) + 1 };
+    if (fromId) state.f[fromKey] = { at: now, n: (Number(fromRec.n) || 0) + 1 };
+    await saveAiLineState(env, state);
+  }
+
+  const name = aiLineName(target);
+  const line = await aiLineGenerate(env, ask.kind, name, aiLineSnippet(replied));
+  const fallback = ask.kind === 'praise'
+    ? `${name} 这句说得挺在点子上，群里就该多点这样的人。`
+    : `${name} 这话我竟一时接不上，服了。`;
+  const sent = await sendMessage(env, chat.id, line || fallback, false, anchor || null);
+  // 夸/怼是玩梗，不留痕：机器人这句和他发的那条指令，一分钟后一起撤
+  // （cron 每分钟扫一次，实际在 1–2 分钟内消失；超过 48 小时的消息 Telegram 不让删，会留一条失败日志）
+  if (sent) {
+    await enqueuePanelDeletion(env, chat.id, [sent, mid].filter(Boolean), AI_LINE_TTL_MS);
+  }
+  return true;
+}
+
+// @ 机器人的面板节流：只放内存，不进 KV、不查缓存（子请求也算消耗，能省就省）
+const panelPubMemo = new Map();
+function panelPubTake(uid) {
+  const now = Date.now();
+  if ((Number(panelPubMemo.get('all')) || 0) > now) return false;
+  const key = String(uid || '');
+  if (key && (Number(panelPubMemo.get(key)) || 0) > now) return false;
+  panelPubMemo.set('all', now + 60 * 1000);
+  if (key) panelPubMemo.set(key, now + 10 * 60 * 1000);
+  if (panelPubMemo.size > 500) {
+    for (const [k, v] of panelPubMemo) if (!(Number(v) > now)) panelPubMemo.delete(k);
+  }
+  return true;
+}
+
+async function publishPublicPanel(env, message) {
+  const chat = message.chat || {};
+  if (!chat || chat.type === 'private') return false;
+  const raw = String(message.text || message.caption || '');
+  // 纯字符串先判断：没 @ 就立刻走人，连群 id 都不问（每天几百条群消息都省在这一步）
+  if (!new RegExp(`@${BOT_USERNAME}`, 'i').test(raw)) return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+  const from = message.from || {};
+  if (from.is_bot) return false;
+
+  // 节流记在内存里：全群 60 秒一张、同一人 10 分钟一张。零 KV、零子请求；
+  // 代价是 isolate 重启后可能多弹一张，而这张卡很快就消失，用这点风险换掉每次 @ 的 4 次缓存读写
+  if (!panelPubTake(from.id)) return false;
+
+  // 只发给他一个人看（ephemeral）：群里不出现半截对话，零 KV 写、零 cron 扫描。
+  // 注意：ephemeral 消息的 message_id 恒为 0，ephemeral_message_id 删不了（实测 400 not found），
+  // 所以这张卡没法排进待删队列；它本来就只对他可见，不占群里的位置，也就不必删
+  const shown = await sendEphemeral(env, chat.id, from.id, PUBLIC_PANEL_TEXT, PANEL_KEYBOARD);
+  if (shown) return true;
+
+  // 万一这个群拿不到 ephemeral，退回公开面板，照旧一分钟连 @ 一起消失
+  const msgId = await sendMessage(env, chat.id, PUBLIC_PANEL_TEXT_PUB, false, message.message_id || null, PANEL_KEYBOARD);
+  if (!msgId) return false;
+  const ask = Number(message.message_id) || 0;
+  await enqueuePanelDeletion(env, chat.id, ask && ask !== Number(msgId) ? [msgId, ask] : [msgId]);
+  return true;
+}
+
 /** 群里那条公开、20 秒自删的兜底提示（只有极端情况才会走到） */
 function lastResortHint(who) {
   return `${who} 我私发不过去 —— 先点我头像发「菜单」两个字，再回来发「插件源」，我就只回你一个人。`;
@@ -1627,6 +2326,90 @@ function dispatchFailText(status, opts = {}) {
   return head.join('\n');
 }
 
+/**
+ * 某位作者的平台面板：群里点「XX二改版」之后那张。
+ * 真实点击和后台预览共用这一份，改文案只改这里。
+ */
+async function modifiedAuthorPanel(env, slotKey) {
+  const slot = await slotByKey(env, slotKey);
+  if (!slot) return null;
+  const plats = slot.plats || [];
+  const map = await readModifiedMap(env);
+  const item = map[slot.key] || null;
+  const iosMsgId = (item && Number(item.msgId)) || Number(String(slot.defaultUrl || '').split('/').pop()) || 0;
+  const iosUrl = (item && item.url) || (iosMsgId ? msgDeepLink(iosMsgId) : '');
+
+  const targets = {};
+  for (const plat of plats) targets[plat] = await modifiedPlatTarget(env, slot, plat);
+  const platBtn = (plat) => {
+    const label = (MODIFIED_PLATS[plat] || {}).label || plat;
+    const tgt = targets[plat];
+    return tgt ? { text: label, url: tgt.url } : { text: label, callback_data: `p:modp:${slot.key}:${plat}` };
+  };
+
+  // iOS 有没有：作者明确没做就先不摆；等他发过 ipa 并确认（KV 里有记录）再自动出现
+  const confirmedIos = Boolean(item && Number(item.msgId));
+  const showIos = Boolean(iosUrl) && (!slot.hideIos || confirmedIos);
+
+  // 平台按钮平铺，一行最多两个；没发过包的平台照样显示，点一下会说「还没发」
+  const platBtns = [];
+  if (showIos) platBtns.push({ text: 'iOS 版', url: iosUrl });
+  for (const plat of plats) platBtns.push(platBtn(plat));
+  const rows = [];
+  for (let i = 0; i < platBtns.length; i += 2) rows.push(platBtns.slice(i, i + 2));
+  rows.push([{ text: '🔙 返回二改版', callback_data: 'p:modified' }]);
+
+  const platNames = [
+    ...(showIos ? ['iOS'] : []),
+    ...plats.map((p) => (MODIFIED_PLATS[p] || {}).label || p),
+  ].join('、');
+  const text = [
+    `🧩 ${slot.who} 二改版`,
+    '',
+    `这位作者目前发 ${platNames}，按平台分开，点哪个就跳到群里对应那条。`,
+    '',
+    '群友自己改的 Coda，不是官方发行，稳定性和兼容性没人担保，装出问题找作者。',
+    '',
+    '（这条只有你自己看得见）',
+  ].join('\n');
+  return { text, kb: { inline_keyboard: rows }, slot, showIos };
+}
+
+/** 某个平台还没发过包时点进去的那张：有包就去下载，没包就说还没发 */
+async function modifiedPlatPanel(env, slotKey, plat) {
+  const slot = await slotByKey(env, slotKey);
+  const platMeta = MODIFIED_PLATS[plat];
+  if (!slot || !platMeta) return null;
+  const target = await modifiedPlatTarget(env, slot, plat);
+  const back = [{ text: '🔙 返回二改版', callback_data: 'p:modified' }];
+  const platName = `${slot.who} ${platMeta.label}`;
+  const text = target
+    ? [
+      `🧩 ${platName}`,
+      '',
+      `这是群友自己弄的 ${platMeta.label}，不是官方发行，稳定性没人担保，装出问题找作者。`,
+      '',
+      '点下面按钮，直接跳到群里那条带安装包的消息，说明也写在里面。',
+      '',
+      '（这条只有你自己看得见）',
+    ].join('\n')
+    : [
+      `🧩 ${platName}`,
+      '',
+      `作者还没在群里发过 ${platMeta.label} 的包，这里先空着。`,
+      '他一发我马上补上，到时候这个按钮点开就是链接。',
+      '',
+      '（这条只有你自己看得见）',
+    ].join('\n');
+  const kb = {
+    inline_keyboard: [
+      ...(target ? [[{ text: '⬇️ 去下载', url: target.url }]] : []),
+      back,
+    ],
+  };
+  return { text, kb, ready: Boolean(target), slot, platMeta };
+}
+
 // ---------------- 消息预览：机器人会发的每一句话，管理员都能先看一遍 ----------------
 // where: 'group' = 群里只有一个人可见；'private' = 私聊；'photo' = 图片+文字
 const PREVIEWS = [
@@ -1636,6 +2419,10 @@ const PREVIEWS = [
   { id: 'install', label: '📦 文件说明', where: 'group', text: async () => installText(), kb: 'panel' },
   { id: 'coda', label: '📲 怎么装 Coda', where: 'group', text: async () => codaText(), kb: 'panel' },
   { id: 'ask', label: '💬 随口问的回复', where: 'group', text: async () => sourceBrief(), kb: 'panel' },
+  { id: 'audio', label: '🎵 音源卡', where: 'group', text: async () => AUDIO_TEXT, kb: 'panel' },
+  { id: 'carplay', label: '📢 CarPlay 卡', where: 'group', text: async () => CARPLAY_TEXT, kb: 'panel' },
+  { id: 'island', label: '📢 灵动岛卡', where: 'group', text: async () => ISLAND_TEXT, kb: 'panel' },
+  { id: 'modified', label: '🧩 群友二改版', where: 'group', text: async () => MODIFIED_TEXT, kb: 'modified' },
   { id: 'welcome', label: '👋 新人欢迎卡', where: 'group', text: async () => welcomeText(), kb: 'panel' },
   { id: 'donate-cold', label: '🚫 没私聊过点赞助', where: 'group', text: async () => DONATE_FALLBACK, kb: 'donate' },
   { id: 'donate-ok', label: '✅ 赞助已私发确认', where: 'group', text: async () => DONATE_DM_OK, kb: 'panel' },
@@ -1651,9 +2438,42 @@ const PREVIEWS = [
   { id: 'hello', label: '👋 私聊开场', where: 'private', text: async () => PRIVATE_HELLO, kb: 'panel' },
   { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
   { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(502, { queued: true }), kb: 'admin' },
+  // 群置顶卡、后台自己的卡、以及二改这条线上的每一张
+  { id: 'public-panel', label: '📌 群置顶卡', where: 'group', text: async () => PUBLIC_PANEL_TEXT_PUB, kb: 'panel' },
+  { id: 'admin-panel', label: '🗂 后台面板', where: 'private', text: async (env) => adminPanelText(env), kb: async (env) => adminKeyboard(await intakePaused(env)) },
+  { id: 'diag', label: '🩺 自检报告', where: 'private', text: async (env) => diagText(env), kb: async () => DIAG_KEYBOARD },
+  { id: 'feed', label: '📜 运行记录', where: 'private', text: async (env) => (await feedText(env, ''))[0] || '（今天还没有记录）', kb: async () => RUN_KEYBOARD },
+  { id: 'mods-author', label: '🧩 二改·作者面板', where: 'group', build: async (env) => modifiedAuthorPanel(env, 'robinson') },
+  { id: 'mods-plat', label: '🧩 二改·平台没发包', where: 'group', build: async (env) => modifiedPlatPanel(env, 'dyn-8839627849', 'windows') },
+  { id: 'mods-status', label: '🧩 二改·后台状态', where: 'private', text: async (env) => modifiedStatusText(env), kb: null },
+  { id: 'review-card', label: '🧩 二改·待审卡', where: 'private', build: async (env) => modifiedReviewCard('路人甲', 123456789, 'Coda-myui.ipa', msgDeepLink(26879), 26879) },
+  { id: 'ailine-blocked', label: '🔇 夸怼被限制', where: 'group', text: async () => aiLineBlockedText('群里刚有人夸/怼过一句，全群一分钟只能一条，还要等 18 秒。', true), kb: null },
+  { id: 'ailine-target', label: '❓ 要怼谁引导', where: 'group', text: async () => aiLineTargetHint('roast'), kb: null },
 ];
 
 const PREVIEW_BY_ID = Object.fromEntries(PREVIEWS.map((item) => [item.id, item]));
+
+const PREVIEW_TEXT = [
+  '👀 消息预览',
+  '',
+  '机器人会发的每一句话都在这儿，点一条就按真实形态发一遍：',
+  '· 群里发的 → 发进群里，但只有你能看见',
+  '· 私聊·开头的 → 直接私发给你，就是群友私聊收到的样子',
+  '· 双码图 → 直接发图',
+  '',
+  '清单会自己跟上：以后新加了卡，点这张面板上任意一条，按钮就补全了。',
+].join('\n');
+
+/** 旧面板上的按钮数量对不上当前清单时，就地刷成最新的（失败就算了，不影响本次预览） */
+async function syncPreviewPanel(env, cq) {
+  const msg = (cq && cq.message) || {};
+  const rows = ((msg.reply_markup || {}).inline_keyboard) || [];
+  const have = rows.reduce((n, row) => n + (Array.isArray(row) ? row.length : 0), 0);
+  if (have === PREVIEWS.length + 1) return false;   // +1 是底部的「回后台面板」
+  const chatId = (msg.chat || {}).id;
+  if (!chatId || !msg.message_id) return false;
+  return await editCard(env, chatId, msg.message_id, PREVIEW_TEXT, previewListKeyboard());
+}
 
 /** 预览面板的按钮：新增一条预览会自动多一个按钮 */
 function previewListKeyboard() {
@@ -1673,14 +2493,21 @@ const PRIVATE_HELLO = `👋 欢迎使用 Coda 小助理机器人
 本机器人由（锅小洋）提供相关支持
 使用中有bug或者有更好的优化建议请联系反馈`;
 
-async function cardText(kind) {
+/** 卡片统一出口：字符串就是正文（配面板键盘）；对象 { text, kb } 可以自带按钮 */
+async function cardPayload(kind, env) {
   const card = GROUP_CARDS.find((c) => c.kind === kind);
-  return card ? card.build() : HELP_GROUP;
+  const built = card ? await card.build(env) : HELP_GROUP;
+  if (typeof built === 'string') return { text: built, kb: PANEL_KEYBOARD };
+  return { text: built.text, kb: built.kb || PANEL_KEYBOARD };
+}
+
+async function cardText(kind, env) {
+  return (await cardPayload(kind, env)).text;
 }
 
 // ---------------- 按钮点击 ----------------
 
-const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'source', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate', 'p:carplay': 'carplay', 'p:island': 'island' };
+const CALLBACK_KINDS = { 'p:source': 'source', 'p:plugins': 'source', 'p:install': 'install', 'p:coda': 'coda', 'p:help': 'menu', 'p:donate': 'donate', 'p:carplay': 'carplay', 'p:island': 'island', 'p:orig': 'original', 'p:modified': 'modified' };
 
 async function answerCallback(env, id, text) {
   const body = { callback_query_id: id };
@@ -1709,6 +2536,49 @@ async function handleCallback(cq, env) {
       const remembered = await env.STATS.get('meta:group');
       if (remembered) chat = { id: Number(remembered), type: 'supergroup' };
     } catch { /* 读不到就只能提示他重新发菜单 */ }
+  }
+
+  // 多平台作者：点「XX二改版」先开他自己的面板，按平台列按钮，只有点的人看得见
+  if (data.startsWith('p:mods:')) {
+    const slotKey = data.split(':')[2];
+    const panel = await modifiedAuthorPanel(env, slotKey);
+    if (!panel) {
+      await answerCallback(env, cq.id, '这个按钮过期了');
+      return;
+    }
+    const { text, kb } = panel;
+
+    if (chat && chat.type === 'private') {
+      await sendMessage(env, String(chat.id), text, false, null, kb);
+    } else if (chat && chat.id) {
+      const ok = await sendEphemeral(env, chat.id, userId, text, kb);
+      if (!ok) await sendMessage(env, String(userId), text, false, null, kb);
+    } else {
+      await sendMessage(env, String(userId), text, false, null, kb);
+    }
+    await answerCallback(env, cq.id, null);
+    return;
+  }
+
+  // 某个平台还没发过包：点按钮给一句「还没发」，不跳空链接
+  if (data.startsWith('p:modp:')) {
+    const [, , slotKey, plat] = data.split(':');
+    const panel = await modifiedPlatPanel(env, slotKey, plat);
+    if (!panel) {
+      await answerCallback(env, cq.id, '这个按钮过期了');
+      return;
+    }
+    const { text, kb, ready: target } = panel;
+    if (chat && chat.type === 'private') {
+      await sendMessage(env, String(chat.id), text, false, null, kb);
+    } else if (chat && chat.id) {
+      const ok = await sendEphemeral(env, chat.id, userId, text, kb);
+      if (!ok) await sendMessage(env, String(userId), text, false, null, kb);
+    } else {
+      await sendMessage(env, String(userId), text, false, null, kb);   // 连群 id 都没记住：退私聊，别静默丢掉
+    }
+    await answerCallback(env, cq.id, target ? null : '作者还没发这个平台的包');
+    return;
   }
 
   // 群里那张「源里没有的插件」卡片：收 / 不收，只有管理员能点
@@ -1789,6 +2659,195 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 新增一位二改作者：群里多一行「昵称二改版」，并把发帖人记进白名单
+  if (data.startsWith('m:new:')) {
+    const who = cq.from || {};
+    const isAdmin = Boolean(env.ADMIN_CHAT_ID) && String(who.id) === String(env.ADMIN_CHAT_ID);
+    if (!isAdmin) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    const msgId = Number(data.slice('m:new:'.length));
+    const cardText = (cq.message && cq.message.text) || '';
+    const m = cardText.match(/发送人：(.+?)（(\d+)）/);
+    const authorId = m ? Number(m[2]) : 0;
+    const nick = (m ? m[1] : '').trim() || '群友';
+    const saidFile = cardText.match(/文件名：(.+)/);
+    if (!Number.isFinite(msgId) || msgId <= 0 || !authorId) {
+      await answerCallback(env, cq.id, '这张卡少了信息，重发一次包再看');
+      return;
+    }
+    const key = dynamicSlotKey(authorId);
+    const label = slotLabel(nick, key);
+    const record = await applyModified(env, key, msgId, { id: authorId, first_name: nick }, saidFile ? saidFile[1].trim() : '', true, { who: nick, label });
+    const cardChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+    const cardId = cq.message && cq.message.message_id;
+    const doneText = [
+      `✅ 加上了「${label}」`,
+      '',
+      '群友面板「🧩 群友二改版」现在多一行，点它直接跳到这条：',
+      record.url,
+      '',
+      `也把 ${nick}（${authorId}）记进了作者白名单：以后他再发新版，只在群里问他本人一句，你这边不会再收到审核卡。`,
+      '置顶卡不用重发，按钮是回调的，下一个人点开就能看到这一行。',
+    ].join('\n');
+    const edited = cardId ? await editCard(env, cardChat, cardId, doneText, null) : false;
+    if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), doneText, false, null, ADMIN_KEYBOARD);
+    await answerCallback(env, cq.id, '加上了');
+    return;
+  }
+
+  // 二改版指向：作者本人确认，或者你（管理员）替他确认，才换
+  // 作者只发了链接，点了「✅ 换到」：把暂存的那条链接写进按钮
+  if (data.startsWith('m:link:')) {
+    const [, , slotKey, pendKey] = data.split(':');
+    const who = cq.from || {};
+    const slot = await slotByKey(env, slotKey);
+    const pending = await readModifiedPending(env);
+    const item = pendKey ? pending[pendKey] : null;
+    if (!slot || !item) {
+      await answerCallback(env, cq.id, '这条确认过期了，让他再发一次链接');
+      return;
+    }
+    const owner = String(pendKey.split('_')[0] || '');
+    if (!who.id || String(who.id) !== owner) {
+      await answerCallback(env, cq.id, '这条只有他自己能点');
+      return;
+    }
+    const msgId = Number(pendKey.split('_')[1]) || 0;
+    const before = (await readModifiedMap(env))[slotKey] || null;
+    if (before && before.url === item.url) {
+      await answerCallback(env, cq.id, '已经是这条了');
+      const seenChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+      const seenId = cq.message && cq.message.message_id;
+      if (seenId) {
+        await editCard(env, seenChat, seenId, [
+          '✅ 这条早就换上了',
+          '',
+          `「${slot.label}」现在指的就是这条：`,
+          before.url || item.url,
+          '',
+          '这次没做任何改动，也不会再发通知。',
+        ].join('\n'), null);
+      }
+      return;
+    }
+    await answerCallback(env, cq.id, '换上了');
+    const record = await applyModified(env, slot.key, msgId, who, '', true, { url: item.url });
+    delete pending[pendKey];
+    try {
+      await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
+    } catch { /* 清不掉就等它自己过期 */ }
+    const cardChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+    const cardId = cq.message && cq.message.message_id;
+    const doneText = [
+      '✅ 已经换上了',
+      '',
+      `群友再点「🧩 群友二改版」，「${slot.who}」那个按钮就指向这条：`,
+      record.url,
+      '',
+      '以后你再发新版（安装包或者链接都行），我都会先问你一句。',
+    ].join('\n');
+    const edited = cardId ? await editCard(env, cardChat, cardId, doneText, null) : false;
+    if (!edited && who.id) await sendMessage(env, String(who.id), doneText, false, null, null);
+    if (env.ADMIN_CHAT_ID && String(who.id) !== String(env.ADMIN_CHAT_ID)) {
+      await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+        '🧩 二改版链接已更新',
+        '',
+        `${record.fromName || '作者'} 自己确认了「${slot.who}」的新版（他发的是链接）：${record.url}`,
+        '群友面板那个按钮已经指过去，置顶卡不用重发。',
+      ].join('\n'), false, null, null);
+    }
+    return;
+  }
+
+  if (data.startsWith('m:set:') || data.startsWith('m:ask:') || data === 'm:skip') {
+    const who = cq.from || {};
+    const isAdmin = Boolean(env.ADMIN_CHAT_ID) && String(who.id) === String(env.ADMIN_CHAT_ID);
+    if (data === 'm:skip') {
+      await answerCallback(env, cq.id, '好，保持原样');
+      const cardChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+      const cardId = cq.message && cq.message.message_id;
+      if (cardId) await editCard(env, cardChat, cardId, '🧩 二改版链接保持原样，没动。\n\n下次你发新安装包，我还会先问你一句。', null);
+      return;
+    }
+    if (data.startsWith('m:ask:') && !isAdmin) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    // 新格式 m:set:<slot>:<msgId> / m:ask:<slot>:<msgId> / 平台卡 m:set:<slot>:<plat>:<msgId>
+    // 老卡片是 m:set:<msgId>，按 7obu 处理
+    const parts = data.split(':');
+    const legacy = parts.length === 3;
+    const slotKey = legacy ? '7obu' : parts[2];
+    const plat = parts.length === 5 ? parts[3] : null;
+    const msgId = Number(legacy ? parts[2] : parts[plat ? 4 : 3]);
+    const slot = await slotByKey(env, slotKey);
+    if (!slot || !Number.isFinite(msgId) || msgId <= 0) {
+      await answerCallback(env, cq.id, '这个按钮过期了');
+      return;
+    }
+    if (plat && !(MODIFIED_PLATS[plat] && (slot.plats || []).includes(plat))) {
+      await answerCallback(env, cq.id, '这个平台还没开');
+      return;
+    }
+    // 已经指着这条了就别再来一遍：不改 KV、不给你发通知，只把卡片说清楚
+    const before = plat
+      ? ((await readModifiedPlatMap(env))[`${slotKey}:${plat}`] || null)
+      : ((await readModifiedMap(env))[slotKey] || null);
+    if (before && Number(before.msgId) === Number(msgId)) {
+      await answerCallback(env, cq.id, '已经是这条了');
+      const seenChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+      const seenId = cq.message && cq.message.message_id;
+      if (seenId) {
+        await editCard(env, seenChat, seenId, [
+          '✅ 这条早就换上了',
+          '',
+          `「${plat ? `${slot.who} ${(MODIFIED_PLATS[plat] || {}).label || plat}` : slot.label}」现在指的就是这条：`,
+          before.url || groupMessageUrl(msgId),
+          '',
+          '这次没做任何改动，也不会再发通知。',
+        ].join('\n'), null);
+      }
+      return;
+    }
+    await answerCallback(env, cq.id, '换上了');
+    const saidFile = ((cq.message && cq.message.text) || '').match(/文件名：(.+)/);
+    const byAdmin = data.startsWith('m:ask:');
+    // 两种确认都把人记进白名单：作者本人认，或者你替他认——你认了就别再反复打扰你
+    const record = plat
+      ? await applyModifiedPlat(env, slot.key, plat, msgId, who, saidFile ? saidFile[1].trim() : '', true)
+      : await applyModified(env, slot.key, msgId, who, saidFile ? saidFile[1].trim() : '', true);
+    const cardChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+    const cardId = cq.message && cq.message.message_id;
+    const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
+    const doneTarget = plat ? `${slot.who} ${platLabel}` : slot.who;
+    const doneText = [
+      '✅ 已经换上了',
+      '',
+      `群友再点「🧩 群友二改版」，「${doneTarget}」那个按钮就指向这条：`,
+      record.url,
+      '',
+      plat
+        ? `「${slot.label}」（iOS 那条）没动，安卓和 Windows 各走各的。`
+        : (byAdmin
+          ? `也把他记成了「${slot.who}」的作者：以后他发新版我直接问他本人，不再打扰你。`
+          : '以后你再发新版安装包，我会先问你一句，你点一下就换，不用管。'),
+    ].join('\n');
+    const edited = cardId ? await editCard(env, cardChat, cardId, doneText, null) : false;
+    if (!edited && who.id) await sendMessage(env, String(who.id), doneText, false, null, null);
+    if (env.ADMIN_CHAT_ID && String(who.id) !== String(env.ADMIN_CHAT_ID)) {
+      // 这是被动通知，别带后台键盘——每来一条就把整块按钮重新推一遍，屏幕全是重复的
+      await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+        '🧩 二改版链接已更新',
+        '',
+        `${record.fromName || '作者'} 自己确认了「${plat ? `${slot.who} ${platLabel}` : slot.who}」的新版：${record.url}`,
+        '群友面板那个按钮已经指过去，置顶卡不用重发。',
+      ].join('\n'), false, null, null);
+    }
+    return;
+  }
+
   // 后台按钮（a:*）、日志明细（l:*）、群友卡预览（g:*）只在管理员私聊里生效
   if (data.startsWith('a:') || data.startsWith('l:') || data.startsWith('g:') || data.startsWith('v:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
@@ -1799,13 +2858,33 @@ async function handleCallback(cq, env) {
 
     // 消息预览：机器人会发的每一句，按真实形态发到这里/群里，只有你能看见
     if (data.startsWith('v:')) {
+      // 面板按钮是消息固化下来的：先把它刷成当前清单，新加的卡才不会看不见
+      await syncPreviewPanel(env, cq);
       const item = PREVIEW_BY_ID[data.slice(2)];
       if (!item) {
         await answerCallback(env, cq.id, '这条预览没了，重开面板');
         return;
       }
-      const text = await item.text();
-      const kb = item.kb === 'panel' ? PANEL_KEYBOARD : item.kb === 'admin' ? ADMIN_KEYBOARD : item.kb === 'donate' ? DONATE_KB : null;
+      let text = '';
+      let kb = null;
+      if (typeof item.build === 'function') {
+        // 整张卡交给生成函数（二改面板这类要读 KV 且文案与键盘成套）
+        const built = await item.build(env);
+        if (!built) {
+          await answerCallback(env, cq.id, '这张现在拿不到数据，可能是作者还没发过包');
+          return;
+        }
+        text = built.text;
+        kb = built.kb || null;
+      } else {
+        text = await item.text(env);
+        kb = typeof item.kb === 'function'
+          ? await item.kb(env)
+          : item.kb === 'panel' ? PANEL_KEYBOARD
+            : item.kb === 'admin' ? ADMIN_KEYBOARD
+              : item.kb === 'donate' ? DONATE_KB
+                : item.kb === 'modified' ? await modifiedKb(env) : null;
+      }
       let ok = false;
       if (item.where === 'private') {
         ok = await sendMessage(env, adminChat, text, false, null, kb);
@@ -1859,20 +2938,52 @@ async function handleCallback(cq, env) {
       return;
     }
     else if (action === 'preview') {
-      await sendMessage(env, adminChat, [
-        '👀 消息预览',
-        '',
-        '机器人会发的每一句话都在这儿，点一条就按真实形态发一遍：',
-        '· 群里发的 → 发进群里，但只有你能看见',
-        '· 私聊·开头的 → 直接私发给你，就是群友私聊收到的样子',
-        '· 双码图 → 直接发图',
-      ].join('\n'), false, null, previewListKeyboard());
+      await sendMessage(env, adminChat, PREVIEW_TEXT, false, null, previewListKeyboard());
       return;
     }
     else if (action === 'pin') {
       const report = await repostGroupEntry(env);
       await sendMessage(env, adminChat, report, false, null, ADMIN_KEYBOARD);
       await answerCallback(env, cq.id, report.startsWith('📌') ? '已重发到群里' : '没发出去');
+      return;
+    }
+    else if (action === 'mod') {
+      const map = await readModifiedMap(env);
+      const hasAny = Object.keys(map).length > 0;
+      // 文本里的 https 链接方便你复制，但点了会开浏览器；按钮才是直达消息
+      const slots = await readModifiedSlots(env);
+      const rows = [];
+      for (const slot of slots) {
+        const item = map[slot.key];
+        const msgId = (item && item.msgId) || Number(String(slot.defaultUrl || '').split('/').pop());
+        if (!msgId) continue;
+        rows.push([{ text: `👀 直接打开 ${slot.who} 这条`, url: msgDeepLink(msgId) }]);
+      }
+      if (hasAny) rows.push([{ text: '↩️ 全部恢复默认', callback_data: 'a:modreset' }]);
+      await sendMessage(env, adminChat, await modifiedStatusText(env), false, null, { inline_keyboard: rows });
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'modreset') {
+      let done = false;
+      try {
+        // 指向和「认下的作者」一起清：恢复默认就是这条线从头再来
+        await env.STATS.delete(MODIFIED_MSG_KEY);
+        await env.STATS.delete(MODIFIED_AUTHOR_KEY);
+        await env.STATS.delete(MODIFIED_PLAT_KEY);
+        done = true;
+      } catch { done = false; }
+      await sendMessage(env, adminChat, done
+        ? [
+          '↩️ 已全部恢复默认',
+          '',
+          ...MODIFIED_SLOTS.map((slot) => `${slotLabel(slot.who, slot.key)} → ${slot.defaultUrl}`),
+          '新增的作者按钮也一起清掉了，面板回到上面这两行。',
+          '',
+          '（KV 有最长 60 秒的生效延迟，稍等一下就是新的了）',
+        ].join('\n')
+        : '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, ADMIN_KEYBOARD);
+      await answerCallback(env, cq.id, done ? '已恢复默认' : '没改成');
       return;
     }
     else if (action === 'pause' || action === 'resume') {
@@ -1953,7 +3064,7 @@ async function handleCallback(cq, env) {
     return;
   }
 
-  const body = await cardText(kind);
+  const card = await cardPayload(kind, env);
 
   // 赞助卡是图片：私聊发给他本人（群里发图必然公开，没有「仅他可见的图」这种东西）
   if (kind === 'donate') {
@@ -1977,12 +3088,12 @@ async function handleCallback(cq, env) {
   }
 
   if (chat.type === 'private') {
-    await sendMessage(env, String(chat.id), body, false, null, PANEL_KEYBOARD);
+    await sendMessage(env, String(chat.id), card.text, false, null, card.kb);
     await answerCallback(env, cq.id, null);
     return;
   }
-  const ok = await sendEphemeral(env, chat.id, userId, body, PANEL_KEYBOARD);
-  if (!ok) await sendMessage(env, String(userId), body, false, null, PANEL_KEYBOARD);
+  const ok = await sendEphemeral(env, chat.id, userId, card.text, card.kb);
+  if (!ok) await sendMessage(env, String(userId), card.text, false, null, card.kb);
   await answerCallback(env, cq.id, null);
 }
 
@@ -2016,8 +3127,12 @@ async function sendEphemeral(env, chatId, userId, text, keyboard = null) {
       console.error('ephemeral 被拒', payload.description || raw);
       return false;
     }
-  } catch { /* 返回体不是 JSON 就当成功 */ }
-  return true;
+    // ephemeral 消息在返回体里 message_id 恒为 0（真 id 在 ephemeral_message_id，但那个删不掉），
+    // 所以这里只能报个成功/失败，别指望拿它去安排删除
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 /** 删掉群里的一条消息（需要机器人是管理员且有删除消息权限） */
@@ -2343,6 +3458,519 @@ async function handleChatMember(change, env) {
 
 }
 
+// ---------------- 群友二改版：指向哪条，由作者自己确认 ----------------
+// 每个作者一个按钮（见 MODIFIED_SLOTS）。作者在群里发新版安装包 → 只有他本人看到一条询问
+// → 他点了才换。认不出是谁的二改版时改问管理员，不拿群友试。
+
+/** 内置两位 + KV 里新增的作者，合成一张按钮表 */
+async function readModifiedSlots(env) {
+  const map = await readModifiedMap(env);
+  const extra = Object.entries(map)
+    .filter(([key, v]) => v && v.who && !MODIFIED_SLOTS.some((s) => s.key === key))
+    .map(([key, v]) => ({ key, label: slotLabel(v.who, key), who: v.who, defaultUrl: '', dynamic: true }));
+  return [...MODIFIED_SLOTS.map((slot) => ({ ...slot, label: slotLabel(slot.who, slot.key), dynamic: false })), ...extra];
+}
+
+async function slotByKey(env, key) {
+  const slots = await readModifiedSlots(env);
+  return slots.find((slot) => slot.key === key) || null;
+}
+
+/** 新作者靠 uid 起 key，避免中文昵称塞进 callback_data 超长 */
+function dynamicSlotKey(uid) {
+  return `dyn-${uid}`;
+}
+
+/** KV 里记的指向表；顺手兼容最早「只存一条」的老格式 */
+async function readModifiedMap(env) {
+  try {
+    const raw = await env.STATS.get(MODIFIED_MSG_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return {};
+    if (typeof data.url === 'string') return { '7obu': data };
+    return data;
+  } catch {
+    return {};
+  }
+}
+
+/** 谁被认成了哪个作者的二改版：{ "<uid>": {slot,name,at} } */
+async function readModifiedAuthors(env) {
+  try {
+    const raw = await env.STATS.get(MODIFIED_AUTHOR_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return {};
+    if (data.id) return { [String(data.id)]: { slot: '7obu', name: data.name || '', at: data.at || 0 } };
+    return data;
+  } catch {
+    return {};
+  }
+}
+
+/** 原版两条链接：KV 里有就用 KV 的，没有就退回内置默认（16615 正式 / 19138 测试） */
+async function readOriginalMap(env) {
+  let stored = {};
+  try {
+    const raw = await env.STATS.get(ORIGINAL_MSG_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (data && typeof data === 'object') stored = data;
+    }
+  } catch { stored = {}; }
+  const out = {};
+  for (const key of ['stable', 'beta']) {
+    const base = ORIGINAL_DEFAULT[key];
+    const item = stored[key];
+    out[key] = item && item.url ? { ...base, ...item } : { ...base };
+  }
+  return out;
+}
+
+/** 作者发过的文字说明（不是包）：只记最近一条，后台能看到「有动静但还没发包」 */
+async function readModifiedNotes(env) {
+  try {
+    const raw = await env.STATS.get(MODIFIED_NOTE_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 从文件名/配文里猜这是哪个作者的版本 */
+function guessModifiedSlot(text) {
+  const hit = MODIFIED_SLOTS.find((slot) => slot.hint.test(text));
+  return hit ? hit.key : null;
+}
+
+/** 群消息链接的固定形状：只有本群的 c/ 前缀链接，群外账号点得开 */
+function groupMessageUrl(messageId) {
+  return `https://t.me/c/5717500651/${messageId}`;
+}
+
+/** 只有「带安装包 + 看着像二改」才问，普通聊天和别人的插件包都不碰 */
+const MODIFIED_PACK_RE = /\.(ipa|tipa)$/i;
+// 「修改版」太宽（群里随便一个破解包都这么叫），只认这几个名字
+const MODIFIED_HINT_RE = /二改|7obu|魔改|重制版|robinson|ℛℴ𝒷𝓈ℴ𝓃|罗宾逊/i;
+// 不带作者名、只说「二改」的：可能是新作者的新版本，交给你审核
+const MODIFIED_GENERIC_RE = /二改|魔改|重制版/i;
+// 作者只发文字时的识别：要有「更新/修复/发版」这类词，且带版本号或链接，才算在说版本动态
+const MODIFIED_NOTE_RE = /更新|日志|修复|修好|新增|优化|发版|新包|新版|上传|changelog|release/i;
+const MODIFIED_VER_RE = /\bv?\d+\.\d+(?:\.\d+)?\b/i;
+const MODIFIED_LINK_RE = /https?:\/\/[^\s]+/i;
+
+/** 白名单作者只发了文字（更新日志 / 版本说明）：记一条，回他一句，按钮一条都不动 */
+async function noteModifiedText(env, chat, message) {
+  if (!message.message_id) return false;
+  if (!chat || chat.type === 'private') return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+  const from = message.from || {};
+  if (!from.id || from.is_bot) return false;
+
+  const said = String(message.text || message.caption || '').trim();
+  if (!said || said.startsWith('/') || said.length < 8) return false;
+  // 得真的在讲版本动态：有「更新/修复/发版…」且带版本号或链接，别把闲聊当说明
+  if (!MODIFIED_NOTE_RE.test(said)) return false;
+  if (!MODIFIED_VER_RE.test(said) && !MODIFIED_LINK_RE.test(said)) return false;
+
+  const authors = await readModifiedAuthors(env);
+  const mine = authors[String(from.id)] || null;
+  if (!mine || !mine.slot) return false;          // 不是白名单作者，一个字都不回
+  const slot = await slotByKey(env, mine.slot);
+  if (!slot) return false;
+
+  // 同一个人 20 分钟内只回一次，连发几条说明别连环弹
+  const coolKey = `modified-note:${from.id}`;
+  if (await cached(coolKey)) return true;
+  await remember(coolKey, 20 * 60);
+
+  const url = groupMessageUrl(message.message_id);
+  const ver = (said.match(MODIFIED_VER_RE) || [''])[0];
+  const brief = said.replace(/\s+/g, ' ').slice(0, 60);
+  try {
+    const notes = await readModifiedNotes(env);
+    notes[slot.key] = { at: Date.now(), msgId: message.message_id, url, brief, ver };
+    await env.STATS.put(MODIFIED_NOTE_KEY, JSON.stringify(notes));
+  } catch { /* 记不上不影响回他 */ }
+
+  const text = [
+    '🧩 收到',
+    '',
+    `你这条更新说明我记下了${ver ? `（${ver}）` : ''}：`,
+    url,
+    '',
+    `按钮「${slot.label}」现在指的还是有安装包的那条，没动。`,
+    '等你把 .ipa / .tipa 发出来，我再问你一句要不要换上去。',
+    '',
+    '（这条只有你能看到）',
+  ].join('\n');
+  const delivered = await sendEphemeral(env, chat.id, from.id, text, null)
+    || await sendMessage(env, String(from.id), text, false, null, null);
+  return Boolean(delivered);
+}
+
+/**
+ * Coda 原版作者在群里发版（.ipa 或 GitHub Release 链接）：直接把「最新正式版 / 最新测试版」指过去。
+ * 返回 true 表示这条消息已经归这里管——别再送去插件收件，官方安装包不是插件。
+ */
+async function maybeTrackOriginal(env, chat, message) {
+  if (!message || !message.message_id) return false;
+  if (!chat || chat.type === 'private') return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+  const from = message.from || {};
+  if (!from.id || from.is_bot) return false;
+  if (String(from.id) !== ORIGINAL_UID) return false;
+
+  const doc = message.document || {};
+  const fileName = doc.file_name || '';
+  const said = String(message.text || message.caption || '');
+  const isIpa = /\.ipa$/i.test(fileName);
+  // 作者发版时帖的是 GitHub Release 卡片，正文里没有附件，靠链接认
+  const isRelease = /github\.com\/Wow-CaiCai\/Coda\/releases/i.test(said);
+  if (!isIpa && !isRelease) return false;        // .zip 是 Mac 版，不参与；闲聊也不碰
+
+  const beta = /beta|测试/i.test(`${fileName} ${said}`) || /\/releases\/tag\/v?[\d.]*-beta/i.test(said);
+  const key = beta ? 'beta' : 'stable';
+  const map = await readOriginalMap(env);
+  if (Number(map[key].msgId) === Number(message.message_id)) return true;   // 就是这条，不用重复写
+
+  const ver = (said.match(/\bv?\d+\.\d+(?:\.\d+)?(?:-beta\d*)?\b/i) || [''])[0];
+  map[key] = {
+    msgId: message.message_id,
+    url: groupMessageUrl(message.message_id),
+    at: Date.now(),
+    file: fileName,
+    ver,
+    by: personName(from),
+  };
+  try {
+    await env.STATS.put(ORIGINAL_MSG_KEY, JSON.stringify({ stable: map.stable, beta: map.beta }));
+  } catch (error) {
+    console.error('记原版链接失败', error && error.message);
+  }
+  if (env.ADMIN_CHAT_ID) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+      `🎧 原版${beta ? '测试版' : '正式版'}已经指过去`,
+      '',
+      `${personName(from)} 在群里发了新的${beta ? '测试版' : '正式版'}${ver ? `（${ver}）` : ''}：`,
+      map[key].url,
+      '',
+      '群里点「🎧 Coda 原版」，那两个按钮已经跟着变了，不用重发置顶卡。',
+    ].join('\n'), false, null, null);
+  }
+  return true;
+}
+
+/**
+ * 群里来了一条疑似二改版新版：认得出作者就只问他本人一句，认不出就问管理员。
+ * 返回 true 表示这条消息已经被这边接管（后面不用再走随口问那套）。
+ * 没带安装包的群消息在第一行就返回，不读 KV，不占额度。
+ */
+/** 认不出是谁的二改版：给管理员一张审卡，里面说清是谁发的、能一键新增或并到老作者 */
+function modifiedReviewCard(nick, authorId, fileName, url, messageId, linkUrl = '') {
+  const text = [
+    '🧩 有个新的二改版等你审',
+    '',
+    fileName ? `文件名：${fileName}` : `只发了链接：${linkUrl || ''}`,
+    `发送人：${nick}（${authorId}）`,
+    url,
+    '',
+    '这人不在二改作者白名单里，文件里也没写 7obu / ℛℴ𝒷𝓈ℴ𝓃。',
+    `如果是新的作者，点第一个按钮：群友面板会多一行「${nick}二改版」，指到这条。`,
+    '如果是他们俩的包被转发，就点对应的「并到」。',
+  ].join('\n');
+  const kb = {
+    inline_keyboard: [
+      [{ text: `➕ 新增「${nick}二改版」`, callback_data: `m:new:${messageId}` }],
+      MODIFIED_SLOTS.map((slot) => ({
+        text: `👉 并到${slot.who}`,
+        callback_data: `m:ask:${slot.key}:${messageId}`,
+      })),
+      [{ text: '👀 直接打开这条', url: msgDeepLink(messageId) }],
+      [{ text: '🚫 先不动', callback_data: 'm:skip' }],
+    ],
+  };
+  return { text, kb };
+}
+
+async function maybeAskModifiedUpdate(env, chat, message) {
+  const doc = message.document || {};
+  const fileName = doc.file_name || '';
+  // 先认平台：iOS 的 ipa、安卓的 apk、Windows 的 exe/[windows-x64].zip
+  // 一个都不沾（纯文字更新日志）：走另一种处理（只记录 + 回他一句，不动按钮）
+  const packPlat = modifiedPackPlat(fileName);
+  const saidText = message.text || message.caption || '';
+  // 没带文件：也认「贴个链接说更新了」这条路（他常把包丢在别的频道，本群只留链接）
+  const linkUrl = packPlat ? null : modifiedLinkTarget(saidText);
+  if (!packPlat && !linkUrl) return await noteModifiedText(env, chat, message);
+
+  const from = message.from || {};
+  if (!from.id || from.is_bot || !message.message_id) return false;
+  if (!chat || chat.type === 'private') return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+
+  const said = saidText;
+  const hay = `${fileName}\n${said}`;
+  const authors = await readModifiedAuthors(env);
+  const entries = Object.values(authors).filter((a) => a && a.slot);
+  let mine = authors[String(from.id)] || null;
+
+  // 白名单还没绑 uid 时，先按昵称认领：只在那个槽位没被任何 uid 占住时才生效，
+  // 所以真身第一次发包就把 uid 锁死，之后有人改昵称冒充 7obu 也没用
+  if (!mine) {
+    const nameHay = `${from.first_name || ''} ${from.last_name || ''} ${from.username || ''}`;
+    const nameSlot = guessModifiedSlot(nameHay);
+    if (nameSlot && !entries.some((a) => a.slot === nameSlot)) {
+      mine = { slot: nameSlot, name: personName(from), at: 0, byName: true };
+    }
+  }
+
+  const slotFromText = guessModifiedSlot(hay);
+  const isGeneric = MODIFIED_GENERIC_RE.test(hay);
+
+  // 白名单作者本人发新版：只问他本人
+  // 别人转发已认下作者的版本：不是他能决定的，静默放过，谁都别打扰
+  // 不带作者名、只说「二改 / 魔改 / 重制版」的新包：给你发待审核
+  if (!mine) {
+    if (slotFromText) return false;
+    if (!isGeneric) return false;
+  }
+
+  const url = linkUrl || groupMessageUrl(message.message_id);
+  const slotKey = (mine && mine.slot) || null;
+  // 这位作者有没有这个平台：7obu 只发 iOS，别人转来的 apk 不归他
+  const plat = packPlat === 'ios' ? null : packPlat;
+  const slotForPlat = slotKey ? await slotByKey(env, slotKey) : null;
+  if (plat && !(slotForPlat && (slotForPlat.plats || []).includes(plat))) return false;
+
+  if (slotKey) {
+    if (plat) {
+      const pmap = await readModifiedPlatMap(env);
+      const rec = pmap[`${slotKey}:${plat}`];
+      if (rec && Number(rec.msgId) === Number(message.message_id)) return false;   // 已经指的就是这条
+    } else {
+      const map = await readModifiedMap(env);
+      if (map[slotKey] && map[slotKey].url === url) return false;   // 已经指的就是这条
+    }
+  }
+
+  // 同一个人半小时内只问一次：连发两条包时别连环弹；不同平台分开算，iOS + Windows 一起发也各问一次
+  const coolKey = `modified-ask:${from.id}:${linkUrl ? 'link' : (plat || 'ios')}`;
+  if (await cached(coolKey)) return true;
+  // 他刚发过安装包（已经问过一轮），紧接着一条链接是在补充说明，别再单开一张卡
+  if (linkUrl && await cached(`modified-ask:${from.id}:packsent`)) return true;
+  await remember(coolKey, 30 * 60);
+  if (!linkUrl) await remember(`modified-ask:${from.id}:packsent`, 30 * 60);
+
+  // 只发了链接、没发文件：问的也是他自己，确认后才写进按钮
+  if (slotKey && linkUrl) {
+    const slot = await slotByKey(env, slotKey);
+    if (!slot) return false;
+    const pendKey = `${from.id}_${message.message_id}`;
+    const pending = await readModifiedPending(env);
+    pending[pendKey] = { url: linkUrl, at: Date.now() };
+    try {
+      await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
+    } catch {
+      return false;   // 存不下就别问，问了点了也对不上
+    }
+    const text = [
+      '🧩 检测到二改版更新',
+      '',
+      fileName
+        ? `你这条带了文件（${fileName}），但我认不出是哪个平台，只看得出链接。看着像新版（${slot.who}）：`
+        : `你刚发的这条不是安装包，是${/github\.com/i.test(linkUrl) ? '一个 GitHub Release 链接' : '个链接'}，看着像新版（${slot.who}）：`,
+      linkUrl,
+      '',
+      `要不要把它换到群友面板「${slot.label}」这个按钮上？`,
+      '换了以后群友点一下就直接到这条。',
+      '',
+      '（这条只有你能看到）',
+    ].join('\n');
+    const kb = {
+      inline_keyboard: [[
+        { text: `✅ 换到「${slot.who}」`, callback_data: `m:link:${slot.key}:${pendKey}` },
+        { text: '🚫 先不换', callback_data: 'm:skip' },
+      ]],
+    };
+    const delivered = await sendEphemeral(env, chat.id, from.id, text, kb)
+      || await sendMessage(env, String(from.id), text, false, null, kb);
+    return Boolean(delivered);
+  }
+
+  // 认得出是哪个作者（白名单里）：只问他自己，别人看不到
+  if (slotKey) {
+    const slot = await slotByKey(env, slotKey);
+    const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
+    const targetLabel = plat ? `${slot.who} ${platLabel}` : slot.label;
+    const text = [
+      '🧩 检测到二改版更新',
+      '',
+      `你刚发的这条看着是新的 Coda 二改版（${plat ? `${slot.who} ${platLabel}` : slot.who}）`,
+      `文件名：${fileName}`,
+      url,
+      '',
+      `要不要把它换到群友面板「${targetLabel}」这个按钮上？`,
+      '换了以后群友点一下就直接到这条，不用你再说一遍。',
+      '',
+      '（这条只有你能看到）',
+    ].join('\n');
+    const kb = {
+      inline_keyboard: [[
+        {
+          text: `✅ 换到「${plat ? platLabel : slot.who}」`,
+          callback_data: plat
+            ? `m:set:${slot.key}:${plat}:${message.message_id}`
+            : `m:set:${slot.key}:${message.message_id}`,
+        },
+        { text: '🚫 先不换', callback_data: 'm:skip' },
+      ]],
+    };
+    const delivered = await sendEphemeral(env, chat.id, from.id, text, kb)
+      || await sendMessage(env, String(from.id), text, false, null, kb);
+    return Boolean(delivered);
+  }
+
+  // 认不出是谁的版本：交给你审，别拿群友试
+  if (!env.ADMIN_CHAT_ID) return false;
+  const nick = personName(from) || `群友${from.id}`;
+  const card = modifiedReviewCard(nick, from.id, fileName, url, message.message_id, linkUrl);
+  return Boolean(await sendMessage(env, String(env.ADMIN_CHAT_ID), card.text, false, null, card.kb));
+}
+
+/** 确认要换：写指向 + 把这个发帖人认成该槽位的作者 */
+async function applyModified(env, slotKey, msgId, from, file, bindAuthor = true, extra = null) {
+  const map = await readModifiedMap(env);
+  const prev = map[slotKey] || {};
+  const record = {
+    url: groupMessageUrl(msgId),
+    msgId,
+    at: Date.now(),
+    fromId: from.id || 0,
+    fromName: personName(from),
+    file: file || '',
+    ...(prev.who ? { who: prev.who, label: prev.label } : {}),
+    ...(extra || {}),
+  };
+  map[slotKey] = record;
+  await env.STATS.put(MODIFIED_MSG_KEY, JSON.stringify(map));
+
+  // 只有作者本人点了确认才算「认下这个作者」；你替他绑的只是换链接，不动白名单
+  if (bindAuthor && from.id) {
+    const authors = await readModifiedAuthors(env);
+    authors[String(from.id)] = { slot: slotKey, name: record.fromName, at: record.at };
+    await env.STATS.put(MODIFIED_AUTHOR_KEY, JSON.stringify(authors));
+  }
+  return record;
+}
+
+async function readModifiedPlatMap(env) {
+  try {
+    const raw = await env.STATS.get(MODIFIED_PLAT_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 某作者某平台现在指的哪一条：KV 里记的优先，没有就用内置默认（还没有就是空） */
+async function modifiedPlatTarget(env, slot, plat, platMap) {
+  const map = platMap || await readModifiedPlatMap(env);
+  const rec = map[`${slot.key}:${plat}`] || null;
+  const def = (slot.platDefaults && slot.platDefaults[plat]) || null;
+  // 默认值可能是消息 id，也可能是完整链接（安卓那条在 topic 1 里，链接里的 /1/ 不能丢）
+  const defUrl = def && String(def);
+  const msgId = (rec && Number(rec.msgId))
+    || (def ? Number(defUrl.split('/').pop()) : 0)
+    || 0;
+  if (!rec && !def) return null;
+  return {
+    url: (rec && rec.url) || (defUrl && defUrl.includes('://') ? defUrl : msgDeepLink(msgId)),
+    msgId,
+    at: (rec && rec.at) || 0,
+    rec,
+  };
+}
+
+/** 换某作者某平台的按钮指向：只动这一个平台，iOS 那条和别的作者都不受影响 */
+async function applyModifiedPlat(env, slotKey, plat, msgId, from, file, bindAuthor = true) {
+  const map = await readModifiedPlatMap(env);
+  const record = {
+    url: groupMessageUrl(msgId),
+    msgId,
+    at: Date.now(),
+    fromId: from.id || 0,
+    fromName: personName(from),
+    file: file || '',
+    plat,
+  };
+  map[`${slotKey}:${plat}`] = record;
+  await env.STATS.put(MODIFIED_PLAT_KEY, JSON.stringify(map));
+
+  if (bindAuthor && from.id) {
+    const authors = await readModifiedAuthors(env);
+    if (!authors[String(from.id)]) {
+      authors[String(from.id)] = { slot: slotKey, name: record.fromName, at: record.at };
+      await env.STATS.put(MODIFIED_AUTHOR_KEY, JSON.stringify(authors));
+    }
+  }
+  return record;
+}
+
+/** 后台看一眼：每个作者现在指向哪条、谁绑的、什么时候 */
+async function modifiedStatusText(env) {
+  const map = await readModifiedMap(env);
+  const authors = await readModifiedAuthors(env);
+  const slots = await readModifiedSlots(env);
+  const notes = await readModifiedNotes(env);
+  const lines = ['🧩 二改版指向', ''];
+  for (const slot of slots) {
+    const item = map[slot.key];
+    lines.push(slot.label + (slot.dynamic ? '（新增）' : ''));
+    lines.push(`  ${item && item.url ? item.url : `${slot.defaultUrl}（默认）`}`);
+    if (item && item.url) {
+      lines.push(`  ${jst(item.at)} · ${item.fromName || '（没记）'}${item.file ? ` · ${item.file}` : ''}`);
+    }
+    // 跨平台：安卓 / Windows 各自指到哪条，没发就写「还没发」
+    for (const plat of (slot.plats || [])) {
+      const tgt = await modifiedPlatTarget(env, slot, plat);
+      const platLabel = (MODIFIED_PLATS[plat] || {}).label || plat;
+      lines.push(tgt
+        ? `  ${platLabel}：${tgt.url}${tgt.rec && tgt.rec.at ? ` · ${jst(tgt.rec.at)}` : '（内置默认）'}`
+        : `  ${platLabel}：还没发`);
+    }
+    // 他发过文字说明但还没发包：标一条，方便你判断是不是该催
+    const note = notes[slot.key];
+    if (note && note.at) {
+      const newer = item && item.at ? Number(note.at) > Number(item.at) : true;
+      lines.push(`  ${newer ? '⚠️ ' : ''}最近说明：${jst(note.at)}${note.ver ? ` · ${note.ver}` : ''} · ${note.url}`);
+    }
+    lines.push('');
+  }
+  const who = Object.entries(authors).filter(([, a]) => a && a.slot);
+  lines.push(who.length
+    ? `作者白名单：${who.map(([uid, a]) => `${a.name || '?'}${a.username ? ` @${a.username}` : ''}（${uid}）→${a.slot}`).join('、')}`
+    : '作者白名单还是空的：现在靠昵称认人，哪位作者发一次包、你点一次确认，就把他的 uid 锁进来。');
+  lines.push('');
+  lines.push('白名单里的人发新版：只问他本人；别人转发他们的版本：不理，谁都不打扰；');
+  lines.push('不在白名单、又只说「二改/魔改/重制版」的新包：发给你审，点「新增」就多一行按钮。');
+  lines.push('白名单作者只发日志不发包：只记一条（带 ⚠️ 说明比按钮新），顺手回他一句，按钮不动。');
+  lines.push('群友点「🧩 群友二改版」拿到的就是这里记的链接，置顶卡不用重发。');
+
+  // 原版两条：只读展示，作者一发包就自动跟，不用你点
+  const orig = await readOriginalMap(env);
+  lines.push('');
+  lines.push('🎧 Coda 原版（作者发版自动跟，不用点）');
+  lines.push(`  正式版：${orig.stable.url}${orig.stable.at ? ` · ${jst(orig.stable.at)}` : '（默认）'}`);
+  lines.push(`  测试版：${orig.beta.url}${orig.beta.at ? ` · ${jst(orig.beta.at)}` : '（默认）'}`);
+  return lines.join('\n');
+}
+
 // ---------------- 群里的投稿 ----------------
 
 /** 群里 3600 人，普通聊天不要往 GitHub 送：只有文件或插件链接才转 */
@@ -2370,7 +3998,7 @@ async function forwardToGitHub(update, env) {
           '',
           `${who} 在群里发了「${file}」，只记了一笔，源没有变。`,
           '要收的话先点「▶️ 恢复收件」，再让他重发一次。',
-        ].join('\n'), false, null, adminKeyboard(true));
+        ].join('\n'), false, null, null);
       }
     }
     return false;
