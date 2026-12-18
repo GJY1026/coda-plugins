@@ -50,15 +50,30 @@ jobs:
           echo "OK，$(wc -c < worker/worker.js) 字节"
 
       # 无损部署：脚本先读回线上 bindings，secrets 只在有值时才写
+      # set -o pipefail：不然 tee 会把脚本的退出码吃掉，失败了也当成功
       - name: 部署到 Cloudflare
-        env:
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        run: python3 tools/deploy_worker.py
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tools/deploy_worker.py 2>&1 | tee /tmp/deploy.log
+
+      # 失败也要留下证据：日志写入仓库文件，下次直接翻这个文件就知道哪步挂了
+      - name: 失败时把日志留在仓库里
+        if: failure()
+        run: |
+          {
+            echo "run: $GITHUB_RUN_ID  commit: $GITHUB_SHA";
+            echo '--- 部署输出 ---';
+            tail -c 4000 /tmp/deploy.log 2>/dev/null || echo '(没生成 deploy.log，失败发生在上一步之前)';
+          } > deploy-error.log
+          git config user.name "coda-plugins bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f deploy-error.log
+          git commit -m "部署失败日志 $GITHUB_RUN_ID" || true
+          git push || true
 
       - name: worker.js 回填仓库
+        if: success()
         run: |
           git config user.name "coda-plugins bot"
           git config user.email "actions@users.noreply.github.com"
