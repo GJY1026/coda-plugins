@@ -2107,6 +2107,79 @@ async function spamAddBlock(env, uid) {
   }
 }
 
+// ---------------- 累计违规：发广告超过 N 次直接踢 ----------------
+// 只数「已经确认是广告」的那几类（硬特征命中、模型也判是、黑名单命中），
+// 拿不准但没删的一律不计数，免得误伤攒成踢人。
+const SPAM_STRIKE_TTL = 30 * 24 * 3600;   // 30 天没再犯就自动清零
+const SPAM_KICK_DEFAULT = 3;              // 想改就设环境变量 AD_KICK_AFTER；设 0 = 只删不踢
+
+function spamKickLimit(env) {
+  const raw = Number(env.AD_KICK_AFTER);
+  if (!Number.isFinite(raw) || raw < 0) return SPAM_KICK_DEFAULT;
+  return Math.floor(raw);
+}
+
+function spamStrikeKey(chatId, uid) { return `adstrike:${chatId}:${uid}`; }
+
+async function spamStrikeCount(env, chatId, uid) {
+  try { return Number(await env.STATS.get(spamStrikeKey(chatId, uid))) || 0; } catch { return 0; }
+}
+
+async function spamAddStrike(env, chatId, uid) {
+  const next = (await spamStrikeCount(env, chatId, uid)) + 1;
+  try {
+    await env.STATS.put(spamStrikeKey(chatId, uid), String(next), { expirationTtl: SPAM_STRIKE_TTL });
+  } catch (error) {
+    console.error('记违规次数失败', error && error.message);
+  }
+  return next;
+}
+
+/** 管理员点「这条其实是误删」时把次数退回去，别让一次误判把人送上断头台 */
+async function spamReduceStrike(env, chatId, uid) {
+  const next = Math.max(0, (await spamStrikeCount(env, chatId, uid)) - 1);
+  try {
+    await env.STATS.put(spamStrikeKey(chatId, uid), String(next), { expirationTtl: SPAM_STRIKE_TTL });
+  } catch { /* 写不进去就算了，下次再点 */ }
+  return next;
+}
+
+/** 调一次 Bot API，只关心成不成；踢人这类操作用（删消息有专门的 deleteMessage） */
+async function tgCall(env, method, payload) {
+  if (!env.TG_BOT_TOKEN) return false;
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (response.ok) return true;
+    console.error(method, '失败', response.status, (await response.text()).slice(0, 200));
+    return false;
+  } catch (error) {
+    console.error(method, '异常', error && error.message);
+    return false;
+  }
+}
+
+/** 先封后解 = 踢出群（消息一并收回），人还能被重新邀请；计数不清零，再犯一次又是踢 */
+async function spamKick(env, chatId, uid) {
+  const banned = await tgCall(env, 'banChatMember', { chat_id: chatId, user_id: uid, revoke_messages: true });
+  await tgCall(env, 'unbanChatMember', { chat_id: chatId, user_id: uid, only_if_banned: true });
+  return banned;
+}
+
+/** 删掉一条广告后调用：+1，满次数就踢。返回 { count, kicked, limit }，没删成功就别调 */
+async function spamStrike(env, chat, message) {
+  const uid = Number((message.from || {}).id);
+  if (!uid || !chat || !chat.id) return null;
+  const limit = spamKickLimit(env);
+  const count = await spamAddStrike(env, chat.id, uid);
+  if (!limit || count < limit) return { count, kicked: false, limit };
+  const kicked = await spamKick(env, chat.id, uid);
+  return { count, kicked, limit };
+}
+
 /** 一键开关：写完 KV 顺手把 5 分钟读缓存对齐，点完立刻生效，不用等下一轮 */
 async function spamSwitch(env, off) {
   try {
@@ -2127,6 +2200,9 @@ async function spamStatusText(env) {
     '',
     off ? '⏸ 已关——一条都不删，也不会来问你' : '✅ 开着',
     `黑名单：${blocked.length ? blocked.join('、') : '空'}`,
+    spamKickLimit(env)
+      ? `踢人：同一个号累计 ${spamKickLimit(env)} 条广告就踢出（30 天不犯自动清零，误删点卡片上的「误删」会退一次）`
+      : '踢人：已关（AD_KICK_AFTER=0，只删不踢）',
     '',
     '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
     '开关：「/广告关」「/广告开」。',
@@ -2363,12 +2439,21 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
     `谁：${who}（${from.id || '?'}）`,
     `为什么：${verdict.reason || '黑名单'}`,
   ];
+  if (verdict.strike) {
+    const s = verdict.strike;
+    lines.push(s.kicked
+      ? `次数：累计第 ${s.count} 次 —— 已踢出群`
+      : `次数：累计第 ${s.count}/${s.limit} 次（满 ${s.limit} 次自动踢）`);
+  }
   if (verdict.ai === true) lines.push('模型：也判成广告');
   if (verdict.ai === false) lines.push('模型：觉得是正常消息');
   lines.push(`内容：${body}`);
   const rows = [];
   if (deleted && message.message_id) {
-    rows.push([{ text: '↩️ 这条其实是误删', callback_data: `s:fail:${chat.id}:${message.message_id}` }]);
+    rows.push([{
+      text: '↩️ 这条其实是误删',
+      callback_data: `s:fail:${chat.id}:${message.message_id}:${from.id || 0}`,
+    }]);
   } else if (message.message_id) {
     rows.push([{ text: '🗑 删掉', callback_data: `s:del:${chat.id}:${message.message_id}` }]);
   }
@@ -2401,7 +2486,8 @@ async function guardGroupSpam(message, env) {
   if (blocked) {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
-    await spamNotifyAdmin(env, chat, message, { reason: '黑名单' }, ok);
+    const strike = ok ? await spamStrike(env, chat, message) : null;
+    await spamNotifyAdmin(env, chat, message, { reason: '黑名单', strike }, ok);
     return true;
   }
 
@@ -2411,7 +2497,8 @@ async function guardGroupSpam(message, env) {
   if (rule.level === 'hard') {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
-    await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, ok);
+    const strike = ok ? await spamStrike(env, chat, message) : null;
+    await spamNotifyAdmin(env, chat, message, { reason: rule.reason, strike }, ok);
     return true;
   }
 
@@ -2421,7 +2508,8 @@ async function guardGroupSpam(message, env) {
   if (verdict.verdict === true) {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
-    await spamNotifyAdmin(env, chat, message, { reason: rule.reason, ai: true }, ok);
+    const strike = ok ? await spamStrike(env, chat, message) : null;
+    await spamNotifyAdmin(env, chat, message, { reason: rule.reason, ai: true, strike }, ok);
     return true;
   }
   await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, false);
@@ -3074,7 +3162,7 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这不是给你点的');
       return;
     }
-    const [, action, argA, argB] = data.split(':');
+    const [, action, argA, argB, argC] = data.split(':');
     const cardChatId = (cq.message || {}).chat ? cq.message.chat.id : null;
     const cardMsgId = (cq.message || {}).message_id || null;
 
@@ -3118,11 +3206,17 @@ async function handleCallback(cq, env) {
     }
 
     if (action === 'fail') {
-      // 误删登记：只回一句，不改任何状态，避免「点一下反而变成处罚」
+      // 误删登记：把这次违规次数退回去，别让一次误判把人送到「再发一条就被踢」
+      const uid = Number(argC) || 0;
+      let note = '';
+      if (uid) {
+        const left = await spamReduceStrike(env, argA, uid);
+        note = `\n已把 TA 的次数减 1（现在 ${left} 次）。`;
+      }
       if (cardChatId && cardMsgId) {
         await editCard(
           env, cardChatId, cardMsgId,
-          '记下了，这条算误判。\n想少误伤：把那个词从硬规则里去掉，或者让我把这个功能暂时停掉。',
+          `记下了，这条算误判。${note}\n想少误伤：把那个词从硬规则里去掉，或者让我把这个功能暂时停掉。`,
           { inline_keyboard: [] },
         );
       }
