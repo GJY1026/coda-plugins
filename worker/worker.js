@@ -1017,6 +1017,8 @@ async function route(update, env, ctx) {
       await answerIslandAsk(message, env, 'strong');
     } else if (matchAudioAsk(message)) {
       await answerAudioAsk(message, env, 'strong');
+    } else if (await guardGroupSpam(message, env)) {
+      // 广告拦截接住了：删掉了，或者已经报给管理员等他人判，这里不再往下走问答
     } else {
       const decision = await decideAsk(message, env);
       if (decision.rule) {
@@ -1898,6 +1900,250 @@ async function handleGroupCommand(message, env, ctx) {
   );
 }
 
+// ---------------- 群广告拦截 ----------------
+// 刻意收窄的边界（宁漏不误伤）：
+//   1. 只处理群里的文字/图文消息；带文件的（插件投稿）一律不碰，那是收件流程的活。
+//   2. 只删不封：不做自动踢人/禁言。拉黑谁由管理员点按钮决定。
+//   3. 拿不准的不删，只发一张带按钮的卡给管理员，人来定。
+//   4. 删掉的每条都留档给管理员，误删能看见删的是什么、能还原判断。
+//   5. 机器人没删消息权限时不反复重试，一天最多提醒一次。
+//   6. KV 放一个 meta:spam_off 就整体停用，不用改代码重发版。
+
+const SPAM_OFF_KEY = 'meta:spam_off';
+const SPAM_BLOCK_KEY = 'meta:spam_block';
+const SPAM_NEWBIE_MS = 30 * 60 * 1000;
+
+// 强特征：出现就删，不问模型。只收「正常讨论里几乎不可能出现」的写法
+const SPAM_HARD = [
+  [/t\.me\/(?:\+|joinchat)/i, '群邀请链接'],
+  [/(?:博彩|菠菜|棋牌|时时彩|六合彩|下注|洗码|包赔包赚|日赚|躺赚|刷单|跑分|代收款|无抵押|秒下款|代开发票)/, '推广话术'],
+  [/(?:约炮|裸聊|上门服务|特殊服务|一夜情|楼凤)/, '色情引流'],
+];
+
+// 弱特征：可疑，但要过一遍模型再定
+const SPAM_SOFT = [
+  [/https?:\/\//i, '外链'],
+  [/(?:微信|威信|薇信|vx|VX|qq|QQ)\s*[:：]?\s*[A-Za-z0-9_-]{5,}/, '联系方式'],
+  [/\b1[3-9]\d{9}\b/, '手机号'],
+];
+
+// 第三档：不含链接、也没有硬词的纯文字推广。单靠这几句话判定会误伤，
+// 所以它只负责「把消息送去让模型看一眼」，删不删由模型说了算
+const SPAM_HINT = /(?:私我|私信我|加我|名额|限时|免费领|领券|优惠券|带你赚|月入|接单)/;
+
+// 正常语境里本来就有的域名，带这些就不算「可疑外链」
+// 特别注意 t.me/c/：群内消息深链，插件源和二改面板天天在用，绝不能当广告
+const SPAM_HOST_OK = /(?:github\.com|githubusercontent\.com|gitee\.com|doubao\.com|doubaocdn\.com|bilibili\.com|youtube\.com|pan\.baidu\.com|aliyundrive\.com|123pan\.com|lanzou[a-z]?\.com|quark\.cn|weiyun\.com|icloud\.com|t\.me\/c\/)/i;
+
+function spamText(message) {
+  const text = String(message.text || message.caption || '').trim();
+  return text.slice(0, 1200);
+}
+
+/** 已知作者（二改作者、管理员）发的消息一律不判：他们的说法本来就像推广 */
+function spamExemptAuthor(message) {
+  const from = message.from || {};
+  if (!from.id || from.is_bot) return true;
+  const name = [from.first_name, from.last_name, from.username].filter(Boolean).join(' ');
+  return MODIFIED_SLOTS.some((slot) => slot.hint && slot.hint.test(name));
+}
+
+function spamHash(text) {
+  let hash = 0;
+  for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  return hash.toString(36);
+}
+
+/** 整体开关：KV 里写了 meta:spam_off 就当关掉。开/关都缓存 5 分钟，别每条消息都读 KV */
+async function spamOff(env) {
+  const flag = await recall('spam-flag');
+  if (flag === 'on') return true;
+  if (flag === 'off') return false;
+  try {
+    const value = await env.STATS.get(SPAM_OFF_KEY);
+    await rememberValue('spam-flag', value ? 'on' : 'off', 300);
+    return Boolean(value);
+  } catch {
+    // 读不到就按「开着」处理，反正是拦截不是放行
+    return false;
+  }
+}
+
+async function spamBlockList(env) {
+  const hit = await recall('spam-block-list');
+  if (hit) return hit === '-' ? [] : hit.split(',');
+  try {
+    const raw = await env.STATS.get(SPAM_BLOCK_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    const users = Array.isArray(list) ? list.map(String) : [];
+    await rememberValue('spam-block-list', users.length ? users.join(',') : '-', 300);
+    return users;
+  } catch {
+    return [];
+  }
+}
+
+async function spamAddBlock(env, uid) {
+  const uidText = String(uid || '');
+  if (!uidText) return false;
+  try {
+    const list = await spamBlockList(env);
+    if (!list.includes(uidText)) list.push(uidText);
+    const next = list.slice(-200);
+    await env.STATS.put(SPAM_BLOCK_KEY, JSON.stringify(next));
+    // 顺手把读缓存对齐，管理员点完「拉黑」下一次就生效，不用等 5 分钟
+    await rememberValue('spam-block-list', next.join(','), 300);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 入群时间（进群欢迎时记的），用来给新人抬一档敏感度；读不到就当老成员 */
+async function spamNewbie(userId) {
+  const stamp = await recall(`joined:${userId}`);
+  if (!stamp) return false;
+  const at = Number(stamp);
+  if (!at) return false;
+  return Date.now() - at < SPAM_NEWBIE_MS;
+}
+
+function spamRules(text, newbie) {
+  for (const [re, why] of SPAM_HARD) {
+    if (re.test(text)) return { level: 'hard', reason: why };
+  }
+  for (const [re, why] of SPAM_SOFT) {
+    if (!re.test(text)) continue;
+    if (why === '外链' && SPAM_HOST_OK.test(text)) continue;
+    if (newbie) return { level: 'hard', reason: `新人 + ${why}` };
+    return { level: 'soft', reason: why };
+  }
+  if (SPAM_HINT.test(text)) return { level: 'soft', reason: '推广语气' };
+  return null;
+}
+
+/** 只有「可疑但不确定」才请模型；结论缓存 6 小时，同一条文案不反复花钱 */
+async function spamJudge(env, text) {
+  if (!env.AI || !text) return { verdict: null };
+  const key = `spam-ai:${spamHash(text)}`;
+  const hit = await recall(key);
+  if (hit === 'YES') return { verdict: true, cached: true };
+  if (hit === 'NO') return { verdict: false, cached: true };
+  try {
+    const result = await env.AI.run(INTENT_MODEL, {
+      messages: [
+        { role: 'system', content: '判断一条群消息是不是广告、推广或引流。只回 YES 或 NO。讨论插件、求助、反馈问题、闲聊都回 NO。' },
+        { role: 'user', content: '消息：「出个稳赚项目，日结，私我」' },
+        { role: 'assistant', content: 'YES' },
+        { role: 'user', content: '消息：「这个插件的封面图为什么是灰的」' },
+        { role: 'assistant', content: 'NO' },
+        { role: 'user', content: '消息：「新版本 0.8.6 修了逐字歌词，链接在置顶」' },
+        { role: 'assistant', content: 'NO' },
+        { role: 'user', content: `消息：「${text.slice(0, 400)}」` },
+      ],
+      max_tokens: 4,
+    });
+    const raw = String((result && result.response) || '').trim();
+    const yes = /^\s*yes/i.test(raw);
+    await rememberValue(key, yes ? 'YES' : 'NO', 6 * 3600);
+    return { verdict: yes, raw };
+  } catch (error) {
+    console.error('广告判定失败', error && error.message);
+    return { verdict: null, error: String((error && error.message) || error) };
+  }
+}
+
+/** 删不掉多半是没给管理员权限，一天提醒一次就够，别每条都喊 */
+async function spamNoteNoPerm(env) {
+  if (!env.ADMIN_CHAT_ID) return;
+  if (await cached('spam-noperm')) return;
+  await remember('spam-noperm', 86400);
+  await sendMessage(
+    env,
+    String(env.ADMIN_CHAT_ID),
+    '⚠️ 广告拦到了，但我删不掉群消息。\n把机器人设成群管理员并勾上「删除消息」，拦截才会真的生效。',
+    true,
+    null,
+    null,
+    true,
+  );
+}
+
+async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
+  if (!env.ADMIN_CHAT_ID) return;
+  const from = message.from || {};
+  const who = from.username ? `@${from.username}` : (from.first_name || '某人');
+  const body = spamText(message).slice(0, 300) || '（无文字，可能只有图片）';
+  const lines = [
+    deleted ? '🧹 删了一条疑似广告' : '🤔 这条拿不准，没动',
+    `谁：${who}（${from.id || '?'}）`,
+    `为什么：${verdict.reason || '黑名单'}`,
+  ];
+  if (verdict.ai === true) lines.push('模型：也判成广告');
+  if (verdict.ai === false) lines.push('模型：觉得是正常消息');
+  lines.push(`内容：${body}`);
+  const rows = [];
+  if (deleted && message.message_id) {
+    rows.push([{ text: '↩️ 这条其实是误删', callback_data: `s:fail:${chat.id}:${message.message_id}` }]);
+  } else if (message.message_id) {
+    rows.push([{ text: '🗑 删掉', callback_data: `s:del:${chat.id}:${message.message_id}` }]);
+  }
+  const tail = [];
+  if (from.id) tail.push({ text: '🚫 以后自动删此人', callback_data: `s:ban:${from.id}` });
+  tail.push({ text: '✅ 不用管', callback_data: 's:ok' });
+  rows.push(tail);
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, { inline_keyboard: rows }, true);
+}
+
+/**
+ * 群消息兜底判断。返回 true 表示「这事我接了，别再往下走问答」。
+ * 注意调用位置：必须排在命令/投稿/二改识别之后，否则会把正经消息抢走。
+ */
+async function guardGroupSpam(message, env) {
+  const chat = message.chat || {};
+  if (!chat.id || chat.type === 'private') return false;
+  if (!env.TG_BOT_TOKEN) return false;
+  // 带文件的走投稿收件，这里一个都不碰
+  if (message.document || message.video || message.audio || message.voice || message.animation) return false;
+  if (spamExemptAuthor(message)) return false;
+  const from = message.from || {};
+  if (env.ADMIN_CHAT_ID && String(from.id) === String(env.ADMIN_CHAT_ID)) return false;
+  if (await spamOff(env)) return false;
+
+  const text = spamText(message);
+  if (!text) return false;
+
+  const blocked = (await spamBlockList(env)).includes(String(from.id));
+  if (blocked) {
+    const ok = await deleteMessage(env, chat.id, message.message_id);
+    if (!ok) await spamNoteNoPerm(env);
+    await spamNotifyAdmin(env, chat, message, { reason: '黑名单' }, ok);
+    return true;
+  }
+
+  const rule = spamRules(text, await spamNewbie(from.id));
+  if (!rule) return false;
+
+  if (rule.level === 'hard') {
+    const ok = await deleteMessage(env, chat.id, message.message_id);
+    if (!ok) await spamNoteNoPerm(env);
+    await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, ok);
+    return true;
+  }
+
+  // 弱特征：先问模型。模型说正常就彻底不动，拿不准才交给管理员
+  const verdict = await spamJudge(env, text);
+  if (verdict.verdict === false) return false;
+  if (verdict.verdict === true) {
+    const ok = await deleteMessage(env, chat.id, message.message_id);
+    if (!ok) await spamNoteNoPerm(env);
+    await spamNotifyAdmin(env, chat, message, { reason: rule.reason, ai: true }, ok);
+    return true;
+  }
+  await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, false);
+  return true;
+}
+
 /**
  * 把公开面板（以及引它的那条 @ 消息）记进待删名单：cron 每分钟扫一次，到点一起撤。
  * 一条消息一个 key，不做「整数组读出来改完写回去」——KV 最终一致，cron 读到旧快照会把刚写进来的新记录写没。
@@ -2536,6 +2782,72 @@ async function handleCallback(cq, env) {
       const remembered = await env.STATS.get('meta:group');
       if (remembered) chat = { id: Number(remembered), type: 'supergroup' };
     } catch { /* 读不到就只能提示他重新发菜单 */ }
+  }
+
+  // 广告拦截卡：只有管理员能点。动作都很具体——删一条、拉黑一个人、或者承认误判
+  if (data.startsWith('s:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const [, action, argA, argB] = data.split(':');
+    const cardChatId = (cq.message || {}).chat ? cq.message.chat.id : null;
+    const cardMsgId = (cq.message || {}).message_id || null;
+
+    if (action === 'ok') {
+      if (cardChatId && cardMsgId) {
+        await editCard(env, cardChatId, cardMsgId, '✅ 放行了，原消息没动。', { inline_keyboard: [] });
+      }
+      await answerCallback(env, cq.id, '好，放行');
+      return;
+    }
+
+    if (action === 'ban') {
+      const done = await spamAddBlock(env, argA);
+      if (cardChatId && cardMsgId) {
+        await editCard(
+          env, cardChatId, cardMsgId,
+          done
+            ? `🚫 已把 ${argA} 拉黑：以后这个号发什么都会被删。\n要解除跟我说一句，我清掉 meta:spam_block 里的记录。`
+            : '⚠️ 没写进 KV，可能抽风了，再点一次试试。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, done ? '已拉黑' : '没写进去');
+      return;
+    }
+
+    if (action === 'del') {
+      const targetChat = argA || (chat && chat.id);
+      const removed = await deleteMessage(env, targetChat, argB);
+      if (cardChatId && cardMsgId) {
+        await editCard(
+          env, cardChatId, cardMsgId,
+          removed
+            ? '🗑 已删除。'
+            : '⚠️ 删不掉：先确认我是群管理员，并且勾了「删除消息」权限。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, removed ? '已删' : '删不掉');
+      return;
+    }
+
+    if (action === 'fail') {
+      // 误删登记：只回一句，不改任何状态，避免「点一下反而变成处罚」
+      if (cardChatId && cardMsgId) {
+        await editCard(
+          env, cardChatId, cardMsgId,
+          '记下了，这条算误判。\n想少误伤：把那个词从硬规则里去掉，或者让我把这个功能暂时停掉。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, '记下了');
+      return;
+    }
+
+    await answerCallback(env, cq.id, '没认出来');
+    return;
   }
 
   // 多平台作者：点「XX二改版」先开他自己的面板，按平台列按钮，只有点的人看得见
@@ -3448,6 +3760,9 @@ async function handleChatMember(change, env) {
   const after = member.status || '';
   if (!user.id || user.is_bot) return;
   if (after !== 'member' || (before !== 'left' && before !== 'kicked')) return;
+  // 记下入群时刻：广告拦截靠它判断「刚进来的新人」，30 分钟内对链接更敏感。
+  // 存在边缘缓存里，被驱逐了就当老成员处理（宁可漏判，不误删）。
+  await rememberValue(`joined:${user.id}`, Date.now(), 86400);
   if (!welcomeOnce(chat.id, user.id)) return;
 
   const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
