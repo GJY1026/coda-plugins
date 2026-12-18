@@ -31,6 +31,30 @@ jobs:
         with:
           python-version: '3.11'
 
+      # CF_ACCOUNT_ID 没配时自己反查：token 能列出账号就拿第一个，省得每次人工补
+      - name: 补齐 CF_ACCOUNT_ID
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -e
+          if [ -z "$CF_API_TOKEN" ]; then
+            echo "::error::没有 CF_API_TOKEN，仓库 Secrets 里得配一个（权限：Workers Scripts:Edit + Workers KV Storage:Edit）"
+            exit 1
+          fi
+          if [ -n "$CF_ACCOUNT_ID" ]; then
+            echo "CF_ACCOUNT_ID 已有，直接用"
+            exit 0
+          fi
+          ID=$(curl -fsS -H "Authorization: Bearer $CF_API_TOKEN" https://api.cloudflare.com/client/v4/accounts \
+            | python3 -c "import json,sys;d=json.load(sys.stdin);r=d.get('result') or [];print(r[0]['id'] if r else '')")
+          if [ -z "$ID" ]; then
+            echo "::error::用 token 也反查不到账号 ID，请手动补 Secrets.CF_ACCOUNT_ID"
+            exit 1
+          fi
+          echo "反查到 account: $ID"
+          echo "CF_ACCOUNT_ID=$ID" >> "$GITHUB_ENV"
+
       # 默认直链跟着每次改动换：新包传上去拿到新链接，把下面这个值改掉就行
       - name: 取最新 worker.js
         env:
@@ -53,6 +77,10 @@ jobs:
       # set -o pipefail：不然 tee 会把脚本的退出码吃掉，失败了也当成功
       - name: 部署到 Cloudflare
         shell: bash
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           set -o pipefail
           python3 tools/deploy_worker.py 2>&1 | tee /tmp/deploy.log
