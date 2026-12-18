@@ -15,22 +15,22 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手；昵称后显示该账号的真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人的现场版会标注「· 现场版」兜底，绝不跨艺人放翻唱。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "ca2cc9ce37c56d04e5508a3a82e5d4468ac9112aca9eb86657ec95ca54ddf7c6",
+      "sha256": "ad4bf3333deb5b272f25e8cde0b51da5b489f9231055faa3352580209d7386e9",
       "channel": "stable",
       "tag": "正式版"
     },
     {
       "id": "applemusic-cn",
       "name": "Apple Music 国区",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "description": "【国区特供】目录固定取中国大陆区，登录外区账号也显示国区资源，资料库仍是该账号自己的，昵称后显示该账号真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人现场版标注「· 现场版」兜底，不跨艺人放翻唱。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
-      "sha256": "5ef40d9f7a799d69b8fb206d3e5f50f28ebe213954fc6c980c2180f1e4a51660",
+      "sha256": "812d8f7ab649470a102fffef71b7a6db7b1bc077f5cb9d33a0cade7ee599f6dd",
       "channel": "stable",
       "tag": "正式版"
     },
