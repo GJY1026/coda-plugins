@@ -117,6 +117,7 @@ const AUDIO_TEXT = `🎵 音源文件
 点编号跳到对应群消息
 ① 早前合集：源多但老，个别失效
 ② 最新上传：优先试这个
+③ 起是之后群里发的单条源，自动加进来
 
 装法：下载后先解压 zip，再 Coda → 设置 → 自定义源管理 → 本地导入，选解压出来的 .js
 一个包里多个源就逐个导入；某个源没声音、搜不到歌，换个再试。
@@ -124,14 +125,114 @@ const AUDIO_TEXT = `🎵 音源文件
 提示登录或打不开：得用群里那个账号打开，这些是群内消息。
 新音源会往后加编号，这张卡自己多按钮，不用重新找。`;
 
-function audioListKeyboard() {
-  const buttons = (AUDIO_SOURCES || [])
-    .filter((item) => item && item.url)
-    .map((item, i) => ({ text: item.label || `音源 ${i + 1}`, url: item.url }));
+// ---------------- 群里发的音源，自动进卡 ----------------
+// 以前加一条音源得改代码重发版；现在群里有人发 .js（音源本体）或名字带「源」的 zip，
+// 记一条进 KV，音源卡自己多一个编号按钮。只认真文件：文本里贴 .js 链接不算，
+// 否则谁都能拿一句话蹭一个按钮上去。
+const CIRCLE = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',
+  '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱', '⑲', '⑳'];
+const AUDIO_AUTO_KEY = 'meta:audio_auto';
+const AUDIO_AUTO_MAX = 12;   // 卡上最多挂这么多自动项，再多按钮就翻不动了
+
+function circleNum(n) { return CIRCLE[n - 1] || String(n); }
+
+async function audioAutoList(env) {
+  if (!env || !env.STATS) return [];
+  try {
+    const raw = await env.STATS.get(AUDIO_AUTO_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter((x) => x && x.msgId && x.url) : [];
+  } catch { return []; }
+}
+
+async function audioAutoSave(env, list) {
+  if (!env || !env.STATS) return false;
+  try {
+    await env.STATS.put(AUDIO_AUTO_KEY, JSON.stringify((list || []).slice(0, AUDIO_AUTO_MAX)));
+    return true;
+  } catch { return false; }
+}
+
+/** 像不像音源：.js 一律算；zip 得文件名带「源」或者他配了说明，免得把插件包也收进来 */
+function audioSourceCandidate(message) {
+  const doc = message.document || {};
+  const name = String(doc.file_name || '');
+  if (!name) return null;
+  const low = name.toLowerCase();
+  const said = String(message.caption || message.text || '');
+  if (/\.js$/i.test(low)) return { kind: 'js', name };
+  if (/\.zip$/i.test(low) && (/源/.test(name) || /音源|源文件|src/i.test(said))) {
+    return { kind: 'zip', name };
+  }
+  return null;
+}
+
+/** 收一条：同一 msgId 只记一次，新的排前面，超上限顶掉最旧 */
+async function audioAutoAdd(env, message, item) {
+  const msgId = Number(message.message_id) || 0;
+  if (!msgId) return null;
+  const list = await audioAutoList(env);
+  if (list.some((x) => Number(x.msgId) === msgId)) return null;
+  const from = message.from || {};
+  const rec = {
+    msgId,
+    url: msgDeepLink(msgId),
+    kind: item.kind,
+    name: item.name.slice(0, 40),
+    at: Date.now(),
+    fromId: from.id || 0,
+    fromName: from.username ? `@${from.username}` : (from.first_name || ''),
+  };
+  list.unshift(rec);
+  return (await audioAutoSave(env, list)) ? rec : null;
+}
+
+async function audioListKeyboard(env) {
+  const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
+  const buttons = fixed.map((item, i) => ({ text: item.label || `音源 ${i + 1}`, url: item.url }));
+  const auto = await audioAutoList(env);
+  auto.forEach((item, i) => {
+    const n = fixed.length + i + 1;
+    const bare = String(item.name || '').replace(/\.(js|zip)$/i, '');
+    buttons.push({ text: `${circleNum(n)} ${bare}${item.kind === 'zip' ? '（包）' : ''}`.slice(0, 60), url: item.url });
+  });
   const rows = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
   rows.push([{ text: '⬅️ 回菜单', callback_data: 'p:help' }]);
   return { inline_keyboard: rows };
+}
+
+/** 群里发来音源：入卡、告诉他进了几号、给管理员一个撤回按钮 */
+async function maybeTrackAudioSource(message, env) {
+  const chat = message.chat || {};
+  if (!chat.id || chat.type === 'private') return false;
+  if (!env.TG_BOT_TOKEN) return false;
+  const item = audioSourceCandidate(message);
+  if (!item) return false;
+  const from = message.from || {};
+  const rec = await audioAutoAdd(env, message, item);
+  if (!rec) return false;
+
+  const n = (AUDIO_SOURCES || []).length + (await audioAutoList(env)).length;
+  await sendEphemeral(
+    env, chat.id, from.id,
+    `🎵 收到了，「${rec.name}」已经是音源卡第 ${circleNum(n)} 号。\n点「🎵 音源」就能跳回这条。`,
+  );
+  if (env.ADMIN_CHAT_ID && String(from.id) !== String(env.ADMIN_CHAT_ID)) {
+    await sendMessage(
+      env, String(env.ADMIN_CHAT_ID),
+      [
+        '🎵 群里有人发音源，已自动加进音源卡',
+        `谁：${rec.fromName || rec.fromId}`,
+        `文件：${rec.name}`,
+        `现在第 ${circleNum(n)} 号`,
+      ].join('\n'),
+      false, null,
+      { inline_keyboard: [[{ text: '🗑 从音源卡撤掉', callback_data: `ao:del:${rec.msgId}` }]] },
+      true,
+    );
+  }
+  return true;
 }
 
 // Coda 原版：正式版 / 测试版各指一条群消息，同样是 KV 说了算，作者发新版自动跟上
@@ -346,7 +447,7 @@ const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝�
 const GROUP_CARDS = [
   { kind: 'menu', label: '🗂 群友面板', build: async () => HELP_GROUP },
   { kind: 'source', label: '🔗 插件源', build: async () => sourceText() },
-  { kind: 'audio', label: '🎵 音源', build: async () => ({ text: AUDIO_TEXT, kb: audioListKeyboard() }) },
+  { kind: 'audio', label: '🎵 音源', build: async (env) => ({ text: AUDIO_TEXT, kb: await audioListKeyboard(env) }) },
   { kind: 'install', label: '📦 文件使用说明', build: async () => installText() },
   { kind: 'coda', label: '📲 怎么装 Coda', build: async () => codaText() },
   { kind: 'carplay', label: '📢 关于 CarPlay', build: async () => CARPLAY_TEXT },
@@ -1034,6 +1135,8 @@ async function route(update, env, ctx) {
     } else if (await maybeAskModifiedUpdate(env, message.chat || {}, message)) {
       // 二改作者发了新版：安装包或 GitHub Release 链接都归这里，只问他本人一句。
       // 必须排在收件前面——他自己仓库的 release 链接不是插件投稿，别拿去问管理员
+    } else if (await maybeTrackAudioSource(message, env)) {
+      // 群里发了音源文件：已经记进音源卡，剩下的都不用管
     } else if (looksLikeSubmission(message)) {
       // 源里没有的插件先拦下来私聊问管理员，别默默丢掉（见 holdUnknownPlugin）
       const held = await holdUnknownPlugin(update, env);
@@ -1087,7 +1190,7 @@ async function handlePrivate(message, env) {
         return;
       }
       if (matchAudioAsk(message)) {
-        await sendMessage(env, chatId, AUDIO_TEXT, false, null, audioListKeyboard());
+        await sendMessage(env, chatId, AUDIO_TEXT, false, null, await audioListKeyboard(env));
         return;
       }
       await sendMessage(env, chatId, PRIVATE_HELLO, false, null, PANEL_KEYBOARD);
@@ -3080,7 +3183,7 @@ const PREVIEWS = [
   { id: 'install', label: '📦 文件说明', where: 'group', text: async () => installText(), kb: 'panel' },
   { id: 'coda', label: '📲 怎么装 Coda', where: 'group', text: async () => codaText(), kb: 'panel' },
   { id: 'ask', label: '💬 随口问的回复', where: 'group', text: async () => sourceBrief(), kb: 'panel' },
-  { id: 'audio', label: '🎵 音源卡', where: 'group', text: async () => AUDIO_TEXT, kb: async () => audioListKeyboard() },
+  { id: 'audio', label: '🎵 音源卡', where: 'group', text: async () => AUDIO_TEXT, kb: async (env) => await audioListKeyboard(env) },
   { id: 'carplay', label: '📢 CarPlay 卡', where: 'group', text: async () => CARPLAY_TEXT, kb: 'panel' },
   { id: 'island', label: '📢 灵动岛卡', where: 'group', text: async () => ISLAND_TEXT, kb: 'panel' },
   { id: 'modified', label: '🧩 群友二改版', where: 'group', text: async () => MODIFIED_TEXT, kb: 'modified' },
@@ -3197,6 +3300,31 @@ async function handleCallback(cq, env) {
       const remembered = await env.STATS.get('meta:group');
       if (remembered) chat = { id: Number(remembered), type: 'supergroup' };
     } catch { /* 读不到就只能提示他重新发菜单 */ }
+  }
+
+  // 音源卡：管理员点「撤掉」，把这条从自动收录里摘掉
+  if (data.startsWith('ao:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const [, action, arg] = data.split(':');
+    if (action === 'del') {
+      const list = await audioAutoList(env);
+      const next = list.filter((x) => String(x.msgId) !== String(arg));
+      const done = await audioAutoSave(env, next);
+      if ((cq.message || {}).chat && (cq.message || {}).message_id) {
+        await editCard(
+          env, cq.message.chat.id, cq.message.message_id,
+          done ? '🗑 已经从音源卡撤掉了，其他人再点音源就看不到这条。' : '⚠️ 没写进 KV，再点一次试试。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, done ? '已撤掉' : '没写进去');
+      return;
+    }
+    await answerCallback(env, cq.id, '没认出来');
+    return;
   }
 
   // 广告拦截卡：只有管理员能点。动作都很具体——删一条、拉黑一个人、或者承认误判
@@ -4136,7 +4264,7 @@ function matchAudioAsk(message) {
 }
 
 async function answerAudioAsk(message, env, kind) {
-  return answerQuietAsk(message, env, 'ask-audio', AUDIO_TEXT, kind, audioListKeyboard());
+  return answerQuietAsk(message, env, 'ask-audio', AUDIO_TEXT, kind, await audioListKeyboard(env));
 }
 
 // ---------------- 新人进群 ----------------
