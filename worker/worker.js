@@ -1073,11 +1073,6 @@ async function handlePrivate(message, env) {
       if (!okSent) await sendMessage(env, chatId, DONATE_TEXT, false, null, PANEL_KEYBOARD);
       return;
     }
-    // 被删的人回来喊「误删 / 为什么删」：转给管理员，别让他对着欢迎语干瞪眼
-    if (/(误删|申诉|冤枉|凭什么删|为什么删|不是广告)/.test(raw)) {
-      await spamHandleAppeal(env, chatId, raw);
-      return;
-    }
     const kind = groupCommand(message.text);
     if (!kind) {
       if (matchCarPlayAsk(message)) {
@@ -2470,77 +2465,15 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
 }
 
 // ---------------- 删完单独跟本人说一句 ----------------
-// 删了不说话，被删的人只当消息「莫名其妙没了」，换个说法还会再来；
-// 把判定理由和后果讲清楚，比闷着删有用。发言人看不到群里的通报，别指望那张卡。
-const SPAM_CASE_TTL = 24 * 3600;
-const spamCaseKey = (uid) => `adcase:${uid}`;
-
-/** 留一份「最近被删了什么」，他之后回「误删」时才有原文可以转给管理员 */
-async function spamSaveCase(env, chat, message, verdict) {
-  const uid = Number((message.from || {}).id);
-  if (!uid) return;
-  try {
-    await env.STATS.put(
-      spamCaseKey(uid),
-      JSON.stringify({
-        chatId: chat.id,
-        chatTitle: chat.title || '',
-        text: spamText(message).slice(0, 300) || '（没有文字，可能只有图片）',
-        reason: verdict.reason || '广告特征',
-        at: Date.now(),
-      }),
-      { expirationTtl: SPAM_CASE_TTL },
-    );
-  } catch { /* 存不下就不支持申诉引用，删还是照删 */ }
-}
-
-async function spamReadCase(env, uid) {
-  try {
-    const raw = await env.STATS.get(spamCaseKey(uid));
-    return raw ? JSON.parse(raw) : null;
-  } catch { return null; }
-}
-
-/** 私聊专用：403「没跟机器人说过话」是常态，不当异常刷日志，只回成败 */
-async function sendDirect(env, uid, text) {
-  if (!env.TG_BOT_TOKEN || !uid) return false;
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: String(uid),
-        text,
-        disable_web_page_preview: true,
-        disable_notification: true,
-      }),
-    });
-    if (response.ok) return true;
-    const body = await response.text();
-    if (!/chat not found|can't initiate|blocked by the user|user is deactivated/i.test(body)) {
-      console.error('私聊发送失败', response.status, body.slice(0, 160));
-    }
-    return false;
-  } catch (error) {
-    console.error('私聊发送异常', error && error.message);
-    return false;
-  }
-}
-
-/**
- * 删掉一条广告后，单独给发送人说明一句。
- * 私聊 → 私聊不通退「只有他看得见的 ephemeral」→ 都不成就放弃。
- * 绝不公开 @ 他：那是二次示众，还等于免费帮他把话再播一遍。
- * 私聊发不出去是常态——他没点过 /start，Bot API 一律 403。
- */
+// 删了不说话，被删的人只当消息「莫名其妙没了」，换个说法还会再来。
+// 只走群内 ephemeral：群里只有他一个人看得见，别人看不到，也不留痕。
+// 不碰私聊（陌生号一律 403，等于白写），也不开申诉入口。
 async function spamTellSender(env, chat, message, verdict, deleted) {
   if (!deleted || !chat || !chat.id) return;
   const from = message.from || {};
   const uid = Number(from.id);
   if (!uid || from.is_bot) return;
   if (env.ADMIN_CHAT_ID && String(uid) === String(env.ADMIN_CHAT_ID)) return;
-
-  await spamSaveCase(env, chat, message, verdict);
 
   // 刷屏式发广告时别把提醒也发成刷屏：同一个人 5 分钟内只说一次，后面几条照样删
   const tellKey = `spam-tell:${chat.id}:${uid}`;
@@ -2560,44 +2493,9 @@ async function spamTellSender(env, chat, message, verdict, deleted) {
     else if (limit) lines.push(`这是第 ${strike.count}/${limit} 次，满 ${limit} 次会自动移出。`);
     else lines.push(`这是第 ${strike.count} 次。`);
   }
-  lines.push('');
-  lines.push('如果确实是误删，回我一句「误删」，我把原文和判定一起转给管理员。');
-  const text = lines.join('\n');
 
-  // 私聊：他点过 /start 才发得出去，没说过话就退 ephemeral
-  if (await sendDirect(env, uid, text)) return;
-  const shown = await sendEphemeral(env, chat.id, uid, text);
+  const shown = await sendEphemeral(env, chat.id, uid, lines.join('\n'));
   if (!shown) console.log('广告删除提醒没递到本人', uid);
-}
-
-/** 被删的人私聊回「误删」：连原文带判定转给管理员，一天只转一次，防刷 */
-async function spamHandleAppeal(env, uid, raw) {
-  const item = await spamReadCase(env, uid);
-  if (!item) {
-    await sendDirect(env, uid, '我这边没有你最近的删除记录（只存 24 小时）。如果是别的群、或者很久之前，那得直接找管理员。');
-    return;
-  }
-  if (await cached(`adappeal:${uid}`)) {
-    await sendDirect(env, uid, '今天已经帮你转达过一次了，管理员还在看。');
-    return;
-  }
-  await remember(`adappeal:${uid}`, 86400);
-  if (env.ADMIN_CHAT_ID) {
-    const lines = [
-      '🙋 有人说自己被误删了',
-      `谁：${uid}`,
-      `群：${item.chatTitle || item.chatId}`,
-      `判定：${item.reason}`,
-      `原文：${item.text}`,
-    ];
-    const said = String(raw || '').trim();
-    if (said.length > 4) lines.push(`他说的：${said.slice(0, 300)}`);
-    lines.push('', '要不要退这次次数、要不要从规则里去掉，你定。');
-    await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, {
-      inline_keyboard: [[{ text: '✅ 收到，不用管', callback_data: 's:ok' }]],
-    }, true);
-  }
-  await sendDirect(env, uid, '已经转给管理员了，他看过会处理。以后正常聊插件就行。');
 }
 
 /**
