@@ -31,7 +31,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      # CF_ACCOUNT_ID 没配时自己反查：token 能列出账号就拿第一个，省得每次人工补
+      # CF_ACCOUNT_ID 没配就自己反查。两条路径都要写进 GITHUB_ENV，
+      # 否则后面步骤只拿到步骤级 env，照样报「缺少 CF_ACCOUNT_ID」
       - name: 补齐 CF_ACCOUNT_ID
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
@@ -42,17 +43,16 @@ jobs:
             echo "::error::没有 CF_API_TOKEN，仓库 Secrets 里得配一个（权限：Workers Scripts:Edit + Workers KV Storage:Edit）"
             exit 1
           fi
-          if [ -n "$CF_ACCOUNT_ID" ]; then
-            echo "CF_ACCOUNT_ID 已有，直接用"
-            exit 0
+          ID="$CF_ACCOUNT_ID"
+          if [ -z "$ID" ]; then
+            ID=$(curl -fsS -H "Authorization: Bearer $CF_API_TOKEN" https://api.cloudflare.com/client/v4/accounts \
+              | python3 -c "import json,sys;d=json.load(sys.stdin);r=d.get('result') or [];print(r[0]['id'] if r else '')")
           fi
-          ID=$(curl -fsS -H "Authorization: Bearer $CF_API_TOKEN" https://api.cloudflare.com/client/v4/accounts \
-            | python3 -c "import json,sys;d=json.load(sys.stdin);r=d.get('result') or [];print(r[0]['id'] if r else '')")
           if [ -z "$ID" ]; then
             echo "::error::用 token 也反查不到账号 ID，请手动补 Secrets.CF_ACCOUNT_ID"
             exit 1
           fi
-          echo "反查到 account: $ID"
+          echo "account: $ID"
           echo "CF_ACCOUNT_ID=$ID" >> "$GITHUB_ENV"
 
       # 默认直链跟着每次改动换：新包传上去拿到新链接，把下面这个值改掉就行
@@ -83,6 +83,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           set -o pipefail
+          echo "account 环境值长度: ${#CF_ACCOUNT_ID}"
           python3 tools/deploy_worker.py 2>&1 | tee /tmp/deploy.log
 
       # 失败也要留下证据：日志写入仓库文件，下次直接翻这个文件就知道哪步挂了
@@ -91,6 +92,7 @@ jobs:
         run: |
           {
             echo "run: $GITHUB_RUN_ID  commit: $GITHUB_SHA";
+            echo "account 长度: ${#CF_ACCOUNT_ID}";
             echo '--- 部署输出 ---';
             tail -c 4000 /tmp/deploy.log 2>/dev/null || echo '(没生成 deploy.log，失败发生在上一步之前)';
           } > deploy-error.log
