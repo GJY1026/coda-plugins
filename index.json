@@ -15,11 +15,11 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "1.5.2",
+      "version": "1.5.5",
       "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手；昵称后显示该账号的真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人的现场版会标注「· 现场版」兜底，绝不跨艺人放翻唱。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "6d8aef8253eea1a1cc4186fd2aa1dcccdc3cdf83e64c9a080da778b28eeceab6",
+      "sha256": "cc5f801221c8613edd1662d3413364ccfb93ac860ce3cfca2389828189f94ddc",
       "channel": "stable",
       "tag": "正式版"
     },
