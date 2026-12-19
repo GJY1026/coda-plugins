@@ -11,6 +11,7 @@ import sys
 import json
 import zipfile
 import hashlib
+import subprocess
 from urllib.parse import quote
 
 # ============ 可按需修改的配置 ============
@@ -90,6 +91,59 @@ def write_update_feed(rel_path, entry):
     print(f"[更新源] {entry['name']}（{entry['id']}）{entry['version']} -> {rel_path}")
 
 
+def version_tuple(text):
+    """把 "1.5.7" 这类版本号拆成可比较的数值元组；缺段补 0。"""
+    parts = []
+    for piece in str(text).replace("-", ".").split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def committed_versions():
+    """读 HEAD 里 index.json 的 {id: version}；读不到（非仓库/首次提交）返回 None。"""
+    try:
+        done = subprocess.run(
+            ["git", "-C", ROOT_DIR, "show", "HEAD:index.json"],
+            capture_output=True, check=True,
+        )
+        data = json.loads(done.stdout.decode("utf-8"))
+    except Exception:
+        return None
+    table = {}
+    for item in data.get("plugins") or []:
+        pid = str(item.get("id") or "")
+        if pid:
+            table[pid] = str(item.get("version") or "")
+    return table
+
+
+def check_downgrade(entries):
+    """写盘前拦一道：任何插件的版本号低于 HEAD 里的版本，就整轮拒绝。
+
+    收件脚本已经会跳过旧包，这道检查防的是手动覆盖、误拿旧包替换、
+    以及强推历史这类绕过收件环节的降级。
+    """
+    old = committed_versions()
+    if old is None:
+        print("[提示] 读不到 HEAD 里的 index.json，跳过版本回退检查")
+        return
+    bad = []
+    for entry in entries:
+        previous = old.get(entry["id"])
+        if previous and version_tuple(entry["version"]) < version_tuple(previous):
+            bad.append(f"{entry['id']}：{previous} -> {entry['version']}")
+    if bad:
+        print("[错误] 版本号往回退了，已拒绝生成清单（index.json 和更新源都没动）：")
+        for line in bad:
+            print(f"       {line}")
+        print("       是误放了旧包就换回新版；真要降级请手动改包后再单独处理。")
+        sys.exit(1)
+    print(f"[OK] 版本回退检查通过（对比 HEAD 里 {len(old)} 个插件）")
+
+
 def main():
     if not os.path.isdir(PLUGINS_DIR):
         print(f"[错误] 找不到插件目录：{PLUGINS_DIR}")
@@ -140,6 +194,8 @@ def main():
 
     # 正式版在前、测试版在后；同渠道内按 id 排序，保证清单顺序稳定。
     entries.sort(key=lambda e: (0 if e["channel"] == "stable" else 1, e["id"]))
+
+    check_downgrade(entries)
 
     index = {"name": SOURCE_NAME, "plugins": entries}
     with open(INDEX_PATH, "w", encoding="utf-8") as f:
