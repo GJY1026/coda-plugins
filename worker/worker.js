@@ -20,10 +20,6 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 // 自建镜像：Worker 反代 GitHub raw，边缘缓存 5 分钟。jsDelivr 对 @main 有最长 12 小时缓存，
 // 会出现「清单写 1.2.3、包已经是 1.2.4」这种错配，装的时候 sha 校验直接失败。
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
-const SELF_ORIGIN = 'https://coda-plugins-bot.2849846457.workers.dev';
-// 喂饭面板的「延时删除」接力口：一轮 waitUntil 最多只能撑 30 秒，
-// 所以分两跳接力（25 秒 + 28 秒 ≈ 53 秒），全程不写 KV、不写日志
-const DELAY_DEL_PATH = '/__delaydel_7b31c9a4';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
 // 音源列表：群友每发一条新音源，只在这个数组里加一行，面板会自动多一个「音源 N」按钮，
@@ -44,20 +40,29 @@ function msgDeepLink(messageId) {
 // 「插件源」和「音源」是群里最高频的误会：前者是订阅地址，后者是 .js 文件，一句话点清各是什么
 const HELP_GROUP = `🗂 Coda 小助理 · 菜单
 
-🔗 插件源：Coda 的订阅地址，加了才有功能
-🎵 音源：群里的 .js 文件，导入后才有歌
+先补这两样，功能才齐：
+🔗 插件源：在 Coda 里订阅这个地址，插件才会出现
+🎵 音源：群里那个 .js 文件，导入后才有歌可听
 
-装法、CarPlay / 灵动岛、原版、二改版、赞助，见下面按钮。`;
+📦 装法、CarPlay / 灵动岛、原版 / 二改版、赞助，都在下面按钮里。`;
 
 // 群里有人 @ 机器人但没说具体东西：把面板公开摆出来，让不会触发的人也能看见；
 // 他们点按钮后的回复还是只有自己可见（p:* 走 ephemeral），这张卡片和引它的那条 @ 1 分钟后自动撤
-// 面板正文分两种：只推给本人的（删不掉，就别承诺撤）、公开摆出来的（1 分钟连 @ 一起撤）
+// 面板正文分三种：只推给本人的（删不掉，就别承诺撤）、@ 出来的、回复「喂饭」摆出来的（后两种 1 分钟后连引子一起撤）
 const PUBLIC_PANEL_TEXT = `${HELP_GROUP}
 
-（点下面的按钮，回复只有你自己看得见。这张卡也只推给你一个人，群里别人看不到。）`;
+（下面按钮点出来的回复只有你自己看得见。这张卡只发给你一个人，群里别人看不到。）`;
 const PUBLIC_PANEL_TEXT_PUB = `${HELP_GROUP}
 
-（点下面的按钮，回复只有你自己看得见。这张卡和我头上那条 @，1 分钟后一起撤掉。）`;
+（下面按钮点出来的回复只有你自己看得见。这张菜单和上面那条 @，1 分钟后一起撤。）`;
+// 回复「喂饭」摆出来的那张：引子是那条「喂饭」，不是 @，两段话别串用
+const FEED_PANEL_TEXT = `${HELP_GROUP}
+
+（下面按钮点出来的回复只有你自己看得见。这张菜单和上面那条「喂饭」，1 分钟后一起撤。）`;
+// 置顶卡要长期挂着，不能写「1 分钟后撤」
+const PIN_PANEL_TEXT = `${HELP_GROUP}
+
+（下面按钮点出来的回复只有你自己看得见。这条是群置顶，不会撤。）`;
 
 const PANEL_KEY_PREFIX = 'panel:';            // 一批待删消息一个 key：panel:<到期毫秒>:<群id>:<消息id,消息id…>
 const PANEL_DUE_KEY = 'meta:panel_due';       // 最早要到期的时刻；没有它就不 list，省 KV 的 list 额度
@@ -764,29 +769,6 @@ export default {
     const url = new URL(request.url);
 
     // 收录回执邮件口：动作在 Actions 那边跑，密钥只有一个机器人 token，这里对一下再用 Resend 代发
-    // 喂饭面板的第二跳：第一跳等 25 秒后敲这里，这里再等约 28 秒才删。
-    // 只用请求头和 WEBHOOK_SECRET 对一下，不碰 KV，也不进任何日志。
-    if (url.pathname === DELAY_DEL_PATH && request.method === 'POST') {
-      if (!env.WEBHOOK_SECRET || request.headers.get('x-delay-key') !== env.WEBHOOK_SECRET) {
-        return new Response('forbidden', { status: 403 });
-      }
-      let payload = {};
-      try {
-        payload = await request.json();
-      } catch {
-        return new Response('bad body', { status: 400 });
-      }
-      const chatId = String((payload && payload.chatId) || '');
-      const ids = (Array.isArray(payload && payload.ids) ? payload.ids : []).map(Number).filter((n) => n > 0);
-      const delay = Math.min(Math.max(Number(payload && payload.delayMs) || 20000, 1000), 28000);
-      if (!chatId || !ids.length) return new Response('bad args', { status: 400 });
-      ctx.waitUntil((async () => {
-        await sleep(delay);
-        for (const id of ids) await deleteMessage(env, chatId, id);
-      })());
-      return new Response('ok');
-    }
-
     if (url.pathname === MAIL_PATH && request.method === 'POST') {
       const key = request.headers.get('x-mail-key') || '';
       const json = (body, status) => new Response(JSON.stringify(body), {
@@ -1155,7 +1137,7 @@ async function route(update, env, ctx) {
       await handleGroupCommand(message, env, ctx);
     } else if (await answerPraise(env, message)) {
       // 回复某人 + 「夸他 / 怼他」（@ 可选）：生成一句，公开回复被回复的那个人
-    } else if (await handleFeedPanel(env, message, ctx)) {
+    } else if (await handleFeedPanel(env, message)) {
       // 回复任意一条消息 + 发「喂饭」：公开摆一张菜单面板，1 分钟后连那条「喂饭」一起撤
     } else if (await publishPublicPanel(env, message)) {
       // 只 @ 了机器人、没说具体东西：公开一张面板让所有人看见，5 分钟后自动撤
@@ -3095,7 +3077,7 @@ async function publishPublicPanel(env, message) {
  * 跟 @ 我出面板的区别：那条只推给点的人自己看（ephemeral），这条是真公开的，
  * 适合在群里「把菜单喂给所有人」。
  */
-async function handleFeedPanel(env, message, ctx) {
+async function handleFeedPanel(env, message) {
   const chat = message.chat || {};
   if (!chat || chat.type === 'private') return false;
   const raw = String(message.text || '').trim();
@@ -3112,31 +3094,13 @@ async function handleFeedPanel(env, message, ctx) {
   // 全群 60 秒一张、同一人 10 分钟一张，跟 @ 出面板共用一个节流闸（纯内存，不写 KV）
   if (!panelPubTake(from.id)) return false;
 
-  const msgId = await sendMessage(env, chat.id, PUBLIC_PANEL_TEXT_PUB, false, message.message_id || null, PANEL_KEYBOARD);
+  const msgId = await sendMessage(env, chat.id, FEED_PANEL_TEXT, false, message.message_id || null, PANEL_KEYBOARD);
   if (!msgId) return false;
   const ask = Number(message.message_id) || 0;
   const ids = ask && ask !== Number(msgId) ? [Number(msgId), ask] : [Number(msgId)];
-  // 零 KV：不排待删队列、不进运行记录，改成分两跳 waitUntil 接力，约 53 秒后把面板和那条「喂饭」一起删掉
-  scheduleRelayDelete(env, ctx, chat.id, ids, 25000, 28000);
+  // 跟夸他 / 怼他走同一条 cron 待删队列（实测 waitUntil 接力在 30 秒上限边上，删不掉）
+  await enqueuePanelDeletion(env, chat.id, ids, PANEL_TTL);
   return true;
-}
-
-/** 两跳接力删除：本轮等 firstMs，再敲自己一下，让下一轮等 secondMs 后删（每跳都不超过 30 秒上限） */
-function scheduleRelayDelete(env, ctx, chatId, ids, firstMs, secondMs) {
-  const list = (Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => n > 0);
-  if (!list.length || !ctx || typeof ctx.waitUntil !== 'function') return;
-  ctx.waitUntil((async () => {
-    await sleep(firstMs);
-    try {
-      await fetch(`${SELF_ORIGIN}${DELAY_DEL_PATH}`, {
-        method: 'POST',
-        headers: { 'x-delay-key': String(env.WEBHOOK_SECRET || ''), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId: String(chatId), ids: list, delayMs: secondMs }),
-      });
-    } catch (error) {
-      console.error('接力删除没敲通', error && error.message);
-    }
-  })());
 }
 
 /** 群里那条公开、20 秒自删的兜底提示（只有极端情况才会走到） */
@@ -3282,7 +3246,7 @@ const PREVIEWS = [
   { id: 'hint', label: '⚠️ 私发失败的提示', where: 'group', text: async () => `${lastResortHint('@someone')}\n（真发出来时是公开的，${HINT_LINGER} 秒后自删）`, kb: null },
   { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(502, { queued: true }), kb: 'admin' },
   // 群置顶卡、后台自己的卡、以及二改这条线上的每一张
-  { id: 'public-panel', label: '📌 群置顶卡', where: 'group', text: async () => PUBLIC_PANEL_TEXT_PUB, kb: 'panel' },
+  { id: 'public-panel', label: '📌 群置顶卡', where: 'group', text: async () => PIN_PANEL_TEXT, kb: 'panel' },
   { id: 'admin-panel', label: '🗂 后台面板', where: 'private', text: async (env) => adminPanelText(env), kb: async (env) => adminKeyboard(await intakePaused(env)) },
   { id: 'diag', label: '🩺 自检报告', where: 'private', text: async (env) => diagText(env), kb: async () => DIAG_KEYBOARD },
   { id: 'feed', label: '📜 运行记录', where: 'private', text: async (env) => (await feedText(env, ''))[0] || '（今天还没有记录）', kb: async () => RUN_KEYBOARD },
