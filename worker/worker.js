@@ -1128,6 +1128,8 @@ async function route(update, env, ctx) {
       await handleGroupCommand(message, env, ctx);
     } else if (await answerPraise(env, message)) {
       // 回复某人 + 「夸他 / 怼他」（@ 可选）：生成一句，公开回复被回复的那个人
+    } else if (await handleFeedPanel(env, message)) {
+      // 回复任意一条消息 + 发「喂饭」：公开摆一张菜单面板，1 分钟后连那条「喂饭」一起撤
     } else if (await publishPublicPanel(env, message)) {
       // 只 @ 了机器人、没说具体东西：公开一张面板让所有人看见，5 分钟后自动撤
     } else if (await maybeTrackOriginal(env, message.chat || {}, message)) {
@@ -3053,6 +3055,36 @@ async function publishPublicPanel(env, message) {
   if (shown) return true;
 
   // 万一这个群拿不到 ephemeral，退回公开面板，照旧一分钟连 @ 一起消失
+  const msgId = await sendMessage(env, chat.id, PUBLIC_PANEL_TEXT_PUB, false, message.message_id || null, PANEL_KEYBOARD);
+  if (!msgId) return false;
+  const ask = Number(message.message_id) || 0;
+  await enqueuePanelDeletion(env, chat.id, ask && ask !== Number(msgId) ? [msgId, ask] : [msgId]);
+  return true;
+}
+
+/**
+ * 群里「喂饭」：回复任意一条消息，发「喂饭」两个字 —— 公开摆一张菜单面板给全群看，
+ * 面板和那条「喂饭」一起在 1 分钟后撤掉（走 cron 的待删队列，实际 1~2 分钟内消失）。
+ * 跟 @ 我出面板的区别：那条只推给点的人自己看（ephemeral），这条是真公开的，
+ * 适合在群里「把菜单喂给所有人」。
+ */
+async function handleFeedPanel(env, message) {
+  const chat = message.chat || {};
+  if (!chat || chat.type === 'private') return false;
+  const raw = String(message.text || '').trim();
+  if (!raw) return false;
+  // 去掉 @机器人 和前后空白，「喂饭」「喂饭。」「@我 喂饭」都认
+  const said = raw
+    .replace(new RegExp(`@${BOT_USERNAME}`, 'ig'), '')
+    .replace(/[。.!！~～]+$/, '')
+    .trim();
+  if (said !== '喂饭') return false;
+  if (String(chat.id) !== String(await groupChatId(env))) return false;
+  const from = message.from || {};
+  if (from.is_bot) return false;
+  // 全群 60 秒一张、同一人 10 分钟一张，跟 @ 出面板共用一个节流闸
+  if (!panelPubTake(from.id)) return false;
+
   const msgId = await sendMessage(env, chat.id, PUBLIC_PANEL_TEXT_PUB, false, message.message_id || null, PANEL_KEYBOARD);
   if (!msgId) return false;
   const ask = Number(message.message_id) || 0;
