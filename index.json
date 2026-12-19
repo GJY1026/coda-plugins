@@ -26,11 +26,11 @@
     {
       "id": "applemusic-cn",
       "name": "Apple Music 国区",
-      "version": "1.5.2",
+      "version": "1.5.5",
       "description": "【国区特供】目录固定取中国大陆区，登录外区账号也显示国区资源，资料库仍是该账号自己的，昵称后显示该账号真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人现场版标注「· 现场版」兜底，不跨艺人放翻唱。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
-      "sha256": "bf81de9c8c5ba7ee0b5c400835769e8f68cf6c59e687f1636eb977147674d251",
+      "sha256": "82e92781059e22ecf4e2b5b4a3ca24153a86b3a2d9a1a29b40f88a8b5483b48e",
       "channel": "stable",
       "tag": "正式版"
     },
