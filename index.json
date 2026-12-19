@@ -15,22 +15,22 @@
     {
       "id": "applemusic",
       "name": "Apple Music",
-      "version": "1.6.9",
-      "description": "通过 Apple Music 网页会话登录，同步资料库、歌单、收藏专辑与关注歌手；昵称后显示该账号的真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人的现场版会标注「· 现场版」兜底，绝不跨艺人放翻唱。",
+      "version": "1.9.2",
+      "description": "用 Apple Music 网页会话登录，昵称后标注账号所在地区；外区账号不锁区，账号在哪个地区就取哪个地区的内容。资料库、歌单、收藏专辑、关注歌手与推荐 / 榜单 / 搜索 / 歌词都取 Apple 官方数据。播放时自动换源找同一录音的完整音频，30 秒试听一律退回宿主，绝不跨艺人放翻唱。收藏分两条路：会员直写 Apple、与官方 App 双向同步；非会员全部记在本地（按账号独立，上限 3000 首），重启不丢，取消后星标立刻空心。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic.codaplugin",
-      "sha256": "8ee483956675a2b710b8c63eea9e6aeceb130986ae61aae67028bb7382977981",
+      "sha256": "51ed9f1702fb344e2b8f9c616c3044e7b9f56c2c85e65e6f3c10699df9419ee1",
       "channel": "stable",
       "tag": "正式版"
     },
     {
       "id": "applemusic-cn",
       "name": "Apple Music 国区",
-      "version": "1.6.9",
+      "version": "1.9.2",
       "description": "【国区特供】目录固定取中国大陆区，登录外区账号也显示国区资源，资料库仍是该账号自己的，昵称后显示该账号真实区服。播放时到网易云 / 咪咕 / QQ（可扫码登录）找同一录音的完整音频：30 秒试听碎片一律拒收并交回宿主换源，同艺人现场版标注「· 现场版」兜底，不跨艺人放翻唱。",
       "author": "锅小洋",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/applemusic-cn.codaplugin",
-      "sha256": "bace9fb5984aa3a8388e8b855208b1c5cfaccede9433ef6077c93867ff769cc3",
+      "sha256": "d024d79070ff5d3e29305c7a6ea4f353d3c44af98ae78285c9a8cfe30db85867",
       "channel": "stable",
       "tag": "正式版"
     },
