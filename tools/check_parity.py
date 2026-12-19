@@ -9,7 +9,7 @@
 其余任何差异都会让两个插件的「原版体验」分叉，直接判失败。
 （1.4.6 起国区专属的编辑货架函数也进了共用代码，靠 FORCE_STOREFRONT 判断是否走。）
 """
-import io, re, sys
+import io, json, re, sys
 
 BASE = "/tmp/unp4/index.js"
 CN = "/tmp/unpcn4/index.js"
@@ -49,12 +49,40 @@ def normalize(src):
     return "\n".join(line.rstrip() for line in src.splitlines() if line.strip())
 
 
+
+def manifest_source_id(manifest_path):
+    m = json.load(io.open(manifest_path, encoding="utf-8"))
+    src = (m.get("sources") or [{}])[0]
+    return str(m.get("id") or ""), str(src.get("id") or "")
+
+
+def check_ids():
+    """清单声明的来源 id 必须和代码注册的一致。
+
+    宿主对不上就整插件不加载（1.5.9 之前的国区分身就是这样：代码注册 applemusic、
+    清单只声明 applemusic-cn，设置页刷三条 "Source applemusic is not declared in plugin.json"）。
+    """
+    ok = True
+    for root in ("/tmp/unp4", "/tmp/unpcn4"):
+        pkg_id, src_id = manifest_source_id(root + "/plugin.json")
+        code = io.open(root + "/index.js", encoding="utf-8").read()
+        m = re.search(r"coda\.sources\.register\(\{\s*\n\s*id: '([^']+)'", code)
+        reg_id = m.group(1) if m else ""
+        if not src_id or reg_id != src_id or pkg_id != src_id:
+            print("[FAIL] %s：清单 id=%s，声明来源 id=%s，代码注册 id=%s" % (root, pkg_id, src_id, reg_id))
+            ok = False
+        else:
+            print("[OK] %s：清单 / 来源 / 代码注册 id 一致（%s）" % (root, src_id))
+    return ok
+
+
 def main():
+    ids_ok = check_ids()
     a = normalize(io.open(BASE, encoding="utf-8").read())
     b = normalize(io.open(CN, encoding="utf-8").read())
     if a == b:
         print("[OK] 两份源码除白名单差异外完全一致（%d 行）" % len(a.splitlines()))
-        return 0
+        return 0 if ids_ok else 1
     la, lb = a.splitlines(), b.splitlines()
     print("[FAIL] 两份源码出现非白名单差异：")
     shown = 0
