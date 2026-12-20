@@ -67,6 +67,9 @@ def check_ids():
         pkg_id, src_id = manifest_source_id(root + "/plugin.json")
         code = io.open(root + "/index.js", encoding="utf-8").read()
         m = re.search(r"coda\.sources\.register\(\{\s*\n\s*id: '([^']+)'", code)
+        if not m:
+            # 1.7.0 起定义对象先赋给 __pluginDef 再注册，两种写法都要认
+            m = re.search(r"var __pluginDef = \{\s*\n\s*id: '([^']+)'", code)
         reg_id = m.group(1) if m else ""
         if not src_id or reg_id != src_id or pkg_id != src_id:
             print("[FAIL] %s：清单 id=%s，声明来源 id=%s，代码注册 id=%s" % (root, pkg_id, src_id, reg_id))
