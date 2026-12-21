@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.6.5';
+var PLUGIN_VERSION = '4.6.6';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7376,6 +7376,19 @@ module.exports.activate = function (coda) {
   // 30 分钟后再播同一首时，不用再问四个平台要一遍候选（真机 100~250ms，外区能到 800ms）。
   var relayRankCache = {};
   var RELAY_RANK_MS = 10 * 60 * 1000;
+  // ---- 4.6.6：验过的地址落盘 ------------------------------------------------
+  // 以前这些地址只活在内存里，插件一退出（或被杀）就全没了：同一首歌重播要先搜一轮
+  // 候选、再挑、再验活，冷启动第一首 3~4 秒才出声。现在把「验活成功过的地址」按
+  // 曲目|档位存进 storage，重启后第一首也能直接命中。只存有地址的（没搜到的不存，
+  // 那种结论活 5 分钟就没意义）；超过 RELAY_OK_MS 的一律不落、读了也不用。
+  var RELAY_DISK_KEY = 'relay_url_disk';
+  var RELAY_DISK_CAP = 120;
+  var relayDiskLoaded = false;
+  var relayDiskDirty = false;
+  var relayDiskTimer = null;
+  // 4.6.6：日志降噪用的两个账本——这轮哪几家「给了地址但没验过」、跳过了几条只给片段的候选。
+  var lxUnverified = {};
+  var relayShortSkip = 0;
   var relayDeadStatus = 0;   // 3.4.4：最近一次验链被判死时的 HTTP 状态（0 = 没连上）
   var relayAskAt = {};       // 3.4.4：曲目|档位 → 上次被要地址的时间（宿主重试/切档的判据）
   var relayAskCount = 0;
@@ -8681,7 +8694,7 @@ module.exports.activate = function (coda) {
         var sizeN = Number(row.size) || 0;
         var secs = (br > 0 && sizeN > 0) ? Math.round(sizeN / (br / 8)) : 0;
         if ((trial && Number(trial.end) > 0 && Number(trial.end) < 61) || (secs > 0 && secs < 61)) {
-          coda.log.info('relay: 网易只给试听（' + (secs || (trial && trial.end)) + 's），换下一个候选');
+          relayShortSkip++;      // 4.6.6：单源片段不再逐条刷日志，末尾一行汇总
           return null;
         }
         return {
@@ -8718,9 +8731,7 @@ module.exports.activate = function (coda) {
       }
       var msec = (mlen > 0 && Number(cand.ms) > 0) ? mlen * 8 / 128000 : 0;
       if (msec > 0 && msec < (Number(cand.ms) / 1000) * 0.6) {
-        try {
-          coda.log.info('relay: 咪咕只给 ' + Math.round(msec) + 's（曲目 ' + Math.round(Number(cand.ms) / 1000) + 's），当广告/片段跳过');
-        } catch (eMg) { }
+        relayShortSkip++;        // 4.6.6：同上，压到汇总行
         return null;
       }
       return { url: mu, quality: 'standard', format: 'mp3', bitrate: 128000, expectBytes: mlen || undefined };
@@ -8806,9 +8817,7 @@ module.exports.activate = function (coda) {
     if (len > 0 && Number(cand.ms) > 0) {
       var ksec = len * 8 / 128000;
       if (ksec < (Number(cand.ms) / 1000) * 0.6) {
-        try {
-          coda.log.info('relay: 酷我只给 ' + Math.round(ksec) + 's（曲目 ' + Math.round(Number(cand.ms) / 1000) + 's），当广告/片段跳过');
-        } catch (eKg) { }
+        relayShortSkip++;        // 4.6.6：同上，压到汇总行
         return null;
       }
     }
@@ -9976,7 +9985,9 @@ module.exports.activate = function (coda) {
       var vs = lxUrlVariants(raw);
       url = vs[0] || '';
       unverified = true;
-      try { coda.log.info('内置源：' + label + ' 给的地址没验过（' + url.slice(0, 48) + '）'); } catch (eV) { }
+      // 4.6.6：这家给了地址但验不过，以前每家写一行「某家 给的地址没验过（url…）」，
+      // 一首歌能连刷三四行。改成记账，轮到汇总时一行说完。
+      lxUnverified[label] = (lxUnverified[label] || 0) + 1;
     }
     if (!url) throw new Error(label + '没地址');
     // 量一下这份文件有多重，判断它到底是无损还是 320k
@@ -10914,10 +10925,8 @@ module.exports.activate = function (coda) {
             // 3.1.2：文件明显不够整首长度 → 广告/试听片段，换下一条候选
             var shortSec = relayShortSecs(stream, trackMs);
             if (shortSec) {
-              try {
-                coda.log.info('relay: ' + relayProviderName(cand.provider) + ' 只给 ' + shortSec + 's（曲目 ' +
-                  Math.round((Number(trackMs) || 0) / 1000) + 's），当广告/片段跳过');
-              } catch (eSh) { }
+              // 4.6.6：这类「只给片段」以前每条候选刷一行，改成记账、末尾一行汇总
+              relayShortSkip++;
               return null;
             }
             if (!winner) winner = { cand: cand, stream: stream };
@@ -10966,6 +10975,64 @@ module.exports.activate = function (coda) {
     return relayDeadStatus ? ('HTTP ' + relayDeadStatus) : '连不上';
   }
 
+  /** 4.6.6：把「还有效、且真有地址」的那部分写进 storage（攒 1.5 秒再写，别一首歌写十次） */
+  function relayDiskSave() {
+    if (!relayDiskDirty) return;
+    relayDiskDirty = false;
+    try {
+      var now = Date.now();
+      var keys = [];
+      for (var k in relayCache) {
+        if (!Object.prototype.hasOwnProperty.call(relayCache, k)) continue;
+        var e = relayCache[k];
+        if (!e || !e.value || !e.value.url) continue;          // 没搜到 / 没地址的结论不落盘
+        if (now - (e.at || 0) >= RELAY_OK_MS) continue;         // 过期的也不落
+        keys.push(k);
+      }
+      keys.sort(function (a, b) { return (relayCache[b].at || 0) - (relayCache[a].at || 0); });
+      var out = {};
+      for (var i = 0; i < keys.length && i < RELAY_DISK_CAP; i++) out[keys[i]] = relayCache[keys[i]];
+      coda.storage.set(RELAY_DISK_KEY, JSON.stringify(out));
+    } catch (eDS) { }
+  }
+
+  function relayDiskTouch() {
+    relayDiskDirty = true;
+    if (relayDiskTimer) return;
+    try {
+      relayDiskTimer = setTimeout(function () { relayDiskTimer = null; relayDiskSave(); }, 1500);
+    } catch (eDT) { relayDiskSave(); }
+  }
+
+  /** 4.6.6：启动时把上次留下的地址读回内存。读不动就算了，最坏跟以前一样。 */
+  function relayDiskLoad() {
+    if (relayDiskLoaded) return;
+    relayDiskLoaded = true;
+    var take = function (raw) {
+      var obj = raw;
+      if (typeof raw === 'string') { try { obj = JSON.parse(raw); } catch (eJ) { obj = null; } }
+      if (!obj || typeof obj !== 'object') return;
+      var now = Date.now(), n = 0;
+      for (var k in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+        var e = obj[k];
+        if (!e || !e.value || !e.value.url) continue;
+        if (now - (e.at || 0) >= RELAY_OK_MS) continue;          // 半小时前的地址早就烂了
+        if (relayCache[k]) continue;                             // 内存里这份更新，别盖回去
+        relayCache[k] = e;
+        relayCacheCount++;
+        n++;
+      }
+      if (n) { try { coda.log.info('relay: 从磁盘恢复 ' + n + ' 条验过的地址'); } catch (eL) { } }
+    };
+    try {
+      // 宿主的 storage 是同步的（get(key, 默认值) 直接返回），但留一条 async 的退路
+      var p = coda.storage.get(RELAY_DISK_KEY, null);
+      if (p && typeof p.then === 'function') p.then(take, function () { });
+      else take(p);
+    } catch (eDL) { }
+  }
+
   /**
    * 3.4.4：缓存里的地址还活着吗？
    * 刚取到的（60 秒内）直接放行，别为每次重播多花一次往返；
@@ -10987,9 +11054,12 @@ module.exports.activate = function (coda) {
     var id = keyOf(item);
     var title = String((item && item.title) || '');
     if (!title) return null;
+    relayDiskLoad();     // 4.6.6：先把上次落盘的地址捞回来，命中就不必再搜
     relayMissBy = {};
     altWhy = {};
     altLastBy = '';
+    lxUnverified = {};
+    relayShortSkip = 0;
     relayCrossScriptSkip = 0;
     relayArtistSkip = 0;
     relayLastCover = '';
@@ -11238,6 +11308,17 @@ module.exports.activate = function (coda) {
       coda.log.warn('relay 用时：搜索 ' + rankMs + 'ms · 取流 ' + streamMs + 'ms（候选 ' + ranked.length +
         ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）');
     } catch (e0) { }
+    // 4.6.6：把这些零碎的单源情况压成最多两行——哪几家「给了地址但没验过」、
+    // 跳过了几条只给片段的候选。以前是一家里一行，一首歌能刷掉四五行日志。
+    try {
+      var lxNote = '';
+      for (var lu in lxUnverified) {
+        if (!Object.prototype.hasOwnProperty.call(lxUnverified, lu)) continue;
+        lxNote += (lxNote ? '/' : '') + lu + (lxUnverified[lu] > 1 ? '×' + lxUnverified[lu] : '');
+      }
+      if (lxNote) coda.log.info('内置源：这轮有地址没验过 —— ' + lxNote + '（播放器原生取流多半还能播）');
+      if (relayShortSkip) coda.log.info('relay: 跳过 ' + relayShortSkip + ' 条只给片段的候选（广告/试听）');
+    } catch (eNoise) { }
 
     
     altDemote = '';   // 3.4.4：降级只管这一轮，别渗到别的歌
@@ -11250,6 +11331,7 @@ module.exports.activate = function (coda) {
       }
       if (!relayCache[ck]) relayCacheCount++;
       relayCache[ck] = { at: Date.now(), urlAt: Date.now(), value: value };
+      if (value && value.url) relayDiskTouch();      // 4.6.6：真拿到地址才值得落盘
       // 只认真正的 24-bit（16bit flac 的 altRank 也是 3，但它不是 24bit，不能顶替母带）
       if (id && value && /^(jymaster|hires)$/i.test(String(value.quality || ''))) {
         relayHiCache[id] = { at: Date.now(), value: value };
@@ -16483,6 +16565,12 @@ module.exports.activate = function (coda) {
   // 自检一行：宿主是不是真把这个插件加载起来了。清单声明的来源 id 和代码注册的对不上时，
   // 宿主只回一句 "Source … is not declared in plugin.json" 就整插件不加载，别处看不出痕迹。
   coda.log.info('插件已加载');
+
+  // 4.6.6：启动就把上次落盘的取流地址读回来（异步、失败无所谓），这样重启后
+  // 点第一首重播过的歌，不用再走「搜 4 秒 + 验活」那一轮。
+  if (typeof setTimeout === 'function') {
+    setTimeout(function () { try { relayDiskLoad(); } catch (ePD) { } }, 80);
+  }
 
   // 启动后先把店面缓存焐上：搜索和首页取数都要先知道店面 id，不预热的话
   // 每次冷启动第一次搜索都要白等 0.4~0.8 秒。失败了无所谓，真正用到时
