@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.9.5';
+var PLUGIN_VERSION = '4.9.6';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -10931,7 +10931,10 @@ module.exports.activate = function (coda) {
             pending--;
             // 24-bit 那条腿出来的流按用户选的档回标（Hi-Res / 母带），
             // 否则宿主会把 ✓ 打在「无损」那行上，母带永远选不中。
-            if (hit && type === 'flac24bit' && hit.tier === 'lossless') hit.tier = wantTier || 'jymaster';
+            // 4.9.6：只认真高码率（>= LX_HEAVY_KBPS，对应 24bit）才回标母带；
+            // 只有 16bit 无损（低码率）时如实保留 lossless，避免把 16bit 虚标成 24bit 母带。
+            if (hit && type === 'flac24bit' && hit.tier === 'lossless' &&
+                (hit.kbps || 0) >= LX_HEAVY_KBPS) hit.tier = wantTier || 'jymaster';
             if (ch === heavyCh) heavyOut = true;          // 4.9.0：重的那家已经回话了
             if (hit && hit.url) {
               lxHealthMark(platform, ch, '', true);      // 4.6.3：能出地址就是活的
@@ -13903,8 +13906,24 @@ module.exports.activate = function (coda) {
           var items = rows.map(song);
           // 搜索接口的 songs 不带 relationships（带 include 也不给），专辑和艺人 id 是空的。
           // 用一次 ids 批量补全，跨源匹配（尤其中文平台）能多拿专辑名和真实艺人 id。
-          var ids = items.filter(function (x) { return !x.album || !x.artists.length || !x.artists[0].id; })
-            .map(function (x) { return x.id; }).slice(0, 25);
+          // 4.9.6：先翻艺人记忆（内存 30 分 + 落盘 7 天），命中的直接补、零请求；
+          // 只有记忆里没有的 id 才发批量请求。翻页、返回、换关键词搜到同一首歌时，
+          // 这一跳整段省掉，搜索从两跳（约 2s）压成一跳（约 1s）。
+          artMemoLoadSaved();
+          if (!artMemoAt || Date.now() - artMemoAt > ARMEMO_TTL_MS) { artMemo = {}; artMemoAt = Date.now(); }
+          var ids = [];
+          for (var fi = 0; fi < items.length; fi++) {
+            var xm = items[fi];
+            var hasIdNow = xm.artists && xm.artists.length && catalogArtistId(xm.artists[0].id);
+            if (hasIdNow) continue;
+            var memArt = artMemo[String(xm.id)];
+            if (memArt && memArt.length && catalogArtistId(memArt[0].id)) {
+              xm.artists = artKeepHan(xm.artists, memArt);
+            } else if (ids.indexOf(xm.id) < 0) {
+              ids.push(xm.id);
+            }
+          }
+          ids = ids.slice(0, 25);
           if (ids.length) {
             try {
               var fill = await api('/v1/catalog/' + sf + '/songs', {
@@ -13914,7 +13933,6 @@ module.exports.activate = function (coda) {
               var byId = {};
               // 3.0.0：补回来的艺人关系同时写进艺人记忆。以前这一步只用于本次结果，
               // 紧接着 hydrateArtistIds 又为同一批 id 再发一次一模一样的 ids 请求——搜索白多一跳。
-              if (!artMemoAt || Date.now() - artMemoAt > ARMEMO_TTL_MS) { artMemo = {}; artMemoAt = Date.now(); }
               dataList(fill).forEach(function (r) {
                 var one = song(r);
                 byId[String(r.id)] = one;
