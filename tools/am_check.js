@@ -64,11 +64,15 @@ out('\n## 内置音源表');
 const bundleStart = js.indexOf('var LX_BUNDLE = [');
 if (bundleStart < 0) { bad('找不到 LX_BUNDLE'); process.exit(1); }
 const bundleBlock = js.slice(bundleStart, js.indexOf('\n  ];', bundleStart));
-const entryRe = /\{\s*id:\s*"([^"]+)",\s*label:\s*"([^"]*)",\s*src:\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
+// 4.6.0 起 8 段源码是 deflate+base64（字段 z），旧版直接是字符串（字段 src），两种都认
+const entryRe = /\{\s*id:\s*"([^"]+)",\s*label:\s*"([^"]*)",\s*(?:src:\s*"((?:[^"\\]|\\.)*)"|z:\s*"([^"]*)")\s*\}/g;
+const zlib = require('zlib');
 const sources = [];
 let m;
 while ((m = entryRe.exec(bundleBlock))) {
-  sources.push({ id: m[1], label: m[2], src: JSON.parse('"' + m[3] + '"') });
+  const src = m[3] != null ? JSON.parse('"' + m[3] + '"')
+    : zlib.inflateSync(Buffer.from(m[4], 'base64')).toString('utf8');
+  sources.push({ id: m[1], label: m[2], src });
 }
 const WANT_BUNDLE = 8;
 if (sources.length !== WANT_BUNDLE) bad('LX_BUNDLE 有 ' + sources.length + ' 档（应该是 ' + WANT_BUNDLE + '）');
@@ -147,7 +151,7 @@ const must = [
   ['歌单详情预热', 'prefetchPlaylistDetails'],
   ['艺人人名反查', 'artistIdByName'],
   ['艺人后台补 id', 'artistBackfill'],
-  ['音质四档', "'atmos'"],
+  ['音质四档', 'QUALITY_TIER_ATMOS'],
   ['内置源接力取流', 'lxAsk'],
   ['地址验活·播放器视角', 'RELAY_UA_PLAYER'],
   ['地址验活·缓存死链重取', 'relayCachedAlive'],
