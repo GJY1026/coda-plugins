@@ -2135,7 +2135,7 @@ const SPAM_AT = /@[A-Za-z0-9_]{4,}/;
 // 昵称/用户名里的广告。引流号最省事的做法：文案干净得像路人，广告全写在名字上
 // （「USDT 兑换 +v xxxx」「BC 兑换」），或者名字就是掩码（3Ooo、yitian8000）。
 // 所以判断要看人，不能只看他发了什么。
-const SPAM_NAME_WORD = /(?:兑换|换汇|汇率|结汇|代充|首存|返水|返利|彩金|usdt|泰达币|trc20|erc20|u商|场外|otc|上分|下分|跑分|接码|刷单|博彩|菠菜|棋牌|彩票|包赚|带赚|躺赚|日赚|加v|加微|加薇|私聊|私我|引流|招商|接单|兼职|名额)/i;
+const SPAM_NAME_WORD = /(?:兑换|换汇|汇率|结汇|代充|首存|返水|返利|彩金|usdt|泰达币|trc20|erc20|u商|场外|otc|上分|下分|跑分|接码|刷单|博彩|菠菜|棋牌|彩票|包赚|带赚|躺赚|日赚|加v|加微|加薇|私聊|私我|引流|招商|接单|兼职|名额|有活|找活|接活|缺人|招人|临时工|小时工|日薪)/i;
 const SPAM_NAME_CONTACT = /(?:t\.me\/|wa\.me\/|whatsapp|@[A-Za-z0-9_]{4,}|\+?\d{7,}|vx|wx|v信|威信|薇信)/i;
 const SPAM_NAME_DIGITS = /\d{4,}/;
 
@@ -2175,6 +2175,20 @@ function spamProbeShape(text) {
   // 「666」「8888」这类是夸人，别当试探
   if (/^(\d)\1+$/.test(flat)) return false;
   return flat.length >= 4;
+}
+
+/**
+ * 字母+数字拼成的一串码（yitian7000、kq2024x）：注册机批量生成的号，
+ * 进群也是先丢一串码试水。只认「整条消息就是一个 token」的短消息，
+ * 正常句子一律不碰；iPhone16 这种设备名单独放过。
+ */
+function spamProbeCode(text) {
+  const flat = spamFlatten(text).trim();
+  if (!flat || flat.length > 16) return false;
+  if (!/^[A-Za-z][A-Za-z0-9]{4,15}$/.test(flat)) return false;
+  if (!/\d{2,}/.test(flat)) return false;
+  if (/(?:iphone|ipad|ipod|ios|airpods|coda|carplay|apple)/i.test(flat)) return false;
+  return true;
 }
 
 // 弱特征：可疑，但要过一遍模型再定
@@ -2345,10 +2359,12 @@ async function spamKick(env, chatId, uid) {
 }
 
 /** 删掉一条广告后调用：+1，满次数就踢。返回 { count, kicked, limit }，没删成功就别调 */
-async function spamStrike(env, chat, message) {
+async function spamStrike(env, chat, message, escalate = false) {
   const uid = Number((message.from || {}).id);
   if (!uid || !chat || !chat.id) return null;
-  const limit = spamKickLimit(env);
+  const base = spamKickLimit(env);
+  // 新人发纯数字/随机串试水：第一次删、第二次直接踢，不陪着试到第 3 次
+  const limit = escalate && base > 0 ? Math.min(base, 2) : base;
   const count = await spamAddStrike(env, chat.id, uid);
   if (!limit || count < limit) return { count, kicked: false, limit };
   const kicked = await spamKick(env, chat.id, uid);
@@ -2381,7 +2397,10 @@ async function spamStatusText(env) {
     '',
     '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
     '名字可疑、正文正常的，发「/测 昵称：xxx 正文：yyy」，名字和正文一起判。',
-    '昵称带推广词（兑换/USDT/加v…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
+    '昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
+    '新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
+    '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
+    '15 分钟内同一邀请链接进 5 人以上，会给你一张卡，点一下就能撤掉那条链接。',
     '开关：「/广告关」「/广告开」。',
   ].join('\n');
 }
@@ -2572,10 +2591,10 @@ function spamRules(text, newbie, nameHit = '') {
     && (SPAM_MONEY.test(flat) || SPAM_AT.test(text) || /(?:私我|加我|需要的|滴滴)/.test(flat))) {
     return { level: 'hard', reason: 'BC 兑换推广' };
   }
-  // 进来先发一串数字/掩码试水（3Ooo、3000、++++），看会不会被删，随后才发广告
-  if (spamProbeShape(text)) {
-    if (newbie) return { level: 'hard', reason: '新人发纯数字试探' };
-    return { level: 'soft', reason: '纯数字/符号短消息' };
+  // 进来先发一串数字/掩码/随机串试水（3Ooo、3000、yitian7000），看会不会被删，随后才发广告
+  if (spamProbeShape(text) || spamProbeCode(text)) {
+    if (newbie) return { level: 'hard', reason: '新人发纯数字/随机串试探', escalate: true };
+    return { level: 'soft', reason: '纯数字/随机串短消息' };
   }
   for (const [re, why] of SPAM_SOFT) {
     if (!re.test(text)) continue;
@@ -2761,7 +2780,7 @@ async function guardGroupSpam(message, env) {
   if (hitRule.level === 'hard') {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
-    const strike = ok ? await spamStrike(env, chat, message) : null;
+    const strike = ok ? await spamStrike(env, chat, message, Boolean(hitRule.escalate)) : null;
     const verdict = { reason: hitRule.reason, strike };
     if (ok) await remember(seenKey, 604800); // 7 天内同文案再来直接删
     await spamNotifyAdmin(env, chat, message, verdict, ok);
@@ -3512,6 +3531,37 @@ async function handleCallback(cq, env) {
         );
       }
       await answerCallback(env, cq.id, done ? '已拉黑' : '没写进去');
+      return;
+    }
+
+    if (action === 'rev') {
+      // 进群洪水卡上点的：把那条邀请链接撤掉，新点它的人就进不来
+      let link = '';
+      let targetChat = chat && chat.id;
+      try {
+        const raw = await env.STATS.get(`spam-link:${argA}`);
+        if (raw) {
+          const saved = JSON.parse(raw);
+          link = saved.link || '';
+          targetChat = saved.chat || targetChat;
+        }
+      } catch { /* 读不到就当作撤不了，卡片里会说清楚 */ }
+      let revoked = false;
+      if (/^https?:\/\/t\.me\//.test(link) && targetChat) {
+        revoked = await tgCall(env, 'revokeChatInviteLink', { chat_id: targetChat, invite_link: link });
+      }
+      if (cardChatId && cardMsgId) {
+        await editCard(
+          env,
+          cardChatId,
+          cardMsgId,
+          revoked
+            ? '🔗 这条邀请链接已经撤掉，新点的人进不来。\n已经进群的不受影响，谁贴广告我照样删。'
+            : '⚠️ 没撤掉：多半是我没有「邀请用户」权限，或者这条链接是别人建的。到群设置里手动撤销更快。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, revoked ? '已撤掉' : '没撤掉');
       return;
     }
 
@@ -4468,6 +4518,67 @@ async function handleChatMember(change, env) {
   // 记下入群时刻：广告拦截靠它判断「刚进来的新人」，30 分钟内对链接更敏感。
   // 存在边缘缓存里，被驱逐了就当老成员处理（宁可漏判，不误删）。
   await rememberValue(`joined:${user.id}`, Date.now(), 86400);
+
+  // 拉黑过的号换个名字再进来：进来就封，不等他先贴一条广告。
+  // 之前只在「发消息」时判黑名单，等于每次都要让他先发出广告才有反应。
+  const blocked = (await spamBlockList(env)).includes(String(user.id));
+  if (blocked) {
+    const gone = await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: user.id, revoke_messages: true });
+    if (env.ADMIN_CHAT_ID) {
+      const who = [user.first_name, user.last_name].filter(Boolean).join(' ') || '某人';
+      await sendMessage(
+        env,
+        String(env.ADMIN_CHAT_ID),
+        [
+          gone ? '⛔ 黑名单里的号又进来了，已经封掉' : '⚠️ 黑名单里的号又进来了，但我封不掉',
+          `谁：${who}${user.username ? ' @' + user.username : ''}（${user.id}）`,
+          gone ? '他还没说话就被封了。' : '检查我有没有「封禁用户」权限。',
+        ].join('\n'),
+        false,
+        null,
+        null,
+        true,
+      );
+    }
+    return;
+  }
+
+  // 进群洪水：一群人攥着同一条邀请链接在一刻钟里涌进来，是刷广告最顺手的入口。
+  // 不自动撤链接（群友正经邀请会被误伤），只给管理员一张卡，点了才撤。
+  const inviteLink = (change.invite_link && change.invite_link.invite_link) || '';
+  if (inviteLink) {
+    const linkHash = spamHash(inviteLink);
+    const floodKey = `spam-join:${chat.id}:${linkHash}`;
+    const joins = (Number(await recall(floodKey)) || 0) + 1;
+    await rememberValue(floodKey, joins, 900);
+    if (joins >= 5 && env.ADMIN_CHAT_ID && !(await cached(`spam-flood-card:${chat.id}`))) {
+      await remember(`spam-flood-card:${chat.id}`, 1800);
+      try {
+        await env.STATS.put(`spam-link:${linkHash}`, JSON.stringify({ link: inviteLink, chat: chat.id }), { expirationTtl: 86400 });
+      } catch { /* 存不下就只提示，不给撤销按钮也行 */ }
+      await sendMessage(
+        env,
+        String(env.ADMIN_CHAT_ID),
+        [
+          '🚪 进群的人有点猛',
+          `15 分钟内 ${joins} 个人通过同一条邀请链接进来。`,
+          `链接：${inviteLink}`,
+          '',
+          '如果不是你自己在放人，点下面把这条链接撤掉；撤掉之后，新点它的人就进不来。',
+        ].join('\n'),
+        false,
+        null,
+        {
+          inline_keyboard: [[
+            { text: '🔗 撤掉这条邀请链接', callback_data: `s:rev:${linkHash}` },
+            { text: '先看着', callback_data: 's:ok' },
+          ]],
+        },
+        false,
+      );
+    }
+  }
+
   if (!welcomeOnce(chat.id, user.id)) return;
 
   // 名字本身就是广告的号（「USDT 兑换 +v …」「BC 兑换」）不用等他开口，
