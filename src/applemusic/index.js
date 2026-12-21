@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.6.6';
+var PLUGIN_VERSION = '4.6.7';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7963,9 +7963,79 @@ module.exports.activate = function (coda) {
   }
 
   function relayMs(value) {
+    // 4.6.7：别的平台交进来的曲目，时长不一定是数字——「4:05」「1:02:03」这种写法
+    // 是常态。以前只 Number() 一下就成了 0，等于「这条歌没有时长」，既进不了
+    // 「歌名完全相同 + 时长 2.5 秒内」那一档，也拿不到时长加减分。
+    if (typeof value === 'string') {
+      var hmS = value.trim();
+      var hm = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(hmS);
+      if (hm) {
+        var h1 = Number(hm[1]), m1 = Number(hm[2]);
+        var secs = hm[3] == null ? (h1 * 60 + m1) : (h1 * 3600 + m1 * 60 + Number(hm[3]));
+        return secs > 0 ? secs * 1000 : 0;
+      }
+    }
     var n = Number(value);
     if (!n || n < 0) return 0;
     return n < 10000 ? Math.round(n * 1000) : Math.round(n);   // 咪咕给秒，网易云给毫秒
+  }
+
+  /** 4.6.7：曲目指纹（标题键 + 署名键）。聚合模式下宿主里各平台的曲目共用同一份
+   *  缓存，缓存键以前只有 id：别的平台的数字 id 一旦撞上 Apple 的 catalog id，
+   *  就会把 A 歌的地址递给 B 歌，而且还会落盘、还能活半小时。 */
+  function relayItemFp(item) {
+    if (!item) return '';
+    var t = String(item.title || '');
+    if (!t) return '';
+    var ars = [], list = item.artists || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].name) ars.push(String(list[i].name));
+      else if (typeof list[i] === 'string') ars.push(list[i]);
+    }
+    var s = relayKeys(t).join('/') + '|' + relayArtistKeys(ars).join('/');
+    var h = 5381;
+    for (var j = 0; j < s.length; j++) h = ((h * 33) ^ s.charCodeAt(j)) >>> 0;
+    return h.toString(36);
+  }
+
+  /** 缓存 / 接力候选 / 歌词共用的曲目键：有 id 就 id+指纹，没 id 就用指纹顶上 */
+  function relayItemKey(item) {
+    var k = keyOf(item);
+    var fp = relayItemFp(item);
+    if (!k) return fp ? ('#' + fp) : '';
+    return fp ? (k + '|' + fp) : k;
+  }
+
+  /** 4.6.7：这条曲目是 AM 自己的曲库条目吗？跨区标题必须拿 Apple 的 catalog id 或
+   *  ISRC 才查得到；别的平台交进来的曲目（id 是 uuid / 哈希，两条都没有）问一轮
+   *  必然是空，白白多一次请求，外文曲目还要白等 450ms。判据保守：现在能查出东西的
+   *  一律照旧查，只掐掉「根本不可能查出东西」的那一类。 */
+  function relayAmOwned(item) {
+    if (!item) return false;
+    if (catalogIdOf(item)) return true;
+    if (String(item.isrc || (item.data && item.data.isrc) || '').trim()) return true;
+    var raw = String(item.id || (item.data && (item.data.id || item.data.libraryId)) || '').trim();
+    // 宿主的 id 有 a.123 / i.123 / t123 / 纯数字几种写法；剥掉前缀后必须是「一串数字」
+    // 才算 Apple 的曲目 id。uuid、netease_song_abc 这种一律不当（它们本来也查不出来）。
+    var bare = raw.replace(/^[a-z]{1,2}\./i, '');
+    return /^\d{6,}$/.test(bare);
+  }
+
+  /** 第一轮搜索词：歌名 + 主署名 / 裸歌名。relayRanked 与汽水补搜共用一份。 */
+  function relayBaseQueries(want, item) {
+    var primary = '';
+    var ars = (item && item.artists) || [];
+    for (var i = 0; i < ars.length; i++) {
+      var a = ars[i];
+      if (a && a.name) { primary = a.name; break; }
+      if (typeof a === 'string' && a) { primary = a; break; }
+    }
+    var bare = relayToSimplified(relayStripVersion(want.title)).replace(/\s+/g, ' ').trim();
+    var queries = [];
+    if (primary) queries.push(bare + ' ' + relayToSimplified(primary));
+    if (bare && queries.indexOf(bare) < 0) queries.push(bare);
+    if (!queries.length) queries.push(want.title);
+    return { queries: queries, bare: bare, primary: primary };
   }
 
   /** 候选打分：标题键相等是门票，艺人必须对上；版本不一致只在原版取不到流时降级用 */
@@ -9394,13 +9464,13 @@ module.exports.activate = function (coda) {
     // 标题本身不是汉字（美区/日区/韩区把中文歌、和几乎所有外语歌都写成拉丁/假名/
     // 谚文）时，中文平台对它的召回接近 0——美区日志里「候选 0」「候选 1」就是这么来的。
     var farScript = /^(latin|kana|hangul|cyrillic)$/.test(relayScriptClass(want.title) || '');
-    var titleTask = noCross ? null : relayCrossMeta(item, 2600).catch(function () { return null; });
+    // 4.6.7：不是 AM 自己的曲库条目（别的平台交进来、id 是 uuid/哈希、既没有
+    // catalogId 也没有 ISRC）就别去问 Apple 的跨区标题——必然是空，只白花一次请求。
+    var amOwned = noCross ? false : relayAmOwned(item);
+    var titleTask = amOwned ? relayCrossMeta(item, 2600).catch(function () { return null; }) : null;
     var titlesFrom = function (v) { return (v && v.titles) || (Array.isArray(v) ? v : []); };
 
-    var queries = [];
-    if (primary) queries.push(bare + ' ' + relayToSimplified(primary));
-    if (bare && queries.indexOf(bare) < 0) queries.push(bare);
-    if (!queries.length) queries.push(want.title);
+    var queries = relayBaseQueries(want, item).queries;
 
     // 2.4.9：第一轮查询立刻发出去（不为了换名字多等一秒），同时并行等跨区标题。
     // 跨区名到了、而且确实换了语言，就「同一时刻」追加一轮本地名查询；
@@ -10948,8 +11018,56 @@ module.exports.activate = function (coda) {
   /** AM 曲目 → 其它平台的可播直链；找不到返回 null */
   /** 2.6.0 起播放端不再调用（见 playback.audio 里的说明）；代码保留，方便要回时再开 */
   /** 候选列表带缓存版：命中就跳过整轮平台搜索，顺手把上次的日志口径复原 */
+  /** 4.6.7：从排好序的候选里挑「先问哪几条」。原版最多 4 条（每家最多占 2 个名额，
+   *  铺不满再按分数补回来），同曲录音最多 3 条。 */
+  function relayPickStreamCands(ranked) {
+    var originals = [], covers = [], spill = [], byProv = {};
+    for (var i = 0; i < (ranked || []).length; i++) {
+      var c = ranked[i] && ranked[i].cand;
+      if (!c) continue;
+      if (c.coverOnly) {
+        if (covers.length < 3) covers.push(c);
+        continue;
+      }
+      if (originals.length >= 4) continue;
+      var pv = String(c.provider || '');
+      if (pv && (byProv[pv] || 0) >= 2) { spill.push(c); continue; }
+      if (pv) byProv[pv] = (byProv[pv] || 0) + 1;
+      originals.push(c);
+    }
+    for (var s = 0; s < spill.length && originals.length < 4; s++) originals.push(spill[s]);
+    return { originals: originals, covers: covers };
+  }
+
+  /** 4.6.7：末位补一枪——所有平台都没给出地址时再问一次汽水，认出来就立刻去要地址。
+   *  只在失败路径上跑，成功路径一个请求都不多发。 */
+  async function relayQsRescue(item, want, ranked, deadline, quality) {
+    try {
+      for (var i = 0; i < (ranked || []).length; i++) {
+        if (ranked[i] && ranked[i].cand && ranked[i].cand.provider === 'qs') return null;   // 汽水已经在池子里了
+      }
+      var left = deadline - Date.now();
+      if (left < 900) return null;
+      var queries = relayBaseQueries(want, item).queries;
+      var rows = await relayQueryPool(queries, Math.min(1400, left - 400), ['qs'], want, 400);
+      if (!rows || !rows.length) {
+        try { coda.log.info('relay: 谁都没给地址，汽水也没有这条'); } catch (e1) { }
+        return null;
+      }
+      var cands = [];
+      var pool = relayRankPool(want, rows);
+      for (var r = 0; r < pool.length && cands.length < 2; r++) cands.push(pool[r].cand);
+      if (!cands.length) {
+        try { coda.log.info('relay: 谁都没给地址，汽水搜到的也不是这条'); } catch (e2) { }
+        return null;
+      }
+      try { coda.log.info('relay: 谁都没给地址，汽水认出 ' + cands.length + ' 条，再去要一次'); } catch (e3) { }
+      return await relayAltPass(cands, Math.max(Date.now() + 1600, deadline + 1200), quality);
+    } catch (e0) { return null; }
+  }
+
   async function relayRankedCached(item) {
-    var id = keyOf(item);
+    var id = relayItemKey(item);   // 4.6.7：带曲目指纹，别让别的平台的同 id 曲目吃到别人的候选
     var hit = id ? relayRankCache[id] : null;
     if (hit && Date.now() - hit.at < RELAY_RANK_MS) {
       relayLastCover = hit.cover || '';
@@ -11051,7 +11169,7 @@ module.exports.activate = function (coda) {
   }
 
   async function relayResolve(item, quality) {
-    var id = keyOf(item);
+    var id = relayItemKey(item);   // 4.6.7：id|指纹，聚合模式下各平台曲目共用缓存也不会互相顶掉
     var title = String((item && item.title) || '');
     if (!title) return null;
     relayDiskLoad();     // 4.6.6：先把上次落盘的地址捞回来，命中就不必再搜
@@ -11144,17 +11262,12 @@ module.exports.activate = function (coda) {
     // 1.6.9：以前这里按「前 8 条」截断，原版候选一多（网易云一次能给 8 条试听）
     // 就把排在后面的模糊候选全切掉了，档位等于白开。现在两类各自取前几条。
     // 两类各取前几条——原版、模糊同曲（3.9.0 起没有「同曲替身」这一档了）
-    var originals = [], covers = [];
-    for (var rk = 0; rk < ranked.length; rk++) {
-      var c1 = ranked[rk].cand;
-      if (!c1) continue;
-      if (c1.coverOnly) {
-        if (covers.length < 3) covers.push(c1);
-      } else if (originals.length < 4) {
-        originals.push(c1);
-      }
-      if (originals.length >= 4 && covers.length >= 3) break;
-    }
+    // 4.6.7：前 4 条候选按平台铺开，别让一家把名额吃光。网易云一次能回 8 条同名
+    // （多是试听/翻唱以外的同曲条目），以前按分数截前 4 常常全是网易；网易一锁区、
+    // 一风控，酷我/咪咕/汽水的候选一次都没上过赛道，然后整首报「取流超预算」。
+    // 现在每家最多占 2 个名额，铺不满再从被挡下的按分数补。
+    var picked = relayPickStreamCands(ranked);
+    var originals = picked.originals, covers = picked.covers;
     var value = null;
     var tStream = Date.now();
     // 3.2.0：映匣不再等所有人挂掉才上场——它跟自家地址、七个内置源**同时**去认录音、抢地址。
@@ -11201,6 +11314,12 @@ module.exports.activate = function (coda) {
       // 2.4.25：原站认得出这条录音却不给地址（VIP 独占/锁区/风控）时，拿它的 id
       // 去问第三方解析通道。匹配没变，只是把同一条录音换成一条能播的地址。
       hits = await relayAltPass(originals, Math.min(Date.now() + 3200, tStream + RELAY_STREAM_BUDGET_MS + 2600), quality);
+    }
+    // 4.6.7：谁都没给地址时，汽水是唯一还没被问过的一家——它的独占曲（新歌、说唱、
+    // 网络热歌）在别家平台根本不存在。以前只在「一条候选都没有」时搜它；候选有、
+    // 地址全挂（锁区/VIP/风控）时它根本不上场，这一整片歌就这么漏了。
+    if (!hits) {
+      hits = await relayQsRescue(item, want, ranked, tStream + RELAY_STREAM_BUDGET_MS + 2400, quality);
     }
     if (!hits && covers.length) {
       // 2.4.12：外区先空出 1.2 秒。宿主是并行问一圈的（内置平台 + 第三方脚本），
@@ -11967,7 +12086,7 @@ module.exports.activate = function (coda) {
     var left = function () {
       return Math.max(1500, RELAY_LYR_BUDGET_MS - (Date.now() - started));
     };
-    var picked = id ? relayPicked[id] : null;
+    var picked = (id && relayPicked[relayItemKey(item)]) || (id ? relayPicked[id] : null);
     var value = null;
     var tried = 0;
     var why = '';
@@ -13008,7 +13127,7 @@ module.exports.activate = function (coda) {
           // 1.3.8：这首的音是从别的平台接来的（可能还是翻唱），词就必须跟那条录音走。
           // 先拿跨源词，AM 的 catalog 词只在跨源没词时兜底 —— 否则会出现
           // 「放的是翻唱、词是原唱」这种对不上的情况。
-          var pickedNow = id ? relayPicked[id] : null;
+          var pickedNow = (id && relayPicked[relayItemKey(item)]) || (id ? relayPicked[id] : null);
           if (pickedNow) {
             try {
               var fromPick = await relayLyric(item);
