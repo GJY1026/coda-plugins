@@ -18,6 +18,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write        # 收到新音源后要主动触发一次体检
 
 jobs:
   ingest:
@@ -54,11 +55,12 @@ jobs:
           fi
 
       - name: 重建清单并提交
+        id: commit
         env:
           CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
         run: |
           # 只看真正要提交的路径：__pycache__ 这类杂项不该触发提交
-          if [ -z "$(git status --porcelain -- plugins index.json updates)" ]; then
+          if [ -z "$(git status --porcelain -- plugins index.json updates sources)" ]; then
             echo "没有需要提交的变化，跳过"
             exit 0
           fi
@@ -70,10 +72,14 @@ jobs:
           if [ -n "$CF_KV_NAMESPACE" ]; then
             # state 已经存进 KV 了，别再往公开仓库里放
             git rm -r --cached state >/dev/null 2>&1 || true
-            git add -A plugins index.json updates
+            git add -A plugins index.json updates sources
           else
-            git add -A plugins index.json updates state
+            git add -A plugins index.json updates sources state
           fi
+          # 这轮有没有进新的音源包（有的话提交完立刻喊体检工作流跑一次）
+          audio=$(git diff --cached --name-only -- 'sources/audio/*.zip' 'sources/audio/*.js' | wc -l | tr -d ' ')
+          echo "audio=$audio" >> "$GITHUB_OUTPUT"
+          if [ "$audio" != "0" ]; then echo "本轮新音源 $audio 份"; fi
           if git diff --cached --quiet; then
             echo "暂存区是空的，没有东西要提交"
             exit 0
@@ -91,6 +97,13 @@ jobs:
           done
           echo "三次都推不上去"
           exit 1
+
+      - name: 有新音源就立刻体检（不等每周一）
+        if: success() && steps.commit.outputs.audio != '' && steps.commit.outputs.audio != '0'
+        continue-on-error: true          # 体检喊不起来也不能连累收件
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run am-source-check.yml --ref main
 
       # jsDelivr 的 purge 打不穿它对 @main 的 12 小时缓存，清单会跟包错配（sha 校验失败），
       # 所以群里的「国内镜像」已经换成 Worker 自建镜像（/index.json，缓存 5 分钟），这里不用再清。
