@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '3.4.3';
+var PLUGIN_VERSION = '3.4.4';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7098,7 +7098,16 @@ module.exports.activate = function (coda) {
 
   var RELAY_UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   var RELAY_UA_IOS = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  // 3.4.4：验链要按「播放器」的身份验。AVPlayer 发的是 AppleCoreMedia，
+  // 有些 CDN（酷我最明显）对插件 UA 放行、对播放器 UA 直接 410，用插件的 UA 探等于白探。
+  var RELAY_UA_PLAYER = 'AppleCoreMedia/1.0.0.20L489 (iPhone; U; CPU OS 16_4 like Mac OS X; zh_cn)';
   var RELAY_OK_MS = 30 * 60 * 1000;      // 命中缓存半小时：同一首歌重播不再搜
+  // 3.4.4：地址是会坏的——酷我/QQ 这类 CDN 对签名、UA、风控很敏感，同一条链接
+  // 上一分钟能播、下一分钟就 410。缓存只管「这条录音认出来了」，不管地址还活不活：
+  // 超过这个年纪就从缓存里拿出来当场叩一次，叩死就重取（宿主切音质最常撞上这条）。
+  // 定 6 秒：预取→真播（0~2 秒内两次要同一条）不重复叩，而真机上「拿到地址 9 秒后切音质」
+  // 这种就一定落在重叩这边，死链当场被抓住。
+  var RELAY_REPROBE_MS = 6 * 1000;
   var RELAY_MISS_MS = 5 * 60 * 1000;     // 没搜到只记 5 分钟，别把偶然的失败锁死
   // 1.3.9 提速：宿主明明给了 30 秒，我们也别真用满。搜索整段压 4.2 秒、取流压 4 秒，
   // 拿不到就交回宿主换源——干等 12 秒比「没有」更让人以为卡死。
@@ -7116,6 +7125,10 @@ module.exports.activate = function (coda) {
   // 30 分钟后再播同一首时，不用再问四个平台要一遍候选（真机 100~250ms，外区能到 800ms）。
   var relayRankCache = {};
   var RELAY_RANK_MS = 10 * 60 * 1000;
+  var relayDeadStatus = 0;   // 3.4.4：最近一次验链被判死时的 HTTP 状态（0 = 没连上）
+  var relayAskAt = {};       // 3.4.4：曲目|档位 → 上次被要地址的时间（宿主重试/切档的判据）
+  var relayAskCount = 0;
+  var altDemote = '';        // 3.4.4：这一轮排到最后的通道（上一条地址就是它给的，且已经死了）
   var relayPicked = {};      // AM id → 本次接力命中的候选，歌词接力复用同一条录音
   var relayPickedCount = 0;
 
@@ -9545,22 +9558,38 @@ module.exports.activate = function (coda) {
     return out;
   }
 
-  /** 拿到地址再验一次：有些通道给的是「解析服务」的链接/被污染的域名，实际打不开 */
-  async function lxProbe(url, tmo) {
+  /**
+   * 拿到地址再验一次：有些通道给的是「解析服务」的链接/被污染的域名，实际打不开。
+   * 3.4.4：返回 {ok, status, url} 而不是真假——「打不开（网络/白名单）」和
+   * 「服务器明确拒了（410/403/404）」要分开处理：前者还能赌播放器原生取流，
+   * 后者就是把死链交给宿主去撞墙（日志里 source=official 的 HTTP 410 就是这么来的）。
+   * 而且第二腿按播放器身份（AppleCoreMedia + Range）再叩一次，酷我这类的
+   * 判定挂在 UA 上，用插件的 UA 探出来的「能播」不可信。
+   */
+  async function lxProbeDetail(url, tmo) {
     var budget = Math.max(900, Math.min(Number(tmo) || LX_PROBE_MS, LX_PROBE_MS));
+    var seen = 0;
     try {
       var head = await relayFetch(url, { method: 'HEAD', timeout: budget });
-      if (head.status >= 200 && head.status < 400) return true;
-      if (head.status === 405 || head.status === 403) {
-        // 有些 CDN 不收 HEAD，落到下面 GET 一次再判
-      } else if (head.status) {
-        return false;
+      if (head.status >= 200 && head.status < 400) return { ok: true, status: head.status, url: url };
+      seen = head.status || 0;
+      if (head.status && head.status !== 405 && head.status !== 403) {
+        return { ok: false, status: head.status, url: url };
       }
     } catch (eH) { }
     try {
-      var got = await relayFetch(url, { method: 'GET', headers: { 'Range': 'bytes=0-1023' }, timeout: budget });
-      return got.status >= 200 && got.status < 400;
-    } catch (eG) { return false; }
+      var got = await relayFetch(url, {
+        method: 'GET',
+        headers: { 'Range': 'bytes=0-1023', 'Accept': '*/*', 'User-Agent': RELAY_UA_PLAYER },
+        timeout: budget,
+      });
+      if (got.status >= 200 && got.status < 400) return { ok: true, status: got.status, url: url };
+      seen = got.status || seen;
+    } catch (eG) { }
+    return { ok: false, status: seen, url: url };
+  }
+  function lxProbe(url, tmo) {
+    return lxProbeDetail(url, tmo).then(function (r) { return !!(r && r.ok); });
   }
   /** 依次试候选形态，返回第一个真的能播的地址 */
   async function lxPickPlayable(raw, tmo) {
@@ -9570,6 +9599,17 @@ module.exports.activate = function (coda) {
       if (await lxProbe(list[i], tmo)) return list[i];
     }
     return '';
+  }
+  /** 同 lxPickPlayable，但把「为什么不算活」带出来（status=0 表示根本没连上） */
+  async function lxPickPlayableDetail(raw, tmo) {
+    var list = lxUrlVariants(raw);
+    if (!list.length) return { ok: false, status: 0, url: '' };
+    var last = { ok: false, status: 0, url: '' };
+    for (var i = 0; i < list.length; i++) {
+      last = await lxProbeDetail(list[i], tmo);
+      if (last && last.ok) return last;
+    }
+    return last;
   }
 
   /** 地址的真身：大小。宿主只回 content-length，FLAC 900k / 320k mp3 320k 一眼分得开 */
@@ -9631,11 +9671,20 @@ module.exports.activate = function (coda) {
     });
     var raw = lxRawUrl(got);
     if (!raw) throw new Error(label + '没地址');
-    var url = await lxPickPlayable(raw, Math.min(budget, LX_PROBE_MS));
+    var pick = await lxPickPlayableDetail(raw, Math.min(budget, LX_PROBE_MS));
+    var url = (pick && pick.ok) ? pick.url : '';
     // 验链失败不硬判死刑：宿主没放行的域名（plugin.json hosts）也会表现为「打不开」，
     // 但播放器自己是原生取流，照样能播。所以退回 https 形态先给出去，日志里标一句。
     var unverified = false;
     if (!url) {
+      // 3.4.4：但「服务器明确拒了」（410/403/404）是另一回事——那不是我们打不开，
+      // 是这条链接就是死的。以前照样交给宿主，宿主 0.5 秒后报 HTTP 410、
+      // 界面弹「音质切换失败，已恢复原音源」，用户以为整首歌坏了。
+      // 现在直接当这一家没带地址，让同一平台的下一个通道接着问。
+      // 只对「这条链接就是没了」的码判死：400/404/410/451。
+      // 401/403 留着照旧放行——不少 CDN 只是不认插件的 UA，播放器原生取流还能播。
+      var st = (pick && pick.status) || 0;
+      if (st === 400 || st === 404 || st === 410 || st === 451) throw new Error(label + '地址被拒 ' + st);
       var vs = lxUrlVariants(raw);
       url = vs[0] || '';
       unverified = true;
@@ -9660,7 +9709,17 @@ module.exports.activate = function (coda) {
   var altWhy = {};      // 通道 → 本次失败原因（写进「用时」行，省得只知道没地址）
   var altLastBy = '';   // 本次命中的通道
 
-  function altOrder() { return LX_ORDER; }
+  function altOrder() {
+    if (!altDemote) return LX_ORDER;
+    // 3.4.4：上一条死链是谁给的，谁就排到最后——同一家再给一次多半还是同一批死签名
+    var out = [], tail = [];
+    for (var i = 0; i < LX_ORDER.length; i++) {
+      var ent = LX_ORDER[i];
+      if (ent && ent[1] === altDemote) tail.push(ent);
+      else out.push(ent);
+    }
+    return out.concat(tail);
+  }
 
   /** 通道回的地址一律升 https：iOS 播放器不吃 http */
   function altUrlOf(v) {
@@ -10491,6 +10550,28 @@ module.exports.activate = function (coda) {
     return rows;
   }
 
+  /** 3.4.4：判死的状态写成一句人话 */
+  function relayDeadNote() {
+    return relayDeadStatus ? ('HTTP ' + relayDeadStatus) : '连不上';
+  }
+
+  /**
+   * 3.4.4：缓存里的地址还活着吗？
+   * 刚取到的（20 秒内）直接放行，别为每次重播多花一次往返；
+   * 过期的当场按播放器身份叩一下，叩不动就返回 false，让上层清缓存重取。
+   */
+  async function relayCachedAlive(entry) {
+    if (!entry || !entry.value || !entry.value.url) return true;
+    if (Date.now() - (entry.urlAt || entry.at || 0) <= RELAY_REPROBE_MS) return true;
+    var pick = await lxProbeDetail(entry.value.url, 1800);
+    if (pick && pick.ok) {
+      entry.urlAt = Date.now();
+      return true;
+    }
+    relayDeadStatus = (pick && pick.status) || 0;
+    return false;
+  }
+
   async function relayResolve(item, quality) {
     var id = keyOf(item);
     var title = String((item && item.title) || '');
@@ -10508,20 +10589,62 @@ module.exports.activate = function (coda) {
     // 原样还给宿主，表现就是「点了音质没变化」。
     var ck = id ? (id + '|' + qualityWant(quality)) : '';
     var cached = ck ? relayCache[ck] : null;
+    // 3.4.4：同一首、同一档，隔了 3 秒以上又来要一次 —— 这不是「预取后马上真播」
+    // （那种 0~2 秒内两次），而是宿主在切音质/重试，说明上一条地址大概率播不出来。
+    // 这时候别再把同一条地址递回去，直接换一家通道重新取。
+    var nowAsk = Date.now();
+    var lastAsk = ck ? (relayAskAt[ck] || 0) : 0;
+    if (ck) {
+      if (!relayAskAt[ck]) relayAskCount++;
+      if (relayAskCount > 400) { relayAskAt = {}; relayAskCount = 1; }
+      relayAskAt[ck] = nowAsk;
+    }
+    var retryAsk = !!(ck && lastAsk && (nowAsk - lastAsk) > 3000 && (nowAsk - lastAsk) < RELAY_OK_MS);
+    if (retryAsk && !cached && id && relayHiCache[id]) {
+      // 母带档的地址也可能只存在 hi 缓存里
+      cached = { at: relayHiCache[id].at, urlAt: relayHiCache[id].urlAt, value: relayHiCache[id].value };
+    }
+    if (retryAsk && cached && cached.value) {
+      coda.log.warn('relay: 同一首要了两次（宿主切档/重试），换一家通道重取', title);
+      altDemote = cached.value.ch || '';
+      try { delete relayCache[ck]; } catch (eRA) { }
+      relayCacheCount = Math.max(0, relayCacheCount - 1);
+      if (id && relayHiCache[id] && relayHiCache[id].value === cached.value) {
+        try { delete relayHiCache[id]; } catch (eRA2) { }
+      }
+      cached = null;
+    }
     // 母带档：先看这首曲有没有现成的 24bit 地址（上一步在无损档取到的那条就是它）
     if (!cached && id && qualityWant(quality) === 'flac24bit') {
       var hi = relayHiCache[id];
       if (hi && Date.now() - hi.at < RELAY_OK_MS && hi.value && (!hi.value.cover || relayCoverOn())) {
-        coda.log.info('relay: 命中缓存（同曲 24bit 复用）', title);
-        return hi.value;
+        if (await relayCachedAlive(hi)) {
+          coda.log.info('relay: 命中缓存（同曲 24bit 复用）', title);
+          return hi.value;
+        }
+        coda.log.warn('relay: 同曲 24bit 地址已失效（' + relayDeadNote() + '），换通道重取', title);
+        altDemote = hi.value.ch || '';
+        try { delete relayHiCache[id]; } catch (eHi) { }
       }
     }
     if (cached && Date.now() - cached.at < (cached.value ? RELAY_OK_MS : RELAY_MISS_MS)) {
       if (cached.value && (!cached.value.cover || relayCoverOn())) {
-        coda.log.info('relay: 命中缓存', title);
-        return cached.value;
-      }
-      if (!cached.value) return null;
+        if (await relayCachedAlive(cached)) {
+          coda.log.info('relay: 命中缓存', title);
+          return cached.value;
+        }
+        // 3.4.4：缓存里的地址是一具死尸（酷我/QQ 的签名会自己烂掉），
+        // 宿主切音质、重播都会照旧拿到它，于是每次都「音质切换失败」。
+        // 这里当场判死：清缓存、把这家通道排到最后，重新走一遍搜索取流。
+        coda.log.warn('relay: 缓存里的地址已失效（' + relayDeadNote() + '），换通道重取', title);
+        altDemote = cached.value.ch || '';
+        try { delete relayCache[ck]; } catch (eDel) { }
+        relayCacheCount = Math.max(0, relayCacheCount - 1);
+        if (id && relayHiCache[id] && relayHiCache[id].value === cached.value) {
+          try { delete relayHiCache[id]; } catch (eDel2) { }
+        }
+        cached = null;
+      } else if (!cached.value) return null;
       // 缓存里是翻唱、开关已经关了 → 当没命中，重新按当前开关算
     }
 
@@ -10623,6 +10746,7 @@ module.exports.activate = function (coda) {
             : cand.lenient ? (/live|现场|演唱会|concert/i.test(cand.title) ? ' · 现场版' : ' · 替代版') : ''),
         cover: !!cand.coverOnly,
         coverFuzzy: !!cand.coverFuzzy,
+        ch: hits.viaAlt || '',      // 3.4.4：这条地址是哪家通道给的，坏了下次把它排最后
       };
       // 3.1.2：落地后对一次账——用文件大小和码率估真实时长，和曲目时长差得多就写日志，
       // 下次再遇到「听着像广告」能直接从日志指到是哪条通道给的。
@@ -10685,13 +10809,14 @@ module.exports.activate = function (coda) {
     } catch (e0) { }
 
     
+    altDemote = '';   // 3.4.4：降级只管这一轮，别渗到别的歌
     if (ck) {
       if (relayCacheCount > 400 && !relayCache[ck]) {
         relayCache = {};
         relayCacheCount = 0;
       }
       if (!relayCache[ck]) relayCacheCount++;
-      relayCache[ck] = { at: Date.now(), value: value };
+      relayCache[ck] = { at: Date.now(), urlAt: Date.now(), value: value };
       // 只认真正的 24-bit（16bit flac 的 altRank 也是 3，但它不是 24bit，不能顶替母带）
       if (id && value && /^(jymaster|hires)$/i.test(String(value.quality || ''))) {
         relayHiCache[id] = { at: Date.now(), value: value };

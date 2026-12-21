@@ -148,6 +148,8 @@ const must = [
   ['艺人后台补 id', 'artistBackfill'],
   ['音质四档', "'atmos'"],
   ['内置源接力取流', 'lxAsk'],
+  ['地址验活·播放器视角', 'RELAY_UA_PLAYER'],
+  ['地址验活·缓存死链重取', 'relayCachedAlive'],
 ];
 must.forEach(([name, needle]) => {
   if (js.includes(needle)) ok(name);
