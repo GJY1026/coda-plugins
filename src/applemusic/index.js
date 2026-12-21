@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.6.1';
+var PLUGIN_VERSION = '4.6.4';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7342,7 +7342,7 @@ module.exports.activate = function (coda) {
   // 超过这个年纪就从缓存里拿出来当场叩一次，叩死就重取（宿主切音质最常撞上这条）。
   // 定 6 秒：预取→真播（0~2 秒内两次要同一条）不重复叩，而真机上「拿到地址 9 秒后切音质」
   // 这种就一定落在重叩这边，死链当场被抓住。
-  var RELAY_REPROBE_MS = 6 * 1000;
+  var RELAY_REPROBE_MS = 60 * 1000;    // 4.6.3：刚取到的地址 60 秒内直接信，别为一次重播再往返
   var RELAY_MISS_MS = 5 * 60 * 1000;     // 没搜到只记 5 分钟，别把偶然的失败锁死
   // 1.3.9 提速：宿主明明给了 30 秒，我们也别真用满。搜索整段压 4.2 秒、取流压 4 秒，
   // 拿不到就交回宿主换源——干等 12 秒比「没有」更让人以为卡死。
@@ -7350,6 +7350,22 @@ module.exports.activate = function (coda) {
   var RELAY_STREAM_BUDGET_MS = 4000;
   function relaySleep(ms) {
     return new Promise(function (r) { try { setTimeout(r, ms); } catch (e) { r(); } });
+  }
+  /** 4.6.3：缓存满了别整锅倒掉。以前是「超过上限就整个清空」，长播一轮之后
+   *  所有候选、所有验过活的地址全没了，下一首又要从零搜一遍。
+   *  现在按「最久没用」淘汰掉多出来的那几条，留低水位，省得每次插入都排序。 */
+  function relayLruTrim(map, cap) {
+    var keys = [], i;
+    for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) keys.push(k);
+    if (keys.length <= cap) return 0;
+    keys.sort(function (a, b) {
+      var av = (map[a] && (map[a].urlAt || map[a].at || 0)) || 0;
+      var bv = (map[b] && (map[b].urlAt || map[b].at || 0)) || 0;
+      return av - bv;
+    });
+    var drop = keys.length - cap;
+    for (i = 0; i < drop; i++) { try { delete map[keys[i]]; } catch (eD) { } }
+    return drop;
   }
   var relayCache = {};
   var relayCacheCount = 0;
@@ -7364,6 +7380,14 @@ module.exports.activate = function (coda) {
   var relayAskAt = {};       // 3.4.4：曲目|档位 → 上次被要地址的时间（宿主重试/切档的判据）
   var relayAskCount = 0;
   var altDemote = '';        // 3.4.4：这一轮排到最后的通道（上一条地址就是它给的，且已经死了）
+  // 4.6.3：通道健康度。某个内置源连续三次「网络层就没通」（超时 / 连不上 / DNS 挂），
+  // 十有八九是它自己的域名出了问题——留它在链路表里，每首歌都要白等一轮超时。
+  // 冷却期内不再问它；只要它给过一次地址就立刻恢复。
+  // 只记「网络层」的账：「这一首没有」「只给了片段」是曲目的锅，不算这个源的锅。
+  var LX_NET_ERR = /超时|连不上|timeout|network|ECONN|ENOTFOUND|EAI_AGAIN|socket|连接/i;
+  var LX_COOL_FAILS = 3;
+  var LX_COOL_MS = 10 * 60 * 1000;
+  var lxHealth = {};         // 源名 → { fail: 连续网络失败次数, until: 冷却截止时间, why: 最后一次原因 }
   var relayPicked = {};      // AM id → 本次接力命中的候选，歌词接力复用同一条录音
   var relayPickedCount = 0;
 
@@ -8401,6 +8425,44 @@ module.exports.activate = function (coda) {
     return out;
   }
 
+  /** 4.6.3：汽水搜索。五家常规平台都没找到像样的候选时才问它，
+   *  接口就是汽水车里那套 v2 搜索，回的 item_id 正是汽水曲目号。
+   *  它家的独占曲（新歌、说唱、网络热歌）在别家平台根本不存在。 */
+  async function qsSearch(query, timeoutMs) {
+    var out = [];
+    var tmo = Math.max(900, Math.min(Number(timeoutMs) || 2000, 2600));
+    var url = 'https://api-vehicle.volcengine.com/v2/search/type?keyword=' + encodeURIComponent(query) +
+      '&search_type=music&limit=20&real_offset=0&search_source=qishui';
+    var r = null;
+    try {
+      r = await relayFetch(url, {
+        timeout: tmo,
+        headers: { 'User-Agent': RELAY_UA_WEB, 'Accept': 'application/json', 'Referer': 'https://music.douyin.com/' },
+      });
+    } catch (eQ) { return out; }
+    var body = (r && r.json) || null;
+    if (!body && r && r.text) { try { body = JSON.parse(r.text); } catch (eP) { body = null; } }
+    var rows = (body && body.data && body.data.list) || [];
+    for (var i = 0; i < rows.length; i++) {
+      var s = rows[i] || {};
+      if (!s.item_id) continue;
+      var title = String(s.title || '');
+      if (!title) continue;
+      var names = [];
+      var au = s.author_info && s.author_info.name ? String(s.author_info.name) : '';
+      if (au) names.push(au);
+      out.push({
+        provider: 'qs',
+        id: String(s.item_id),
+        title: title,
+        artists: names,
+        album: '',
+        ms: relayMs(s.duration),
+      });
+    }
+    return out;
+  }
+
   async function miguSearch(query, timeoutMs) {
     var url = 'https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0?text=' + encodeURIComponent(query);
     var r = await relayFetch(url, {
@@ -8985,6 +9047,16 @@ module.exports.activate = function (coda) {
   }
 
   /** AM 曲目 → 「要找的是哪首歌」：标题键、艺人键、时长、主艺人 */
+  /** 4.6.2：从宿主给的曲目里取时长，durationMs / duration(秒) / ms / data 里都认一遍 */
+  function relayItemDuration(item) {
+    if (!item) return 0;
+    var d = item.durationMs || item.duration || item.ms || item.lengthMs || item.durationInMillis || 0;
+    if (!d && item.data) {
+      d = item.data.durationMs || item.data.duration || item.data.ms || item.data.durationInMillis || 0;
+    }
+    return d || 0;
+  }
+
   function relayWant(item) {
     var title = String((item && item.title) || '');
     if (!title) return null;
@@ -9008,7 +9080,10 @@ module.exports.activate = function (coda) {
       artists: relayArtistKeys(amArtists),
       variants: null,
       artistCount: relayArtistCount(amArtists),
-      ms: relayMs((item && item.durationMs) || 0),
+      // 4.6.2：别的平台的曲目交给这里时，时长不一定叫 durationMs（有的只给
+      // duration 秒数、有的塞在 data 里）。只认 durationMs 时这些歌全被判「无时长」，
+      // 匹配只能靠歌名+署名硬扛，命中率白白掉一截。几种常见写法都认。
+      ms: relayMs(relayItemDuration(item)),
     };
     return want.key ? want : null;
   }
@@ -9034,7 +9109,7 @@ module.exports.activate = function (coda) {
 
   function relayProviderName(p) {
     return p === 'netease' ? '网易云' : p === 'kuwo' ? '酷我' : p === 'qq' ? 'QQ 音乐'
-      : p === 'kg' ? '酷狗' : '咪咕';
+      : p === 'kg' ? '酷狗' : p === 'migu' ? '咪咕' : p === 'qs' ? '汽水' : p;
   }
 
   /** 「有候选但拿不到播放地址」的按源计数，用来把失败原因说清楚 */
@@ -9163,6 +9238,7 @@ module.exports.activate = function (coda) {
           : name === 'kuwo' ? kuwoSearch(queries[q], timeoutMs)
           : name === 'kg' ? kgSearch(queries[q], timeoutMs)
           : name === 'qq' ? qqSearch(queries[q], timeoutMs)
+          : name === 'qs' ? qsSearch(queries[q], timeoutMs)
           : miguSearch(queries[q], timeoutMs);
         tasks.push(pr.then((function (key) {
           return function (rows) {
@@ -9404,6 +9480,32 @@ module.exports.activate = function (coda) {
     // 韩区韩文），而对方平台多半只有中文名。把这条录音在各区的名字取回来，
     // 任何一套名字对上就认，等于「不管在哪个区都同时按各区语言比一遍」。
     var ranked = relayRankPool(want, pool);
+    // 4.6.3：五家常规平台连一条像样候选都没有时，再问一次汽水——它的独占曲
+    // （新歌、说唱、网络热歌）在别家平台根本不存在，而它的四条链路一直挂在表里没人用。
+    // 只有「空」的时候才问，常见歌的耗时一点没变。
+    if (!ranked.length) {
+      var qsLeft = budget - (Date.now() - started);
+      if (qsLeft > 700) {
+        try {
+          var qsRows = await relayQueryPool(queries, Math.min(1600, qsLeft - 300), ['qs'], want, 400);
+          if (qsRows && qsRows.length) {
+            var seenQs = {}, addedQs = 0;
+            for (var sqs = 0; sqs < pool.length; sqs++) seenQs[pool[sqs].provider + ':' + pool[sqs].id] = 1;
+            for (var tqs = 0; tqs < qsRows.length; tqs++) {
+              var kqs = qsRows[tqs].provider + ':' + qsRows[tqs].id;
+              if (seenQs[kqs]) continue;
+              seenQs[kqs] = 1;
+              pool.push(qsRows[tqs]);
+              addedQs++;
+            }
+            if (addedQs) {
+              ranked = relayRankPool(want, pool);
+              try { coda.log.info('relay: 别的平台都没找到，汽水补搜补进 ' + addedQs + ' 条候选'); } catch (eQsLog) { }
+            }
+          }
+        } catch (eQs) { }
+      }
+    }
     // 只有「按本区标题排出来不够稳」时才等跨区标题：本地就有原版时不必多花这 1 秒
     if (!noCross && (!ranked.length || ranked[0].score < 340)) {
       var crossTitles = [];
@@ -9533,10 +9635,17 @@ module.exports.activate = function (coda) {
     ['kg', 'xingchen'], ['kg', 'kulao'], ['kg', 'anny'], ['kg', 'yuzhou'], ['kg', 'xinghai'],
     ['netease', 'xingchen'], ['netease', 'xinghai'], ['netease', 'kulao'], ['netease', 'yuzhou'], ['netease', 'shiguang'], ['netease', 'anny'],
     ['kuwo', 'feichangdao'], ['kuwo', 'kulao'], ['kuwo', 'hyw'], ['kuwo', 'yuzhou'], ['kuwo', 'anny'],
-    ['migu', 'xingchen'], ['migu', 'kulao'], ['migu', 'yuzhou'], ['migu', 'shiguang'],
+    // 4.6.4：咪咕原来只有 4 条。实测（真网探针）能给咪咕 flac 的只有星海(≈300ms)和拾光(≈870ms)，
+    // 星尘给无效地址、宇宙无链接、裤佬无 key、HYW 调度 502、非常刀全失败 —— 好用的排前面，
+    // 剩下的留在尾部当廉价兜底（失败也就几十毫秒）。
+    ['migu', 'xinghai'], ['migu', 'shiguang'], ['migu', 'xingchen'], ['migu', 'yuzhou'],
+    ['migu', 'kulao'], ['migu', 'hyw'], ['migu', 'feichangdao'],
+    // 4.6.4：汽水这四条链路一直空着。实测星海四档都能出（128k/320k/flac/master 四个地址互不相同），
+    // 宇宙只给 128k，HYW 那边 qs 通道没启用、非常刀全失败，所以按实测成功率排序。
+    ['qs', 'xinghai'], ['qs', 'yuzhou'], ['qs', 'hyw'], ['qs', 'feichangdao'],
   ];
   var LX_LABEL = { xinghai: '星海', hyw: 'HYW', anny: '安妮', yuzhou: '宇宙', shiguang: '拾光', xingchen: '星尘', feichangdao: '非常刀', kulao: '裤佬' };
-  var LX_NAME = { netease: 'wy', qq: 'tx', kg: 'kg', kuwo: 'kw', migu: 'mg' };
+  var LX_NAME = { netease: 'wy', qq: 'tx', kg: 'kg', kuwo: 'kw', migu: 'mg', qs: 'qs' };
   var LX_TIMEOUT_MS = 5600;      // 单通道预算：酷我无损要 3 秒，别再卡在 4.2s
   var LX_PROBE_MS = 2600;        // 拿到地址后验一下能不能播、有多重
   var LX_QUALITY_STEP_MS = 700;  // 无损还没回来时，多久后同时开 320k 那条腿
@@ -9545,8 +9654,60 @@ module.exports.activate = function (coda) {
   var lxSlots = null;
   var lxBootTask = null;
 
+  /** 4.6.3：音源脚本自带的「更新检查 / 连通性自检 / 取出口 IP」跟取流毫无关系，
+   *  每启动一次就白打 8 个请求（星海 7 个、HYW 1 个），星海那 5 个探测还要干等 3.5 秒超时。
+   *  这里直接短路：更新检查回 404（脚本按「没有新版本」静默收场），
+   *  根路径探测也回 404（脚本只写一行日志，本来就不影响初始化）。 */
+  function lxSelfCheckUrl(url) {
+    var u = String(url || '');
+    if (/\/api\/releases\?/.test(u)) return true;                  // HYW 更新检查
+    if (/\/lx\/(?:versionh2|vers)\.php/.test(u)) return true;      // 星海 更新检查
+    if (/\/ip\.php(?:$|[?#])/.test(u)) return true;                // 星海 取出口 IP（只喂给日志）
+    if (/^https?:\/\/[^\/?#]+\/?(?:[?#].*)?$/.test(u)) return true; // 裸域名 = 连通性探测
+    return false;
+  }
+
+  var lxConPatched = false;
+  /** 4.6.3：把被短路掉的那几个自检请求对应的日志一并吞掉，
+   *  否则用户日志里永远躺着「星海连通性 …」「检查更新: …」这种没用的行。 */
+  function lxConsoleFilter() {
+    try {
+      if (lxConPatched) return;
+      var real = (typeof console !== 'undefined' && console) ? console : null;
+      if (!real) return;
+      var noise = function (args) {
+        var s = '';
+        try {
+          for (var i = 0; i < args.length; i++) s += (i ? ' ' : '') + (typeof args[i] === 'string' ? args[i] : String(args[i]));
+        } catch (eS) { return false; }
+        if (s.indexOf('[星海连通性]') >= 0) return true;
+        var t = s.replace(/^(\[[^\]]*\]\s*)+/, '');
+        return t.indexOf('检查更新:') === 0
+          || t.indexOf('当前已是最新版本') === 0
+          || t.indexOf('更新检查失败') === 0;
+      };
+      var wrap = function (fn) {
+        return function () {
+          if (noise(arguments)) return;
+          try { return fn.apply(real, arguments); } catch (eW) { }
+        };
+      };
+      var keys = ['log', 'info', 'warn', 'error', 'debug'];
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (typeof real[k] !== 'function') continue;
+        try { real[k] = wrap(real[k]); } catch (eM) { }
+      }
+      lxConPatched = true;
+    } catch (eC) { }
+  }
+
   /** lx 运行时里的 request：转给宿主的 net.fetch，形状按 lx 约定回 (err, {statusCode, headers, body}) */
   function lxHostRequest(url, options, callback) {
+    if (lxSelfCheckUrl(url)) {          // 4.6.3：自检类请求不出网
+      try { if (callback) callback(null, { statusCode: 404, statusMessage: '', headers: {}, body: '' }); } catch (eSC) { }
+      return;
+    }
     var o = options || {};
     var headers = {};
     for (var hk in (o.headers || {})) {
@@ -9587,6 +9748,7 @@ module.exports.activate = function (coda) {
   /** 依次把脚本塞进同一个运行时；每段脚本的 on('request') 各自记在自己槽位里 */
   function lxBoot() {
     if (lxSlots) return lxSlots;
+    lxConsoleFilter();
     var slots = {};
     var cur = null;
     var rt = {
@@ -9672,6 +9834,8 @@ module.exports.activate = function (coda) {
     if (srcName === 'kg') return { hash: id, album_id: cand.albumId || '', album_audio_id: cand.albumAudioId || '', name: title, singer: singer, albumName: album, duration: sec };
     if (srcName === 'kw') return { id: id, rid: id, musicrid: id, name: title, singer: singer, albumName: album, duration: sec };
     if (srcName === 'mg') return { copyrightId: String(cand.copyrightId || ''), songId: id, id: id, albumId: String(cand.albumId || ''), name: title, singer: singer, albumName: album, duration: sec };
+    // 4.6.3：汽水。各家脚本认的字段名不同，id / songmid / trackId / meta.qs.id 全给一遍
+    if (srcName === 'qs') return { id: id, songmid: id, trackId: id, item_id: id, name: title, singer: singer, albumName: album, duration: sec, meta: { qs: { id: id } } };
     return null;
   }
 
@@ -9834,16 +9998,55 @@ module.exports.activate = function (coda) {
   var altWhy = {};      // 通道 → 本次失败原因（写进「用时」行，省得只知道没地址）
   var altLastBy = '';   // 本次命中的通道
 
-  function altOrder() {
-    if (!altDemote) return LX_ORDER;
-    // 3.4.4：上一条死链是谁给的，谁就排到最后——同一家再给一次多半还是同一批死签名
-    var out = [], tail = [];
-    for (var i = 0; i < LX_ORDER.length; i++) {
-      var ent = LX_ORDER[i];
-      if (ent && ent[1] === altDemote) tail.push(ent);
-      else out.push(ent);
+  /** 4.6.3：记一次通道的健康账。ok=true 清零（能出地址就是活的）。 */
+  function lxHealthMark(ch, reason, ok) {
+    if (!ch) return;
+    var h = lxHealth[ch] || (lxHealth[ch] = { fail: 0, until: 0, why: '' });
+    if (ok) {
+      if (h.until) {
+        try { coda.log.info('内置源：' + (LX_LABEL[ch] || ch) + ' 恢复（冷却结束，重新入列）'); } catch (eR) { }
+      }
+      h.fail = 0; h.until = 0; h.why = '';
+      return;
     }
-    return out.concat(tail);
+    var msg = String(reason || '');
+    if (!LX_NET_ERR.test(msg)) { h.fail = 0; return; }   // 曲目问题，不算这个源的账
+    h.fail++;
+    h.why = msg.slice(0, 24);
+    if (h.fail >= LX_COOL_FAILS && !(h.until > Date.now())) {
+      h.until = Date.now() + LX_COOL_MS;
+      h.fail = 0;
+      try {
+        coda.log.warn('内置源：' + (LX_LABEL[ch] || ch) + ' 连续 ' + LX_COOL_FAILS + ' 次没连上（' +
+          h.why + '），先冷却 ' + Math.round(LX_COOL_MS / 60000) + ' 分钟');
+      } catch (eW) { }
+    }
+  }
+
+  /** 这个通道是不是正在冷却期 */
+  function lxCooling(ch) {
+    var h = lxHealth[ch];
+    return !!(h && h.until && h.until > Date.now());
+  }
+
+  function altOrder() {
+    var qqOff = false;
+    try { qqOff = !qqCookie(); } catch (eQ) { }
+    // 4.6.3：没登 QQ 就没有 QQ 候选，链路表里那 5 条纯属摆设，直接不进这一轮
+    var src = LX_ORDER;
+    if (qqOff || altDemote) {
+      // 3.4.4：上一条死链是谁给的，谁就排到最后——同一家再给一次多半还是同一批死签名
+      var out = [], tail = [];
+      for (var i = 0; i < LX_ORDER.length; i++) {
+        var ent = LX_ORDER[i];
+        if (!ent) continue;
+        if (qqOff && ent[0] === 'qq') continue;
+        if (altDemote && ent[1] === altDemote) tail.push(ent);
+        else out.push(ent);
+      }
+      src = out.concat(tail);
+    }
+    return src;
   }
 
   /** 通道回的地址一律升 https：iOS 播放器不吃 http */
@@ -9888,18 +10091,26 @@ module.exports.activate = function (coda) {
    */
   async function altStream(cand, deadline, wantHi, want, wantTier) {
     var platform = cand && cand.provider;
-    if (platform !== 'netease' && platform !== 'qq' && platform !== 'kuwo' && platform !== 'kg' && platform !== 'migu') return null;
+    if (platform !== 'netease' && platform !== 'qq' && platform !== 'kuwo' && platform !== 'kg' && platform !== 'migu' && platform !== 'qs') return null;
     var id = String((cand && cand.id) || '');
     if (!id) return null;
+    // 4.6.3：没登 QQ 时 QQ 的取流接口基本不给结果，别为它白跑一轮
+    if (platform === 'qq') {
+      var okQQ = false;
+      try { okQQ = !!qqCookie(); } catch (eQQ) { }
+      if (!okQQ) return null;
+    }
     var order = altOrder();
-    var jobs = [];
+    var all = [], jobs = [];
     for (var i = 0; i < order.length; i++) {
       var ent = order[i];
       if (!ent || ent[0] !== platform) continue;
       var ch = ent[1];
-      if (!altChannels[ch] || jobs.indexOf(ch) >= 0) continue;
-      jobs.push(ch);
+      if (!altChannels[ch] || all.indexOf(ch) >= 0) continue;
+      all.push(ch);
+      if (!lxCooling(ch)) jobs.push(ch);     // 4.6.3：正在冷却的源这一轮不问
     }
+    if (!jobs.length) jobs = all;            // 全军冷却（或本来就只有一个）→ 照旧问，不能一条都没有
     if (!jobs.length) return null;
     var durSec = Math.max(30, Math.round(Number((cand && cand.ms) || 0) / 1000) || 240);
     var best = null, pending = 0, done = false, phase2 = false, phase3 = false;
@@ -9930,11 +10141,13 @@ module.exports.activate = function (coda) {
             // 24-bit 那条腿出来的流按用户选的档回标（Hi-Res / 母带），
             // 否则宿主会把 ✓ 打在「无损」那行上，母带永远选不中。
             if (hit && type === 'flac24bit' && hit.tier === 'lossless') hit.tier = wantTier || 'jymaster';
+            if (hit && hit.url) lxHealthMark(ch, '', true);      // 4.6.3：能出地址就是活的
             take(hit);
             if (!done && pending <= 0) finish();
           }, function (errA) {
             pending--;
             altWhy[ALT_LABEL[ch] || ch] = altFailReason(errA);
+            lxHealthMark(ch, (errA && errA.message) || '', false);   // 4.6.3：网络层的失败才记账
             if (!done && pending <= 0) finish();
           });
         } catch (eF) {
@@ -10695,7 +10908,8 @@ module.exports.activate = function (coda) {
               : cand.provider === 'qq' ? await qqStream(cand, tmo)
               : cand.provider === 'kuwo' ? await kuwoStream(cand, tmo)
               : cand.provider === 'kg' ? await kgStream(cand, tmo)
-              : await miguStream(cand, tmo);
+              : cand.provider === 'migu' ? await miguStream(cand, tmo)
+              : null;      // 4.6.3：汽水没有自家直连，交给内置源那四条链路
           } catch (e) { stream = null; }
           if (stream && stream.url) {
             // 3.1.2：文件明显不够整首长度 → 广告/试听片段，换下一条候选
@@ -10738,7 +10952,7 @@ module.exports.activate = function (coda) {
     }
     var rows = await relayRanked(item);
     if (id && rows && rows.length) {
-      if (Object.keys(relayRankCache).length > 200) relayRankCache = {};
+      if (Object.keys(relayRankCache).length > 200) relayLruTrim(relayRankCache, 150);
       relayRankCache[id] = {
         at: Date.now(), rows: rows,
         cover: relayLastCover, variants: relayLastVariants,
@@ -10755,7 +10969,7 @@ module.exports.activate = function (coda) {
 
   /**
    * 3.4.4：缓存里的地址还活着吗？
-   * 刚取到的（20 秒内）直接放行，别为每次重播多花一次往返；
+   * 刚取到的（60 秒内）直接放行，别为每次重播多花一次往返；
    * 过期的当场按播放器身份叩一下，叩不动就返回 false，让上层清缓存重取。
    */
   async function relayCachedAlive(entry) {
@@ -11030,8 +11244,10 @@ module.exports.activate = function (coda) {
     altDemote = '';   // 3.4.4：降级只管这一轮，别渗到别的歌
     if (ck) {
       if (relayCacheCount > 400 && !relayCache[ck]) {
-        relayCache = {};
-        relayCacheCount = 0;
+        relayLruTrim(relayCache, 300);
+        var live = 0;
+        for (var kc in relayCache) if (Object.prototype.hasOwnProperty.call(relayCache, kc)) live++;
+        relayCacheCount = live;
       }
       if (!relayCache[ck]) relayCacheCount++;
       relayCache[ck] = { at: Date.now(), urlAt: Date.now(), value: value };
