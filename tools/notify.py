@@ -493,7 +493,38 @@ def worth_sending(payload):
 
 # ---------------- 入口 ----------------
 
+def send_note():
+    """把一段现成文字推到私聊 —— 别的流水线（音源体检）复用这条通道。
+
+    没绑私聊 / 没配 token 就当成功跳过，不让调用方挂掉。
+    """
+    try:
+        if "--text-file" in sys.argv:
+            text = open(sys.argv[sys.argv.index("--text-file") + 1], encoding="utf-8").read()
+        else:
+            text = sys.argv[sys.argv.index("--text") + 1]
+    except (IndexError, OSError) as error:
+        print(f"[通知] 读不到要发的内容：{error}")
+        return 0
+    if not os.environ.get("TG_BOT_TOKEN", "").strip():
+        print("[通知] 未配置 TG_BOT_TOKEN，跳过")
+        return 0
+    try:
+        chat_id = target_chat_id()
+    except Exception as error:          # 没配 CF KV 时读绑定信息会抛，按「没绑」处理
+        print(f"[通知] 读取绑定会话失败（{error}），跳过")
+        return 0
+    if not chat_id:
+        print("[通知] 还没有绑定私聊会话，跳过")
+        return 0
+    send_text(chat_id, text)
+    print("[通知] 已推送到私聊")
+    return 0
+
+
 def main():
+    if "--text-file" in sys.argv or "--text" in sys.argv:
+        return send_note()
     force = "--force" in sys.argv
     if "--fail" in sys.argv:
         # 流水线挂掉时补一条：把已产生的进度一并带上，便于判断卡在哪

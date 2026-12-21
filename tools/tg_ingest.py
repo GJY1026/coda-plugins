@@ -42,6 +42,7 @@ if TOOLS_DIR not in sys.path:
 import cf_kv  # noqa: E402  状态存 Cloudflare KV，别写进公开仓库
 import notify  # noqa: E402  运行日志推送到私聊
 import source_sync  # noqa: E402  同目录的插件源索引同步器
+import audio_archive  # noqa: E402  群里的音源包（.js / 音源 zip）原样存档，给 AM 插件体检用
 
 URL_COOLDOWN = 600               # 同一条链接 10 分钟内不重复拉，过了就允许再核一遍
 MAX_BYTES = 8 * 1024 * 1024      # 8 MB：插件包通常几十 KB，超限基本是发错了
@@ -439,6 +440,9 @@ def process_documents(updates, state, approved=(), receipts=None):
             document = message.get("document")
             if document:
                 _take_document(document, state, local, allow_new, allow_ids, results, receipts, context)
+                # 音源本体（.js / 「音源更新」zip）不进插件目录，只归到 sources/audio/，
+                # 由 am-source-check.yml 跑体检后再决定要不要内置进 AM 插件
+                audio_archive.take(document, state, message, chat_id, download_file, results)
             # 同一条消息只处理一次（Worker 偶尔会重投），但同一个链接过一阵再发要再核一遍
             message_key = f"msg:{chat_id}:{message.get('message_id')}"
             if message_key in state["seen"]:
@@ -576,7 +580,8 @@ def selftest():
     assert extract_plugin_links({"text": "看这个 https://raw.githubusercontent.com/a/b/main/index.json",
                                 "entities": [{"type": "url", "offset": 3, "length": 47}]})[0][1] == "index"
     assert not extract_plugin_links({"text": "普通消息，没有链接"})
-    print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}，链接抽取正常")
+    audio_archive.selftest()  # 音源存档本身也自检一遍（纯离线）
+    print(f"[自检通过] 可识别 {len(local)} 个本地插件，样本 {sample_id} {version}，链接抽取正常，音源存档正常")
     return 0
 
 

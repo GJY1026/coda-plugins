@@ -1,0 +1,159 @@
+{
+ "at": "2026-12-21T07:43:29.933Z",
+ "base": "3.4.3",
+ "cands": [
+  {
+   "name": "aya `https://t.me/aya_app_tool`",
+   "version": "v1.0.2",
+   "state": "new",
+   "file": "aya音源v1.0.2（QQ无下载）.js"
+  },
+  {
+   "name": "lx-玉宁熙-Pro",
+   "version": "v1.2.5",
+   "state": "new",
+   "file": "lx-玉宁熙1.2.5.js"
+  },
+  {
+   "name": "新星澜音乐源",
+   "version": "0.0.14",
+   "state": "new",
+   "file": "stellarwave-v0.0.14.js"
+  },
+  {
+   "name": "星澜聚合音源 (StellarWave)",
+   "version": "v4.0.2",
+   "state": "new",
+   "file": "stellarwave-v4.0.2.js"
+  },
+  {
+   "name": "屿溪-终章（修复版）",
+   "version": "0.1.0",
+   "state": "new",
+   "file": "屿溪终章修复V1.js"
+  },
+  {
+   "name": "幻音音源",
+   "version": "v3",
+   "state": "new",
+   "file": "幻音音源 v3.js"
+  },
+  {
+   "name": "念心音源",
+   "version": "1.0.2",
+   "state": "new",
+   "file": "念心音源 v1.0.2.js"
+  },
+  {
+   "name": "溯音音源",
+   "version": "v1",
+   "state": "new",
+   "file": "溯音音源_v1.js"
+  },
+  {
+   "name": "轻量音源（四平台多源并行）",
+   "version": "2.1.0",
+   "state": "new",
+   "file": "轻量音源_多源并行（网易云和咪咕挂了）.js"
+  },
+  {
+   "name": "𝖧౿ᥣᥣ𝗈 Ԝ𝗈𝗋ᥣᑯ",
+   "version": "260925",
+   "state": "new",
+   "file": "HelloWorld音源(中秋快乐).js"
+  },
+  {
+   "name": "三音源融合",
+   "version": "9.9.9",
+   "state": "new",
+   "file": "三音源融合V9.9.9.js"
+  },
+  {
+   "name": "回避聚合 (HuiBi Aggregate)",
+   "version": "0.0.1",
+   "state": "new",
+   "file": "回避聚合V0.0.1.js"
+  },
+  {
+   "name": "墨澜聚合音源",
+   "version": "2.4.1",
+   "state": "new",
+   "file": "墨澜音乐源v2.4.1.js"
+  },
+  {
+   "name": "杰翔聚合音源",
+   "version": "2.3.0",
+   "state": "new",
+   "file": "杰翔聚合音源V2.3.0.js"
+  },
+  {
+   "name": "栖弦Dev1.1.2蛊",
+   "version": "橘子·最后更新·2026-11-19",
+   "state": "new",
+   "file": "栖弦Dev1.1.2蛊.js"
+  },
+  {
+   "name": "独家音源",
+   "version": "9",
+   "state": "new",
+   "file": "独家音源-v9.js"
+  },
+  {
+   "name": "👖裤佬SVIP音源(二改整合版)",
+   "version": "v3.1.0",
+   "state": "new",
+   "file": "裤佬SVIP音源(二改整合版) v3.1.0.js"
+  },
+  {
+   "name": "HYWmusic_公益版",
+   "version": "v1.3.2",
+   "state": "same",
+   "match": "HYW",
+   "file": "HYWmusic_公益版-lx_v1.3.2.js"
+  },
+  {
+   "name": "非常刀",
+   "version": "v5",
+   "state": "same",
+   "match": "非常刀",
+   "file": "非常刀 v5.js"
+  },
+  {
+   "name": "宇宙音源",
+   "version": "1.0.3",
+   "state": "same",
+   "match": "宇宙",
+   "file": "宇宙音源 v1.0.3.js"
+  },
+  {
+   "name": "安妮独家音源 v7 洛雪版（QQ 修复）",
+   "version": "7.0.1",
+   "state": "same",
+   "match": "安妮",
+   "file": "安妮独家音源 v7.01 洛雪兼容版.js"
+  },
+  {
+   "name": "拾光音源",
+   "version": "春·谷雨",
+   "state": "same",
+   "match": "拾光",
+   "file": "拾光音源 春·谷雨.js"
+  },
+  {
+   "name": "星尘音乐源",
+   "version": "1.1.0",
+   "state": "same",
+   "match": "星尘",
+   "file": "星尘音源 V1.1.0.js"
+  },
+  {
+   "name": "星海音乐源",
+   "version": "v3.2.23",
+   "state": "same",
+   "match": "星海",
+   "file": "星海音乐源 v3.2.23.js"
+  }
+ ],
+ "verdicts": [],
+ "results": {}
+}

@@ -5,3 +5,6 @@ state/
 # Python 缓存（Actions 里 import 会生成，不该触发提交）
 __pycache__/
 *.pyc
+
+# 体检的临时探针缓存（20 小时就过期，别进仓库）
+reports/bench-cache.json
