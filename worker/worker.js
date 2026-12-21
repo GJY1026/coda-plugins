@@ -668,6 +668,90 @@ const HEALTH_PATH = '/__health_9c4f2b7e';
 const MAIL_PATH = '/__mail_9c4f2b7e';
 
 /**
+ * 音频中转口：GET /__am_audio_7d3f?u=<base64url 上游地址>&e=<过期秒>&s=<签名>
+ *
+ * 为什么要有它：B 站音视频 CDN 对没有 Referer 的请求一律 403，而 Coda 宿主播放时
+ * 用的是它自己的网络栈，插件没法给播放地址附请求头。插件于是把地址交给这里，
+ * 由 Worker 带着 Referer 去取，再把字节（含 Range/206）原样吐回去。
+ *
+ * 边界：只认 B 站自家域名，签名对不上或过期一律拒，绝不成为公共代理。
+ */
+const AM_AUDIO_PATH = '/__am_audio_7d3f';
+const AM_AUDIO_KEY = 'ecc18f95e9845d7748999302am';
+const AM_AUDIO_HOSTS = /(?:^|\.)(?:bilivideo\.(?:com|cn|net)|akamaized\.net|hdslb\.com|bilibili\.com)$/i;
+const AM_AUDIO_FORWARD = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified'];
+const AM_AUDIO_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) '
+  + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+
+function amHex(buffer) {
+  return Array.from(new Uint8Array(buffer)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function amSign(text) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(AM_AUDIO_KEY),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
+  return amHex(mac).slice(0, 24);
+}
+
+function amTarget(encoded) {
+  const text = String(encoded || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = text + '='.repeat((4 - (text.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+async function amAudioResponse(request, url) {
+  const deny = (status, body) => new Response(body, {
+    status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+  const u = url.searchParams.get('u') || '';
+  const e = url.searchParams.get('e') || '';
+  const s = url.searchParams.get('s') || '';
+  if (!u || !e || !s) return deny(400, 'bad request');
+  const exp = Number(e);
+  // 过期后再留 4 小时余量：播放中途跨过过期点也不会断
+  if (!Number.isFinite(exp) || exp * 1000 + 4 * 3600 * 1000 < Date.now()) return deny(410, 'link expired');
+  if (await amSign(`${u}.${e}`) !== s) return deny(403, 'bad signature');
+
+  let target;
+  try { target = new URL(amTarget(u)); } catch { return deny(400, 'bad target'); }
+  if (target.protocol !== 'https:' || !AM_AUDIO_HOSTS.test(target.hostname)) return deny(403, 'host not allowed');
+
+  const headers = new Headers();
+  headers.set('Referer', 'https://www.bilibili.com/');
+  headers.set('Origin', 'https://www.bilibili.com');
+  headers.set('User-Agent', AM_AUDIO_UA);
+  headers.set('Accept', '*/*');
+  headers.set('Accept-Encoding', 'identity');
+  const range = request.headers.get('range');
+  if (range) headers.set('Range', range);
+
+  let upstream;
+  try {
+    upstream = await fetch(target.toString(), {
+      method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'follow',
+    });
+  } catch (error) {
+    return deny(502, 'upstream failed');
+  }
+
+  const out = new Headers();
+  for (const name of AM_AUDIO_FORWARD) {
+    const value = upstream.headers.get(name);
+    if (value) out.set(name, value);
+  }
+  if (!out.has('accept-ranges')) out.set('accept-ranges', 'bytes');
+  out.set('Access-Control-Allow-Origin', '*');
+  out.set('Cache-Control', 'public, max-age=300');
+  return new Response(request.method === 'HEAD' ? null : upstream.body, {
+    status: upstream.status, headers: out,
+  });
+}
+
+/**
  * 出错必须说出来。
  * 以前所有异常都只 console.error，线上没人看日志 —— 表现就是「机器人不回我了」，
  * 而且完全查不出原因（这次就吃过一次：部署脚本把 TG_BOT_TOKEN 写成了空值）。
@@ -767,6 +851,15 @@ async function indexMirrorResponse(env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // 音频中转：B 站直链没 Referer 就 403，宿主又带不了请求头，只能从这里过一手
+    if (url.pathname === AM_AUDIO_PATH) {
+      try {
+        return await amAudioResponse(request, url);
+      } catch (error) {
+        return new Response('relay failed', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+      }
+    }
 
     // 收录回执邮件口：动作在 Actions 那边跑，密钥只有一个机器人 token，这里对一下再用 Resend 代发
     if (url.pathname === MAIL_PATH && request.method === 'POST') {
