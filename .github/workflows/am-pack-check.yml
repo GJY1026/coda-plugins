@@ -1,0 +1,63 @@
+name: am-pack-check
+
+# AM 插件的「源码 ↔ 成品包 ↔ 清单」三处对不上就红，防止手改漏一处：
+#   改了 src 忘了重新打包、包里版本比 updates 落后、sha256 没同步、版本号写成 3.4.10 这种。
+on:
+  push:
+    paths:
+      - "src/applemusic/**"
+      - "plugins/applemusic.codaplugin"
+      - "updates/applemusic.json"
+      - "index.json"
+      - "tools/am_pack.py"
+      - "tools/am_check.js"
+  pull_request:
+    paths:
+      - "src/applemusic/**"
+      - "plugins/applemusic.codaplugin"
+      - "updates/applemusic.json"
+      - "index.json"
+      - "tools/am_pack.py"
+      - "tools/am_check.js"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 源码自检（版本/七档/语法/init/链路/关键能力）
+        run: node tools/am_check.js
+
+      - name: 成品包自检
+        run: node tools/am_check.js --pkg
+
+      - name: 源码与成品包、updates、index.json 一致性
+        run: python3 tools/am_pack.py --verify
+
+      - name: 打包可复现（同样的源码连打两次必须一致）
+        run: |
+          a=$(python3 tools/am_pack.py --dry-run | grep -o 'sha256 [0-9a-f]*' | awk '{print $2}')
+          b=$(python3 tools/am_pack.py --dry-run | grep -o 'sha256 [0-9a-f]*' | awk '{print $2}')
+          echo "第一次 $a"
+          echo "第二次 $b"
+          if [ "$a" != "$b" ]; then
+            echo "同一个工作区连打两次都不一样，打包过程不确定"
+            exit 1
+          fi
+          echo "可复现 ✓"
+          shipped=$(shasum -a 256 plugins/applemusic.codaplugin | cut -d' ' -f1)
+          if [ "$shipped" != "$a" ]; then
+            echo "::notice::仓库里这个包是 3.4.3 之前手工打的，跟现在的打包器不同字节（内容一致，上面的 --verify 已核对）。从下一个版本起会一致。"
+          fi
