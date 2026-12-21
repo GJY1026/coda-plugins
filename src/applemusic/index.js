@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '3.4.5';
+var PLUGIN_VERSION = '3.7.5';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -315,7 +315,9 @@ module.exports.activate = function (coda) {
   /** 收藏后 Apple 的「喜爱歌曲」几秒内就收录：2026-12 实测（真实账号 + amp-api）
    *  写评分 0.5 秒返回、2.0 秒可读、2.8 秒进列表；取消后 2.3 秒评分消失、3.3 秒移出列表。
    *  宽限期只留网络抖动的余量，留太久反而会把「官方 App 刚取消」的星一起压着不灭。 */
-  var PENDING_GRACE = 10 * 1000;
+  // 3.7.1：10 秒 → 60 秒。跨区收藏（内容区港区 / 账号国区）落进「喜爱歌曲」会慢一拍，
+  // 10 秒就删掉补偿条会让星在十几秒后自己灭，用户看到的就是「加入收藏失败」。
+  var PENDING_GRACE = 60 * 1000;
   var pendingLiked = null;
   function pendingMap() {
     if (pendingLiked) return pendingLiked;
@@ -362,6 +364,65 @@ module.exports.activate = function (coda) {
     if (hit) pendingSave();
   }
 
+  /** 3.7.2：本机收藏标记。
+   *  内容是别区版权、账号区服目录里查不到这只录音时（真机：账号国区 + 内容区港区，部分曲目
+   *  只在港区上架），/v1/me/favorites 必然 404，写评分也只落在别区——服务端过一会儿就会把它
+   *  从账号的「喜爱歌曲」里移出，插件一补写、服务端一移出，星就一直闪，用户看到的就是
+   *  「加入收藏失败」。这种曲目只能本机保存：补偿表标记 local 后不过期，星稳定亮着，
+   *  也不再反复补写。 */
+  function pendingMarkLocal(cat) {
+    cat = String(cat || '');
+    if (!/^\d+$/.test(cat)) return false;
+    var m = pendingMap();
+    var hit = false;
+    for (var k in m) {
+      if (!m.hasOwnProperty(k) || !m[k]) continue;
+      if (String(m[k].cat || '') === cat || k === cat) { m[k].local = 1; hit = true; }
+    }
+    if (hit) pendingSave();
+    return hit;
+  }
+  function pendingIsLocal(cat) {
+    cat = String(cat || '');
+    if (!cat) return false;
+    var m = pendingMap();
+    for (var k in m) {
+      if (!m.hasOwnProperty(k) || !m[k]) continue;
+      if (m[k].local && (String(m[k].cat || '') === cat || k === cat)) return true;
+    }
+    return false;
+  }
+  function pendingLocalClear(cat) {    cat = String(cat || '');
+    var m = pendingMap(), hit = false;
+    for (var k in m) {
+      if (!m.hasOwnProperty(k) || !m[k]) continue;
+      if (m[k].local && (String(m[k].cat || '') === cat || k === cat)) { delete m[k]; hit = true; }
+    }
+    if (hit) pendingSave();
+    return hit;
+  }
+
+  /** 3.7.4：本机收藏的条数（补偿表里标了 local 的记录）。服务端的曲目数里永远不含它们，
+   *  资料库歌单卡和歌单页页头要显示「服务端 + 本机」的总数时就用这个补。 */
+  function pendingLocalCount() {
+    var m = pendingMap(), n = 0;
+    for (var k in m) {
+      if (!m.hasOwnProperty(k) || !m[k]) continue;
+      if (m[k].local) n++;
+    }
+    return n;
+  }
+
+  /** 3.7.5：本机收藏曲目的可见标记。宿主列表每行的灰色副标题是「艺人 - 专辑」，
+   *  把标记挂在专辑尾巴上，用户一眼就能分出「这条是我本机收的、Apple 账号里其实没有」，
+   *  不会再去苹果原版 App 里找它。只改展示用副本，不动本地库里的原值（指纹/去重要用原专辑名）。 */
+  var LOCAL_ONLY_MARK = '本机收藏';
+  function markLocalOnlyAlbum(album) {
+    var a = String(album || '');
+    if (a.indexOf('· ' + LOCAL_ONLY_MARK) >= 0) return a;
+    return a ? (a + ' · ' + LOCAL_ONLY_MARK) : LOCAL_ONLY_MARK;
+  }
+
   function pendingFill(list) {
     var m = pendingMap(), now = Date.now(), out = list.slice(), i, k;
     var have = {}, cat = {};
@@ -380,15 +441,18 @@ module.exports.activate = function (coda) {
       //  · Apple 列表里已经有了 → 记录没用，删掉；
       //  · Apple 列表里始终没有、又过了宽限期（说明这次收藏根本没落地，或被别处取消了）
       //    → 也不再补，删掉。否则星会一直亮着，而歌单页早就没了这首歌。
-      if (present || age > PENDING_GRACE) { delete m[k]; dropped = true; continue; }
-      if (age > PENDING_TTL) { delete m[k]; dropped = true; continue; }
+      if (present) { delete m[k]; dropped = true; continue; }
+      // 3.7.2：本机收藏（账号区目录里根本没有这首歌）永远等不到 Apple 收录，
+      // 过期删记录只会把用户的星摘掉，所以这类记录不过期。
+      if (!p.local && age > PENDING_GRACE) { delete m[k]; dropped = true; continue; }
+      if (!p.local && age > PENDING_TTL) { delete m[k]; dropped = true; continue; }
       var ids = [];
       // 只有「目录 id」这条能对上播放页那颗星；p.id 本身是宿主算出的哈希，再当 handle 用会跑偏。
       if (p.cat) { if (!have[p.cat] && !cat[p.cat]) ids.push(p.cat); }
       else if (p.id && !have[p.id]) ids.push(p.id);
       for (i = 0; i < ids.length; i++) {
         var o = {
-          id: String(ids[i]), title: p.t || '', album: p.al || '',
+          id: String(ids[i]), title: p.t || '', album: p.local ? markLocalOnlyAlbum(p.al) : (p.al || ''),
           durationMs: p.d || 0, artists: Array.isArray(p.ar) ? p.ar : [],
           data: { catalogId: p.cat || '' },
         };
@@ -402,6 +466,38 @@ module.exports.activate = function (coda) {
     if (dropped) pendingSave();
     out._pendingAdded = added;
     return out;
+  }
+
+  /** 3.7.3：把「本机收藏」的那几条并进任意歌曲列表（不删补偿记录）。
+   *  与 pendingFill 的差别：pendingFill 会顺手清过期/已收录的记录，适合「这份列表就是收藏集合」
+   *  的场景；歌单详情里的曲目列表是服务端给的固定结果，本机收藏永远等不到它收录，
+   *  所以这里只做只读合并，并把这几条标成已喜欢，让列表里的星也是亮的。 */
+  function appendLocalOnlyRows(list) {
+    var out = (list || []).slice(), have = {}, added = 0, i, k;
+    for (i = 0; i < out.length; i++) {
+      have[String(out[i].id)] = 1;
+      if (out[i].data && out[i].data.catalogId) have[String(out[i].data.catalogId)] = 1;
+    }
+    var m = pendingMap();
+    for (k in m) {
+      if (!m.hasOwnProperty(k)) continue;
+      var p = m[k];
+      if (!p || !p.local) continue;
+      var key = String(p.cat || p.id || '');
+      if (!key || have[key] || have[k]) continue;
+      var o = {
+        id: key, title: p.t || '', album: markLocalOnlyAlbum(p.al),
+        durationMs: p.d || 0, artists: Array.isArray(p.ar) ? p.ar : [],
+        data: { catalogId: p.cat || '' },
+      };
+      if (p.is) o.isrc = p.is;
+      if (p.c) o.coverUrl = p.c;
+      o.isLiked = true; o.liked = true; o.favorite = true; o.isFavorite = true;
+      out.push(o);
+      have[key] = 1;
+      added++;
+    }
+    return { rows: out, added: added };
   }
 
   /** coda.storage 到底能不能用，一次说清（只在第一次刷新时打一行）。 */
@@ -536,6 +632,9 @@ module.exports.activate = function (coda) {
       var p = m[k];
       if (!p || !p.cat) { delete m[k]; changed = true; continue; }
       if (present[p.cat]) continue;
+      // 3.7.2：本机收藏的曲目（账号区没有这只录音）补也补不进去，
+      // 反复 PUT 只会在服务端「加一下、踢一下」之间来回闪，直接不再补。
+      if (pendingIsLocal(p.cat)) { delete m[k]; changed = true; continue; }
       if (now - (p.at || 0) > WATCH_TTL || (p.tries || 0) >= WATCH_TRIES) { delete m[k]; changed = true; continue; }
       // 刚点完的头 2 分半，列表本来就可能还没收录，交给补偿表，不算「掉了」
       if (!p.seen && (now - (p.at || 0)) < WATCH_SETTLE) continue;
@@ -561,6 +660,17 @@ module.exports.activate = function (coda) {
         ratingCache[p.cat] = { v: 1, at: Date.now() };
         // 补写后重新武装补偿表，让星在 Apple 重新收录之前保持点亮
         pendingRemember(p.id, p.cat, { title: p.t, album: p.al, artists: p.ar, durationMs: p.d, coverUrl: p.c });
+        // 3.7.2：补写这一发也未必留得住（账号区目录里没有这只录音时，服务端过会儿还会移出）。
+        // 既然用户点过喜欢、评分也还在，就把这条升级成「本机收藏」：星不再被列表刷新摘掉，
+        // 下次刷新也不会再来补写第二遍。
+        try { pendingMarkLocal(p.cat); } catch (eLM) { }
+        try {
+          localSongSet({
+            id: p.id, isrc: p.is, title: p.t, album: p.al,
+            artists: p.ar, durationMs: p.d, coverUrl: p.c,
+            data: { catalogId: p.cat },
+          }, true, { keepForever: true });
+        } catch (eLSW) { }
         fixed++;
         coda.log.warn('AM 收藏：' + (st === true
           ? 'Apple 把 ' + p.cat + ' 从喜爱歌曲掉了（评分仍在），已补回'
@@ -1371,6 +1481,10 @@ module.exports.activate = function (coda) {
         return;
       } catch (e) {
         var st = Number((e && (e.status || String(e.message || '').replace(/\D/g, ''))) || 0);
+        // 3.7.1：内容区与账号区不一致时（内容区港区 / 账号国区），拿别区目录 id 写
+        // /v1/me/favorites 必然回 404——这个接口只认账号区服的 id。补写本来就是「尽力而为」，
+        // tolerant 调用方不要把它当失败往上抛，也别每次点星刷一条警告。
+        if (on && st === 404 && info && info.tolerant) { info.missing = true; return; }
         // 502 这类是 Apple 网关自己在抖（实测偶发过一次），而「加入收藏 / 取消收藏」重复
         // 执行没有副作用，隔 400ms 再试一次；4xx 说明真的不允许，不重试。
         // 本来就没收藏过，DELETE 回 404 属于正常结果（有账号是只写评分不写收藏的）
@@ -1479,7 +1593,15 @@ module.exports.activate = function (coda) {
     } catch (e) { libId = ''; }
     var single = !countMode && !on && !!libId && !!plId;
     var probes = 0;
+    var ratingProbes = 0;
     while (Date.now() - t0 < budget) {
+      // 3.7.1：先直查评分——它才是这颗星的权威状态，也不受「喜爱歌曲」歌单同步延迟影响。
+      // 跨区曲目（内容区港区 / 账号国区）收藏时歌单 total 经常不动，只看歌单会把成功判成失败。
+      if (ratingProbes < 2) {
+        ratingProbes++;
+        var rated = await ratingNow(cat).catch(function () { return null; });
+        if (rated === !!on) return Date.now() - t0;
+      }
       if (!plId) {
         var info = await favoritePlaylist(false).catch(function () { return null; });
         plId = (info && info.id) || '';
@@ -1556,18 +1678,32 @@ module.exports.activate = function (coda) {
         coda.log.info('AM 收藏：确认期间状态又变了，放弃这轮补写 ' + cat);
         return null;
       }
-      coda.log.warn('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + (t === null
-        ? ' · ' + Math.round((budget || 1600) / 100) / 10 + ' 秒内没回读到，下次刷新会按服务器状态回退'
-        : ' · ' + t + 'ms 后已确认'));
-      if (t !== null) return t;
-      favoritesWrite(cat, liked).then(function () {
+      if (t !== null) {
+        coda.log.info('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · ' + t + 'ms 后已确认');
+        return t;
+      }
+      // 3.7.1：歌单没动不等于没收藏成功。跨区曲目（内容区港区 / 账号国区）收藏时，
+      // 评分已经落地、但「喜爱歌曲」歌单的 total 常常不跟着动；以前这里一律判失败，
+      // 还会顺手补写一发 favorites（必 404），最后连星标都被当成「没落地」回退掉。
+      // 现在先直查一次评分，评分对了就收工。
+      return ratingNow(cat).catch(function () { return null; }).then(function (ratedNow) {
         if (stale()) return null;
-        return favoriteConfirmed(cat, liked, 1200);
-      }).then(function (t2) {
-        if (stale() || t2 === null) return;
-        coda.log.warn('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · 补写 favorites 后 ' + t2 + 'ms 确认');
-      }).catch(function () { });
-      return null;
+        if (ratedNow === !!liked) {
+          coda.log.info('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat +
+            ' · 评分已确认（「喜爱歌曲」歌单还没跟上，星标保持不动）');
+          return 0;
+        }
+        coda.log.warn('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · ' +
+          Math.round((budget || 1600) / 100) / 10 + ' 秒内没回读到，先保住本地星标，等集合刷新对齐');
+        favoritesWrite(cat, liked, { tolerant: true }).then(function () {
+          if (stale()) return null;
+          return favoriteConfirmed(cat, liked, 1200);
+        }).then(function (t2) {
+          if (stale() || t2 === null) return;
+          coda.log.info('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · 补写 favorites 后 ' + t2 + 'ms 确认');
+        }).catch(function () { });
+        return null;
+      });
     }).catch(function () { return null; }).then(function (v) {
       favConfirming = Math.max(0, favConfirming - 1);
       return v;
@@ -6309,7 +6445,7 @@ module.exports.activate = function (coda) {
     return n;
   }
   var LOCAL_SONG_CAP = 3000;   // coda.storage 一共 4 MB，留足余量
-  function localSongSet(s, on) {
+  function localSongSet(s, on, opts) {
     var d = localLibData();
     var k = localSongKeyOf(s);
     if (!k) return false;
@@ -6318,7 +6454,10 @@ module.exports.activate = function (coda) {
       localDropDup(d, s, k);
       // 1.9.1：刚点完的喜欢给一段保护期，别下一轮列表刷新就当成「原版已取消」删掉
       var ent = localEntryOf(s);
-      d.sg[k] = { s: localSongTrim(s), at: Date.now(), hold: Date.now(), i: ent.i, f: ent.f, dur: ent.dur };
+      // 3.7.2：本机收藏的曲目（账号区没有这只录音）没有「等云端收录」这回事，
+      // 保护期给足，否则 10 分钟一到就被镜像剪枝，星又灭了。
+      var holdAt = (opts && opts.keepForever) ? (Date.now() + 3650 * 24 * 3600 * 1000) : Date.now();
+      d.sg[k] = { s: localSongTrim(s), at: Date.now(), hold: holdAt, i: ent.i, f: ent.f, dur: ent.dur, lo: (opts && opts.keepForever) ? 1 : undefined };
       var keys = Object.keys(d.sg);
       if (keys.length > LOCAL_SONG_CAP) {
         keys.sort(function (a, b) { return (d.sg[a].at || 0) - (d.sg[b].at || 0); });
@@ -6391,6 +6530,8 @@ module.exports.activate = function (coda) {
       if (e.i && seenIsrc[e.i]) continue;
       seenId[one.id] = 1;
       if (e.i) seenIsrc[e.i] = 1;
+      // 3.7.5：本机收藏的那几条在列表里标出来
+      if (e.lo) one.album = markLocalOnlyAlbum(one.album);
       one.isLiked = true; one.liked = true; one.favorite = true; one.isFavorite = true;
       out.push(one);
       ats[one.id] = e.at || 0;
@@ -7182,6 +7323,29 @@ module.exports.activate = function (coda) {
     } catch (e) {
       return { status: 0, ok: false, json: null, text: '', location: '', error: e };
     }
+    // 3.4.9：音频整轨要按字节拿（B站音轨要本地重封装成 ADTS），这条路不能走 text()
+    if (o.binary) {
+      var bin = new Uint8Array(0);
+      try {
+        var got = await resp.bytes();
+        if (got) bin = (got instanceof Uint8Array) ? got : new Uint8Array(got);
+      } catch (eB1) {
+        try {
+          var ab = await resp.arrayBuffer();
+          if (ab) bin = new Uint8Array(ab);
+        } catch (eB2) { }
+      }
+      return {
+        status: (resp && resp.status) || 0,
+        ok: !!(resp && resp.ok),
+        json: null,
+        text: '',
+        bytes: bin,
+        location: relayHeader(resp, 'location'),
+        length: relayHeader(resp, 'content-length'),
+        range: relayHeader(resp, 'content-range'),
+      };
+    }
     var text = '';
     try { text = (await resp.text()) || ''; } catch (e) {}
     var json = null;
@@ -7193,6 +7357,9 @@ module.exports.activate = function (coda) {
       text: text,
       location: relayHeader(resp, 'location'),
       length: relayHeader(resp, 'content-length'),
+      // 3.4.7：分段请求要拿"整条多长"（content-range: bytes 0-1023/6713375），
+      // 光有 content-length 只是这一段的 1024，反算不出码率。
+      range: relayHeader(resp, 'content-range'),
     };
   }
 
@@ -7742,13 +7909,18 @@ module.exports.activate = function (coda) {
       // 歌名完全相同 + 版本一致 + 不是翻唱/伴奏/片段 + 时长在 1~15 分钟，给低分，
       // 并标成「模糊·近似」，让人一眼看出不是原唱那条录音。模糊关着就照旧不猜。
       if (!(want.ms > 0 && cand.ms > 0)) {
-        if (!relayFuzzyOn()) return -1;
+        // 3.4.6：AM 侧署名和时长**两样都没有**时，旧规则要求先手动开「模糊」，
+        // 否则整首直接候选 0（真机里就是「这歌 AM 插件放不了」）。现在留一档
+        // 默认就走的近似：歌名完全相同 + 版本一致 + 不是翻唱/伴奏/片段 +
+        // 时长在 1~15 分钟，给 140 分，排在所有正常候选之后，并在播放条标「模糊」。
+        // 凭证为零时「放一条同名的整曲」比「什么都不放」有用；有署名的候选一律
+        // 走不到这一支（署名对不上在前面就被拒了）。
         if (!(cand.ms > 60000 && cand.ms <= 900000)) return -1;
         if (relayVersionTag(want.title) !== relayVersionTag(cand.title)) return -1;
         if (relayCoverMark(cand.title)) return -1;
         cand.coverOnly = true;
         cand.coverFuzzy = true;
-        return 150;
+        return relayFuzzyOn() ? 150 : 140;
       }
       if (Math.abs(want.ms - cand.ms) > 2500) return -1;
       if (relayVersionTag(want.title) !== relayVersionTag(cand.title)) return -1;
@@ -8921,6 +9093,11 @@ module.exports.activate = function (coda) {
   }
 
   var relayLastClose = '';
+  // 3.4.6：候选 0 时先说清「我们要找的是什么」，再列「同名但被拒」的候选——
+  // 只写「近似被拒 xxx」分不清是搜不到，还是搜到了别人的版本。
+  var relayLastWantNote = '';
+  var relayExactMiss = 0;
+  var relayExactList = '';
   // 这条曲目拿到的跨区/多语言标题（只留前几个，写进 relay 用时那行，方便排查）
   var relayLastVariants = '';   // 上一次匹配里「标题沾边但被拒」的候选，失败时写进日志
   // 跨区标题为空时的原因（id/ISRC + 各区状态码），借 warn 行带出去
@@ -8935,7 +9112,7 @@ module.exports.activate = function (coda) {
 
   function relayProviderName(p) {
     return p === 'netease' ? '网易云' : p === 'kuwo' ? '酷我' : p === 'qq' ? 'QQ 音乐'
-      : p === 'kg' ? '酷狗' : '咪咕';
+      : p === 'kg' ? '酷狗' : p === 'bili' ? '哔哩哔哩' : '咪咕';
   }
 
   /** 「有候选但拿不到播放地址」的按源计数，用来把失败原因说清楚 */
@@ -9106,6 +9283,16 @@ module.exports.activate = function (coda) {
           pool[p].lenient = true;
           ranked.push({ cand: pool[p], score: ls });
         } else {
+          // 3.4.6：标题“完全一样”和“只是沾边”分开记。绝大多数「候选 0」其实是
+          // 同名不同人（别人的版本），日志里必须把这条差别摆出来，否则看不出断在哪。
+          if (relayKeyHit(want.keys, relayKeys(pool[p].title)) === 'exact') {
+            relayExactMiss++;
+            if (relayExactList.split(' ｜ ').length <= 4) {
+              var dEx = (want.ms > 0 && pool[p].ms > 0) ? (Math.abs(want.ms - pool[p].ms) / 1000).toFixed(0) + 's差' : '时长未知';
+              relayExactList = (relayExactList ? relayExactList + ' ｜ ' : '') + pool[p].provider + ':' +
+                ((pool[p].artists || []).join('+') || '无署名') + '/' + Math.round((pool[p].ms || 0) / 1000) + 's(' + dEx + ')';
+            }
+          }
           var pk = relayTitleKey(pool[p].title);
           var nearTitle = !!(pk && want.key && (pk.indexOf(want.key) >= 0 || want.key.indexOf(pk) >= 0));
           if (nearTitle) {
@@ -9181,6 +9368,10 @@ module.exports.activate = function (coda) {
     var budget = budgetMs || RELAY_SEARCH_BUDGET_MS;
     var want = relayWant(item);
     if (!want) return [];
+    relayLastWantNote = 'AM 侧 ' + ((want.artists || []).join('+') || '无署名')
+      + ' / ' + (want.ms > 0 ? Math.round(want.ms / 1000) + 's' : '无时长');
+    relayExactMiss = 0;
+    relayExactList = '';
     var primary = '';
     var ars = (item && item.artists) || [];
     for (var i = 0; i < ars.length; i++) {
@@ -10310,6 +10501,78 @@ module.exports.activate = function (coda) {
     };
   }
 
+  // ---- 网易云直连（3.7.0 第八个内置源）------------------------------------
+  // 实测（2026-12）：music.163.com 的 cloudsearch/pc 认歌 + enhance/player/url?br=320000
+  // 直接回 320k mp3 直链（m10/m701/m801.music.126.net），宿主播放器 UA 裸探 206、
+  // 不用 Referer、不用 Cookie、不用中转、不用登录。版权受限的曲目不带 url 或带
+  // freeTrialInfo（30 秒试听），这两种一律判成「没源」，交给别的源，绝不当原版放。
+  var WY_HEADERS = { 'User-Agent': RELAY_UA_WEB, 'Referer': 'https://music.163.com/' };
+
+  async function wyUrlOf(id, br, deadline) {
+    var left = Math.max(700, Math.min(2600, deadline - Date.now()));
+    var r = await relayFetch('https://music.163.com/api/song/enhance/player/url?ids=[' +
+      encodeURIComponent(String(id)) + ']&br=' + br, { timeout: left, headers: WY_HEADERS });
+    var rows = (r.json && r.json.data) || [];
+    var d = rows[0] || {};
+    if (!d.url) return null;
+    if (d.freeTrialInfo) return null;
+    var gotBr = Number(d.br || 0) || br;
+    if (gotBr < 96000) return null;
+    var size = Number(d.size || 0), ms = Number(d.time || d.duration || 0);
+    if (size && ms && gotBr && ms > 30000) {
+      var full = ms / 1000 * gotBr / 8;
+      if (full && size < full * 0.7) return null;   // 体积只有三成，是试听段
+    }
+    return { url: String(d.url), br: gotBr, size: size };
+  }
+
+  /** 认歌 + 取流一把做完；拿不到回 null（不抛） */
+  async function wyResolve(want, deadline, quality) {
+    if (!want || !want.title) return null;
+    var wq = qualityWant(quality);
+    var br = wq === '128k' ? 128000 : 320000;
+    var arts = want.artists || [];
+    var queries = [want.title + (arts[0] ? (' ' + arts[0]) : '')];
+    if (arts.length) queries.push(want.title);
+    var picks = [];
+    for (var i = 0; i < queries.length; i++) {
+      if (deadline - Date.now() < 700) break;
+      var rows = [];
+      try { rows = await yxSearchNetease(queries[i], Math.min(1800, Math.max(700, deadline - Date.now()))); }
+      catch (eS) { rows = []; }
+      picks = yxRank([rows], want);
+      if (picks.length) break;
+    }
+    if (!picks.length) return null;
+    for (var p = 0; p < picks.length && p < 2; p++) {
+      if (deadline - Date.now() < 600) break;
+      var got = null;
+      try { got = await wyUrlOf(picks[p].id, br, deadline); } catch (eU) { got = null; }
+      if (got) {
+        return {
+          url: got.url, cand: picks[p], channel: 'wy',
+          quality: got.br >= 300000 ? 'exhigh' : 'standard',
+          format: 'mp3', bitrate: got.br,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** 包成和别家通道一样的形状，好直接进抢答队列 */
+  function wyWrap(h) {
+    return {
+      cand: {
+        provider: 'netease', id: h.cand.id, title: h.cand.title,
+        artists: h.cand.artists || [], ms: h.cand.ms || 0,
+        lenient: false, coverOnly: false,
+      },
+      stream: { url: h.url, quality: h.quality, format: h.format, bitrate: h.bitrate },
+      viaAlt: '直连',
+      wy: true,
+    };
+  }
+
   // ---- 映匣兜底开关（2.9.9）---------------------------------------------
   // 默认关：不写「开兜底」就完全不碰远端配置，行为和 2.9.8 一模一样。
   var RELAY_YX_BUDGET_MS = 2600;   // 兜底自己的预算，不占内置源那 4 秒
@@ -10696,12 +10959,21 @@ module.exports.activate = function (coda) {
     try {
       lxP = relayAltPass(originals, tStream + RELAY_STREAM_BUDGET_MS + 2600, quality);
     } catch (eLxP) { lxP = null; }
+    // 3.7.0：网易云直连也上同一条赛道——它给的是 320k 直链、不用中转，比七个 lx 源更快落到 320k
+    var wyP = null;
+    try {
+      wyP = wyResolve({ title: title, artists: yxNames, ms: want.ms },
+        Math.max(tStream + RELAY_STREAM_BUDGET_MS, Date.now() + 2400), quality)
+        .then(function (h) { return h ? wyWrap(h) : null; })
+        .catch(function () { return null; });
+    } catch (eWy0) { wyP = null; }
     var hits = null;
-    if (lxP || yxP) {
+    if (lxP || yxP || wyP) {
       // 2.8.0：自家地址和内置源并行，但按音质定案（128k 不抢无损）；3.2.0 起映匣也在这条赛道上
       var racers = [ownP];
       if (lxP) racers.push(lxP);
       if (yxP) racers.push(yxP);
+      if (wyP) racers.push(wyP);
       hits = await raceSources(racers, 1100);
     } else {
       hits = await ownP;
@@ -10730,6 +11002,13 @@ module.exports.activate = function (coda) {
         var yxLate = await yxP;
         if (yxLate) { hits = yxLate; coda.log.info('取流: 《' + title + '》最后由备用通道给出地址'); }
       } catch (eYF) { }
+    }
+    // 3.7.0：网易云那一枪也是上面打出去的，这里只收剩下的结果
+    if (!hits && wyP) {
+      try {
+        var wyLate = await wyP;
+        if (wyLate) { hits = wyLate; coda.log.info('取流: 《' + title + '》最后由网易云直连给出地址'); }
+      } catch (eWyF) { }
     }
     var streamMs = Date.now() - tStream;
     if (hits && hits.stream && hits.stream.url) {
@@ -10783,7 +11062,19 @@ module.exports.activate = function (coda) {
           relayPickedCount = 0;
         }
         if (!relayPicked[id]) relayPickedCount++;
-        relayPicked[id] = cand;
+        var pickedForLyric = cand;
+        if (cand.provider === 'bili') {
+          // 3.4.7：B站 投稿没有"歌手"字段，标题还带【Hi-Res】/UP 主名/歌词集。
+          // 词要按 AM 这条曲目自己的标题+艺人+时长去配，否则拿投稿标题搜回来的
+          // 是别人的词（甚至另一首歌的）。
+          var amNames0 = [], arsB = (item && item.artists) || [];
+          for (var aB = 0; aB < arsB.length; aB++) {
+            if (arsB[aB] && arsB[aB].name) amNames0.push(String(arsB[aB].name));
+            else if (typeof arsB[aB] === 'string') amNames0.push(arsB[aB]);
+          }
+          pickedForLyric = { provider: 'bili', id: '', title: want.title, artists: amNames0, ms: want.ms, coverOnly: false };
+        }
+        relayPicked[id] = pickedForLyric;
       }
     } else if (ranked.length) {
       // 一个都没拿到地址：按源记一笔，日志里说明白是哪几家没给
@@ -10798,8 +11089,12 @@ module.exports.activate = function (coda) {
       // 2.4.25：再带上「各源到底搜到几条」和「通道各给了什么理由」，一眼看出断在哪一环。
       var zeroNote = '';
       if (!ranked.length) {
-        if (relayLastClose) zeroNote = ' · 近似被拒 ' + relayLastClose;
-        else if (relayLastCover) zeroNote = ' · 只有 ' + relayLastCover;
+        // 3.4.6：先把「我们要找的原唱长什么样」写出来（署名/时长），再列同名候选。
+        // 真机上「候选 0」十次有九次是搜到一堆别人的同名版本，以前日志里看不出来。
+        if (relayLastWantNote) zeroNote = ' · ' + relayLastWantNote;
+        if (relayExactMiss) zeroNote += ' · 同名但被拒 ' + relayExactMiss + ' 条（' + relayExactList + '）';
+        else if (relayLastClose) zeroNote += ' · 近似被拒 ' + relayLastClose;
+        else if (relayLastCover) zeroNote += ' · 只有 ' + relayLastCover;
         zeroNote += ' · 各源 ' + relayPoolNote();
       } else if (!value) {
         zeroNote = ' · 通道 ' + relayAltNote();
@@ -11019,6 +11314,17 @@ module.exports.activate = function (coda) {
     try { return decodeURIComponent(s); } catch (e) { return ''; }
   }
 
+  /**
+   * 词库第一行常是「歌名 - 歌手」这类标题，不是歌词（酷狗 KRC 六首实测全都有）。
+   * 只掐开头 1.2 秒内、带横杠、40 字以内的那一行，正常歌词不会长这样。
+   */
+  function lyricTitleLine(startMs, plain) {
+    if (startMs > 1200) return false;
+    var s = String(plain || '').trim();
+    if (!s || s.length > 40) return false;
+    return /[-\u2013\u2014]/.test(s);
+  }
+
   /** KRC 文本 → 插件自己的 { lrc, yrc }：行首 `[start,dur]`，词级 `<偏移,dur,0>字` */
   function krcLyric(text) {
     var rows = String(text || '').split('\n'), lrc = [], yrc = [], hit = 0;
@@ -11041,6 +11347,7 @@ module.exports.activate = function (coda) {
         if (mm[3].replace(/\s/g, '')) any = true;
       }
       if (!any) continue;                       // 只有标记没有字 = 间奏
+      if (lyricTitleLine(ls, plain)) continue;  // 「歌名 - 歌手」标题行，不是歌词
       lrc.push(stamp(ls) + plain);
       yrc.push('[' + ls + ',' + ld + ']' + cells);
       hit++;
@@ -11093,6 +11400,160 @@ module.exports.activate = function (coda) {
       if (/\[\d{1,2}:\d{2}/.test(text)) return { lrc: text };
     }
     return null;
+  }
+
+  // ---- 汽水音乐逐字词（3.4.8）---------------------------------------------
+  // 汽水的词同样是「行首 [start,dur] + 每字 <偏移,时长,0>」，跟酷狗 KRC 同构，
+  // 但它不按 hash 索引：得先按「歌名 + 艺人」搜到 item_id，再拿 track 详情里的 lyric。
+  // 免费、不用登录；坑是结果里混着大量 UGC 片段（晴天 搜出来全是 179s 的裁剪版），
+  // 所以必须先卡「曲长吻合」，取词后再卡「时间轴铺满整曲」，两关都过才用。
+  var QS_SEARCH_API = 'https://api-vehicle.volcengine.com/v2/search/type';
+  var QS_TRACK_API = 'https://beta-luna.douyin.com/luna/h5/track';
+  var QS_HEADERS = { 'User-Agent': RELAY_UA_IOS, 'Referer': 'https://music.douyin.com/' };
+  var QS_MISS_MS = 20 * 60 * 1000;   // 没拿到完整词 = 20 分钟内不再问
+  var qsMiss = {};
+
+  /** 汽水词文本 → { lrc, yrc? }；只要有一行没有词级打点，就整体退成行级（不能半逐字） */
+  function qishuiLyric(text) {
+    var rows = String(text || '').split('\n'), lrc = [], yrc = [], tagged = 0;
+    function stamp(t) {
+      var s = Math.floor(t / 1000), m = Math.floor(s / 60), sec = s % 60, cs = Math.floor((t % 1000) / 10);
+      return '[' + (m < 10 ? '0' : '') + m + ':' + (sec < 10 ? '0' : '') + sec + '.' + (cs < 10 ? '0' : '') + cs + ']';
+    }
+    for (var i = 0; i < rows.length; i++) {
+      var m = /^\[(\d+),(\d+)\]([\s\S]*)$/.exec(String(rows[i] || '').trim());
+      if (!m) continue;
+      var ls = Math.round(Number(m[1]) || 0), ld = Math.round(Number(m[2]) || 0), body = m[3] || '';
+      if (!body) continue;
+      var cells = '', plain = '', any = false, re = /<(\d+),(\d+),\d+>([^<]*)/g, mm;
+      while ((mm = re.exec(body))) {
+        cells += '(' + (ls + Math.round(Number(mm[1]) || 0)) + ',' + Math.round(Number(mm[2]) || 0) + ')' + mm[3];
+        plain += mm[3];
+        if (mm[3].replace(/\s/g, '')) any = true;
+      }
+      if (!plain) plain = body.replace(/<\d+,\d+,\d+>/g, '');
+      if (!plain.replace(/\s/g, '')) continue;   // 只有标记没有字 = 间奏
+      if (lyricTitleLine(ls, plain)) continue;   // 「歌名 - 歌手」标题行
+      lrc.push(stamp(ls) + plain);
+      if (any) { yrc.push('[' + ls + ',' + ld + ']' + cells); tagged++; }
+    }
+    if (!lrc.length) return null;
+    return { lrc: lrc.join('\n'), yrc: (tagged >= 2 && tagged === lrc.length) ? yrc.join('\n') : '' };
+  }
+
+  /**
+   * 按「歌名 + 艺人」在汽水找同一条录音的词。
+   * wantMs 是当前这条录音的时长：搜索候选要差 ≤3.5 秒，词的时间轴还要铺到 75% 以上、
+   * 且不能超出整曲 8 秒 —— 片段版和拼接版都在这两关被刷掉。
+   */
+  async function qishuiWordLyric(title, artists, wantMs, timeoutMs) {
+    var name = String(title || '').trim();
+    if (!name) return null;
+    var artist = String((artists && artists[0]) || '').trim();
+    var ck = 'qs|' + relayTitleKey(name) + '|' + (wantMs ? Math.round(wantMs / 1000) : 0) + '|' + artist;
+    if (qsMiss[ck] && Date.now() - qsMiss[ck] < QS_MISS_MS) return null;
+    var tmo = Math.max(1800, timeoutMs || 3000);
+    var queries = [];
+    if (artist) queries.push(name + ' ' + artist);
+    queries.push(name);
+
+    var pool = [], used = 0;
+    for (var qi = 0; qi < queries.length; qi++) {
+      if (used && pool.length >= 6) break;        // 第一句已经够挑，别多打一次
+      var kw = String(queries[qi] || '').trim();
+      if (!kw) continue;
+      used++;
+      var r = await relayFetch(QS_SEARCH_API + '?keyword=' + encodeURIComponent(kw) +
+        '&search_type=music&limit=20&real_offset=0&search_source=qishui', { timeout: tmo, headers: QS_HEADERS });
+      var list = ((((r || {}).json || {}).data || {}).list) || [];
+      for (var li = 0; li < list.length; li++) {
+        var it = list[li] || {};
+        if (!it.item_id) continue;
+        pool.push({
+          id: String(it.item_id),
+          title: String(it.title || ''),
+          secs: Number(it.duration) || 0,
+          artist: String((it.author_info && it.author_info.name) || ''),
+        });
+      }
+    }
+    if (!pool.length) { qsMiss[ck] = Date.now(); return null; }
+
+    // 曲长吻合优先（汽水库里的片段版特别多，不卡时长一定挑错）
+    var wantSec = wantMs ? wantMs / 1000 : 0;
+    var wantKeys = relayKeys(name);
+    var scored = [];
+    for (var pi = 0; pi < pool.length; pi++) {
+      var c = pool[pi];
+      var hit = relayKeyHit(wantKeys, relayKeys(c.title));
+      if (!hit) continue;
+      var gap = (wantSec > 0 && c.secs > 0) ? Math.abs(c.secs - wantSec) : 0;
+      if (wantSec > 0 && c.secs > 0 && gap > 3.5) continue;
+      scored.push({ c: c, hit: hit, gap: gap });
+    }
+    scored.sort(function (a, b) {
+      if (a.hit !== b.hit) return a.hit === 'exact' ? -1 : 1;
+      return a.gap - b.gap;
+    });
+
+    for (var si = 0; si < scored.length && si < 3; si++) {
+      var cand = scored[si].c;
+      var ref = wantSec > 0 ? wantSec : cand.secs;
+      var tr = await relayFetch(QS_TRACK_API + '?track_id=' + encodeURIComponent(cand.id) + '&device_platform=web',
+        { timeout: tmo, headers: QS_HEADERS });
+      var lyr = (((tr || {}).json || {}).lyric) || {};
+      var got = null;
+      try { got = qishuiLyric(lyr.content || ''); } catch (eQs) { got = null; }
+      if (!got || !got.lrc) continue;
+      var meta = lrcMeta(got.lrc);
+      if (!meta || meta.count < 3) continue;
+      // 片段版：时间轴只铺到一半就没了；拼接版：尾巴超出整曲一大截
+      if (ref > 30000 && meta.last < ref * 1000 * 0.75) continue;
+      if (ref > 30000 && meta.last > ref * 1000 + 8000) continue;
+      return got;
+    }
+    qsMiss[ck] = Date.now();
+    return null;
+  }
+
+  /**
+   * 词库第一行常是「歌名 - 歌手」（有的还带英文别名、时间轴落在 2~5 秒），
+   * 只靠字面判断容易误伤，这里拿当前曲目的标题/艺人再认一遍：
+   * 句首 6 秒内、同时含歌名键和艺人键的一两行，当标题丢掉。lrc 与 yrc 同步裁。
+   */
+  function relayTrimTitleRows(got, title, artists) {
+    if (!got || !got.lrc) return got;
+    var tKeys = relayKeys(String(title || ''));
+    var aKeys = relayKeys(String((artists && artists[0]) || ''));
+    if (!tKeys.length) return got;
+    var rows = String(got.lrc).split('\n');
+    var yrows = got.yrc ? String(got.yrc).split('\n') : null;
+    var drop = 0;
+    for (var i = 0; i < rows.length && i < 2; i++) {
+      var m = /^\[(\d+):(\d+)(?:[.:](\d+))?\]([\s\S]*)$/.exec(rows[i]);
+      if (!m) break;
+      var ms = (+m[1] * 60 + +m[2]) * 1000;
+      if (ms > 6000) break;
+      var bKeys = relayKeys(m[4]).join('\u0001');
+      var hasTitle = false, hasArtist = false, k;
+      for (k = 0; k < tKeys.length; k++) if (tKeys[k] && bKeys.indexOf(tKeys[k]) >= 0) { hasTitle = true; break; }
+      for (k = 0; k < aKeys.length; k++) if (aKeys[k] && bKeys.indexOf(aKeys[k]) >= 0) { hasArtist = true; break; }
+      if (hasTitle && (hasArtist || !aKeys.length)) drop = i + 1;
+      else break;
+    }
+    // 接着把紧随其后的「词：/曲：/编曲：」这类制作名单也带走（8 秒内、行首是署名标签）
+    var CREDIT_RE = /^(作词|作詞|作曲|编曲|編曲|制作人|製作人|出品|发行|發行|混音|母带|母帶|监制|監製|录音|錄音|和声|和聲|合声|合聲|吉他|贝斯|貝斯|鼓|弦乐|絃樂|统筹|統籌|企划|企劃|词|詞|曲|OP|SP|Lyricist|Composer|Arranger|Producer)[^：:\n]{0,10}[：:]/i;
+    for (var c2 = drop; c2 < rows.length && c2 < drop + 12; c2++) {
+      var m2 = /^\[(\d+):(\d+)(?:[.:](\d+))?\]([\s\S]*)$/.exec(rows[c2]);
+      if (!m2) break;
+      if ((+m2[1] * 60 + +m2[2]) * 1000 > 45000) break;
+      if (!CREDIT_RE.test(String(m2[4]).trim())) break;
+      drop = c2 + 1;
+    }
+    if (!drop || rows.length - drop < 3) return got;
+    var out = { lrc: rows.slice(drop).join('\n') };
+    if (yrows && yrows.length === rows.length) out.yrc = yrows.slice(drop).join('\n');
+    return out;
   }
 
   /** 网易 yrc 行格式 `[start,dur](词start,词dur,0)字…`，转成和 TTML 那条一致的两段写法 */
@@ -11380,9 +11841,31 @@ module.exports.activate = function (coda) {
       }
       if (!lineBest) lineBest = { got: got, note: note };
     }
+    // 3.4.8：汽水词是最后一路逐字补位。它自带搜索，不依赖候选 id；
+    // 只在前面几条都没拿到逐字时才问，曲长/时间轴两道关都在 qishuiWordLyric 里。
+    if (!value) {
+      var qsWord = null;
+      try {
+        qsWord = await qishuiWordLyric(
+          String((lyricItem && lyricItem.title) || ''),
+          ((lyricItem && lyricItem.artists) || []).map(function (a) { return (a && a.name) || String(a || ''); }),
+          wantMs, Math.min(left(), 3000));
+      } catch (eQw) { qsWord = null; }
+      if (qsWord && qsWord.lrc) {
+        tried++;
+        if (qsWord.yrc) { value = qsWord; srcNote = '汽水音乐 逐字'; }
+        else if (!lineBest) lineBest = { got: qsWord, note: '汽水音乐 行级' };
+      }
+    }
     if (!value && lineBest) {
       value = lineBest.got;
       srcNote = lineBest.note + ' 行级';
+    }
+    // 3.4.8：词库第一行「歌名 - 歌手」当标题裁掉（酷狗六首实测全都有）
+    var lyrArtists = ((lyricItem && lyricItem.artists) || []).map(function (a) { return (a && a.name) || String(a || ''); });
+    if (value) {
+      try { value = relayTrimTitleRows(value, (lyricItem && lyricItem.title) || '', lyrArtists); } catch (eT1) { }
+      if (!value || !value.lrc) value = null;
     }
     if (!value && picked && picked.coverOnly && why) {
       try { coda.log.warn('歌词：' + String(picked.title || '') + ' 的候选词都不合用（' + why + '），这次不出词'); } catch (e99) { }
@@ -12251,12 +12734,18 @@ module.exports.activate = function (coda) {
       // 现在这里只回 no-stream，交回宿主继续问别的音源（映匣就负责匹配与取流）。
       'playback.audio@1': {
         namesOwnTiers: false,
+        // 3.5.0 起：内置源搜词/取流链路本来就长，默认时限不够，放到 30 秒
+        timeoutMs: 30000,
         async getAudioSource(item, quality) {
           var hit = await relayResolve(item, quality);
           if (hit) return hit;
           var note = relayMissNote();
-          throw coda.sources.error('no-stream',
-            'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音' + (note ? ('（' + note + '）') : ''));
+          // 3.4.6：候选 0 且全是「同名别人的版本」时，别再说得像是苹果那边锁了——
+          // 这句会原样出现在宿主的失败提示里，说清楚才能让人知道该开「模糊」还是换源。
+          var why = relayExactMiss
+            ? ('内置源里只搜到 ' + relayExactMiss + ' 条同名录音，署名或时长对不上原唱（多半是别人的版本）')
+            : 'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音';
+          throw coda.sources.error('no-stream', why + (note ? ('（' + note + '）') : ''));
         },
         async qualityOptions(item) {
           // 宿主从 1.5.1 起按档位列表出「音质」菜单；AM 的档位就在 catalog 的
@@ -12590,6 +13079,19 @@ module.exports.activate = function (coda) {
             out[i].isLiked = isFavLibraryRow(items[i].id, out[i].title, favId);
             out[i].isSubscribed = true;
           }
+          // 3.7.4：卡片右上和歌单页页头那个「N 首歌曲」读的都是资料库歌单行上的 trackCount，
+          // 服务端这份永远不含本机收藏（账号区目录里没有那只录音）。不补的话会出现
+          // 「卡片 44、点进去列表 45 条」的错位，用户还是觉得收藏没成功。
+          try {
+            var localN = pendingLocalCount();
+            if (localN > 0) {
+              for (var fz = 0; fz < out.length; fz++) {
+                if (!isFavLibraryRow(out[fz].id, out[fz].title, favId)) continue;
+                out[fz].trackCount = Number(out[fz].trackCount || 0) + localN;
+                break;
+              }
+            }
+          } catch (eFZ) { }
           try { countSave(); } catch (e) { }
           // 原版资料库歌单同样是「最近添加」在前
           // 1.5.5：真机反复验证到一条宿主自己的约定——资料库列表里**第一张**歌单的菜单没有
@@ -13402,6 +13904,52 @@ module.exports.activate = function (coda) {
             var mappedCat = isNow ? isrcCatFor(isNow, sfNowSync()) : '';
             if (mappedCat && mappedCat !== wcat) { wcat = mappedCat; }
           } catch (e) { }
+          // 3.7.1：账号区服 ≠ 内容区（真机：内容区港区 / 账号国区）时，收藏必须写在
+          // **账号区服**的同一录音 id 上。favorites / ratings 都是账号资源：拿别区 id 写
+          // favorites 必回 404，写评分则只落在别区、进不了账号的「喜爱歌曲」，
+          // 表现就是点了星、过一会儿又灭。
+          var acctSfNow = '';
+          var favLocalOnly = false;
+          try {
+            var _acct = await meStorefront();
+            acctSfNow = (_acct && _acct.id) || '';
+            var sfNowHere = sfNowSync();
+            var isrcForAcct = sIsrc || localSongIsrc(s);
+            if (acctSfNow && sfNowHere && acctSfNow !== sfNowHere && isrcForAcct) {
+              var acctCat = isrcCatFor(isrcForAcct, acctSfNow);
+              var askOk = true;
+              if (!acctCat) {
+                try { await isrcCatResolveBatch([isrcForAcct], acctSfNow); }
+                catch (eQ) { askOk = !!(eQ && /HTTP (400|401|403|429|5\d\d)/.test(String((eQ && eQ.message) || ''))); }
+                acctCat = isrcCatFor(isrcForAcct, acctSfNow);
+              }
+              if (acctCat) {
+                if (acctCat !== wcat) {
+                  coda.log.info('AM 收藏：内容区 ' + sfNowHere + ' / 账号区 ' + acctSfNow +
+                    '，改写账号区目录 id ' + (wcat || '-') + ' → ' + acctCat);
+                  wcat = acctCat;
+                }
+              } else if (askOk) {
+                // 查过了、账号区确实没有这只录音（别区独家上架）：写也写不进账号的
+                // 「喜爱歌曲」，只能本机保存，否则就是点了亮、几十秒后自己灭。
+                favLocalOnly = true;
+              }
+            }
+          } catch (eAcct) { }
+          if (favLocalOnly) {
+            var lc = cat || wcat;
+            if (likedNow) {
+              pendingRemember(id, cat, s); unlikedForget(id, cat);
+              pendingMarkLocal(lc);
+              try { localSongSet(s, true, { keepForever: true }); } catch (eLS1) { }
+              coda.log.warn('AM 收藏：' + lc + ' 账号区（' + acctSfNow + '）没有这只录音，只保存在本机');
+            } else {
+              pendingForget(id, cat); pendingLocalClear(lc);
+              try { localSongSet(s, false); } catch (eLS2) { }
+              coda.log.warn('AM 收藏：已取消本机收藏 ' + lc);
+            }
+            return;
+          }
           var firstErr = null;
           if (wcat) {
             var done = false;
@@ -13431,11 +13979,17 @@ module.exports.activate = function (coda) {
               if (likedNow) { pendingRemember(id, cat, s); unlikedForget(id, cat); watchRemember(id, cat, s); }
               else { pendingForget(id, cat); unlikedRemember(id, cat); watchForget(id, cat); }
               afterLikeWrite(likedNow, wcat, sIsrc, sFp);
+              // 3.7.1：本地库立刻留底。跨区收藏时服务器列表回读会慢/回退，本地先记上，
+              // 刷新时星不会灭（等服务器状态真回来再由集合同步覆盖）。
+              try { localSongSet(s, likedNow); } catch (eLS) { }
               // 1.4.9：评分写成功后补写一发 favorites。实测 AM 原版 App 的「喜爱」列是跟着
               // favorites 变更刷新同步的，只写评分时原版 App 会十几分钟都不变；补这一发后
               // 约 1 分钟原版 App 就跟着变，两边不再各显示一套。
+              // 3.7.1：跨区账号里这一发常常回 404（接口只认账号区服的 id），属于预期，
+              // 走 tolerant 不刷警告——评分已经落地，星标是稳的。
               if (viaRatings) {
-                favoritesWrite(wcat, likedNow).then(function () {
+                var syncInfo = { tolerant: true };
+                favoritesWrite(wcat, likedNow, syncInfo).then(function () {
                   coda.log.info('AM 收藏：favorites 已同步 ' + wcat + (likedNow ? ' 加' : ' 取消'));
                 }).catch(function (e) {
                   coda.log.warn('AM 收藏：favorites 没同步上 ' + wcat + ' ' + ((e && e.message) || ''));
@@ -14238,6 +14792,8 @@ module.exports.activate = function (coda) {
           if (!next[q] || !next[q].s) continue;
           if (seenSong[q]) continue;
           if (next[q].hold && Date.now() - Number(next[q].hold) < 600000) continue;
+          // 3.7.2：标了本机收藏的（lo:1）永远不剪——Apple 列表里本来就不会有它
+          if (next[q].lo) continue;
           delete next[q];
           goneS++;
         }
@@ -15577,6 +16133,25 @@ module.exports.activate = function (coda) {
       if (res && res.playlist && localPlHas(res.playlist)) {
         res.playlist.isSubscribed = true;
         res.isSubscribed = true;
+      }
+      // 3.7.3：「喜爱歌曲」歌单页以前只列服务端曲目，本机收藏的跨区曲目（账号区目录里没有
+      // 这只录音）永远进不去，用户点开歌单看到首数没变，就会认为「加入收藏失败」。
+      // 这里把补偿表里标了 local 的那几条并进详情列表，并把首数补上。
+      if (res && res.playlist && Array.isArray(res.songs)) {
+        var favIdNow = '';
+        try { favIdNow = String((favCache && favCache.info && favCache.info.id) || ''); } catch (eFI) { favIdNow = ''; }
+        if (isFavLibraryRow(id, res.playlist.title, favIdNow)) {
+          var mergedL = appendLocalOnlyRows(res.songs);
+          if (mergedL && mergedL.added > 0) {
+            res.songs = mergedL.rows;
+            // 宿主传进来的这份歌单对象可能已经带着资料库列表补过的曲目数（3.7.4 的卡片补数），
+            // 一律取「合并后实际条数」和「已有数」的较大值，不做加法，免得 45 又加成 46。
+            try {
+              res.playlist.trackCount = Math.max(Number(res.playlist.trackCount || 0), res.songs.length);
+            } catch (eTC) { }
+            coda.log.warn('AM 收藏：喜爱歌曲歌单页补上 ' + mergedL.added + ' 首本机收藏（服务端没有这几条）');
+          }
+        }
       }
     } catch (e) { }
     return res;
