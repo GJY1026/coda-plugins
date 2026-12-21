@@ -2123,6 +2123,60 @@ const SPAM_HARD = [
   [/(?:约炮|裸聊|上门服务|特殊服务|一夜情|楼凤)/, '色情引流'],
 ];
 
+// 下面这套是「组合判定」用的零件。单看哪个词都可能是人话，
+// 但「币圈词 + 金额/收益词/@账号」同时出现，在这个群里就不可能是正常聊天。
+// 起因：2026-12-21「小额 BC 兑换 百来块都能滚雪球 @eiwo2e」整条漏网——
+// 兑换类广告既不写「日赚」也没有链接，硬词表一条都没碰到。
+const SPAM_CRYPTO = /(?:usdt|泰达币|trc20|erc20|u商|u卡|场外|otc|上分|下分|上下分|走u|收u|出u|币圈|虚拟币|btc|eth)/i;
+const SPAM_MONEY = /(?:\d+|[零一二两三四五六七八九十百千万]+)\s*[来多]?\s*(?:块|元|刀|u|usdt|人民币|rmb|cny|万)/i;
+const SPAM_GROW = /(?:滚雪球|翻倍|回本|保本|稳赚|包赚|日结|周结|返水|返利|彩金|首存|高佣|佣金|分成|收益)/;
+const SPAM_AT = /@[A-Za-z0-9_]{4,}/;
+
+// 昵称/用户名里的广告。引流号最省事的做法：文案干净得像路人，广告全写在名字上
+// （「USDT 兑换 +v xxxx」「BC 兑换」），或者名字就是掩码（3Ooo、yitian8000）。
+// 所以判断要看人，不能只看他发了什么。
+const SPAM_NAME_WORD = /(?:兑换|换汇|汇率|结汇|代充|首存|返水|返利|彩金|usdt|泰达币|trc20|erc20|u商|场外|otc|上分|下分|跑分|接码|刷单|博彩|菠菜|棋牌|彩票|包赚|带赚|躺赚|日赚|加v|加微|加薇|私聊|私我|引流|招商|接单|兼职|名额)/i;
+const SPAM_NAME_CONTACT = /(?:t\.me\/|wa\.me\/|whatsapp|@[A-Za-z0-9_]{4,}|\+?\d{7,}|vx|wx|v信|威信|薇信)/i;
+const SPAM_NAME_DIGITS = /\d{4,}/;
+
+/** 命中了返回原因（给日志和卡片用），没命中返回空串 */
+function spamNameHit(from) {
+  const name = [from && from.first_name, from && from.last_name, from && from.username]
+    .filter(Boolean).join(' ').trim();
+  if (!name) return '';
+  if (SPAM_NAME_WORD.test(name)) return '昵称带推广词';
+  if (SPAM_NAME_CONTACT.test(name) && (SPAM_NAME_DIGITS.test(name) || name.indexOf('@') >= 0)) {
+    return '昵称带联系方式';
+  }
+  // 纯「字母+数字」的机器人名（yitian8000、kq2024x、3Ooo）：注册机批量生成的样子。
+  // 这一档只算弱信号，交给模型，不直接删——真人也会起 tom2024 这种名字。
+  const compact = name.replace(/[\s_\-.]+/g, '');
+  if (/^(?:[A-Za-z]{2,}\d{2,}|\d{2,}[A-Za-z]{2,})$/.test(compact)) return '昵称像随机串';
+  return '';
+}
+
+/** 全角转半角 + 去掉零宽字符，广告常用这些花样拆词（ＢＣ／B\u200bC） */
+function spamFlatten(text) {
+  return String(text || '')
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, '')
+    .replace(/[\uff01-\uff5e]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, ' ');
+}
+
+/** 只给「像不像在试探」用的骨架：字母 O/o 当 0、l/I/| 当 1，3Ooo → 3000 */
+function spamSkeleton(text) {
+  return spamFlatten(text).replace(/[Oo]/g, '0').replace(/[lI|]/g, '1');
+}
+
+/** 纯数字的短消息（3Ooo、3000）：引流号进来先发一条试水，看会不会被删 */
+function spamProbeShape(text) {
+  const flat = spamSkeleton(text).replace(/[\s.,，、:：;；~\-—_=+/]+/g, '');
+  if (!flat || flat.length > 12 || !/^[0-9]+$/.test(flat)) return false;
+  // 「666」「8888」这类是夸人，别当试探
+  if (/^(\d)\1+$/.test(flat)) return false;
+  return flat.length >= 4;
+}
+
 // 弱特征：可疑，但要过一遍模型再定
 const SPAM_SOFT = [
   [/https?:\/\//i, '外链'],
@@ -2146,10 +2200,14 @@ const SPAM_ASK_WORD = /(?:怎么|如何|为什么|能不能|可以吗|[?？])/;
 function spamScore(text) {
   let score = 0;
   const why = [];
+  const flat = spamFlatten(text);
   if (/@[A-Za-z0-9_]{4,}/.test(text)) { score += 2; why.push('@账号'); }
   if (SPAM_RECRUIT.test(text)) { score += 2; why.push('招募话术'); }
   if (SPAM_PAY.test(text)) { score += 2; why.push('报酬承诺'); }
   if (SPAM_AVOID.test(text)) { score += 1; why.push('规避表述'); }
+  if (SPAM_CRYPTO.test(flat)) { score += 2; why.push('币圈话术'); }
+  if (SPAM_GROW.test(flat)) { score += 2; why.push('收益诱导'); }
+  if (SPAM_MONEY.test(flat)) { score += 1; why.push('金额'); }
   if (text.length <= 80) { score += 1; why.push('短消息'); }
   if (SPAM_TOPIC_OK.test(text)) { score -= 2; why.push('本群主题'); }
   if (SPAM_ASK_WORD.test(text)) { score -= 3; why.push('在提问'); }
@@ -2322,6 +2380,8 @@ async function spamStatusText(env) {
       : '踢人：已关（AD_KICK_AFTER=0，只删不踢）',
     '',
     '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
+    '名字可疑、正文正常的，发「/测 昵称：xxx 正文：yyy」，名字和正文一起判。',
+    '昵称带推广词（兑换/USDT/加v…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
     '开关：「/广告关」「/广告开」。',
   ].join('\n');
 }
@@ -2333,20 +2393,39 @@ async function spamStatusText(env) {
  * 新人身份这里按老成员算（试判时不知道是谁发的），所以命中可疑时会额外提醒一句。
  */
 async function spamTestText(env, raw) {
-  const text = String(raw || '').trim().slice(0, 1200);
-  if (!text) {
+  let text = String(raw || '').trim().slice(0, 1200);
+  // 支持「昵称：xxx 正文：yyy」——很多漏网广告，问题全出在名字上，正文干净
+  let namePart = '';
+  const nm = /^(?:昵称|名字)\s*[:：]\s*/.exec(text);
+  if (nm) {
+    const rest = text.slice(nm[0].length);
+    const split = /^(.*?)\s+(?:正文|文本|内容)\s*[:：]\s*([\s\S]*)$/.exec(rest);
+    if (split) {
+      namePart = split[1].trim();
+      text = split[2].trim();
+    } else {
+      namePart = rest.trim();
+      text = '';
+    }
+  }
+  if (!text && !namePart) {
     return [
       '🧪 试判',
       '',
       '把消息原文直接粘给我就行，不用加命令；群里可以 @我 发「/测 原文」，结论只有你看得见。',
+      '名字可疑、正文正常的，写「/测 昵称：xxx 正文：yyy 」，名字也一起判。',
       '',
       '我会告诉你：命中哪一档、结构得几分、模型怎么判、换个普通群友发会不会被删。',
       '只判不删，也不会拉黑谁。',
     ].join('\n');
   }
 
+  const nameHit = namePart ? spamNameHit({ first_name: namePart }) : '';
   const shaped = spamScore(text);
   const lines = ['🧪 试判结果', ''];
+  if (namePart) {
+    lines.push(`昵称：${namePart} → ${nameHit ? `⚠️ ${nameHit}` : '✅ 名字没特征'}`);
+  }
   lines.push(`结构得分 ${shaped.score} 分${shaped.why.length ? `（${shaped.why.join('、')}）` : '（没有任何特征）'}`);
   lines.push('');
 
@@ -2355,7 +2434,7 @@ async function spamTestText(env, raw) {
     return lines.join('\n');
   }
 
-  const hit = spamRules(text, false);
+  const hit = spamRules(text, false, nameHit);
   if (!hit) {
     lines.push('✅ 拦不住');
     lines.push('');
@@ -2412,7 +2491,8 @@ async function spamActOnReply(env, chat, target) {
   const newbie = from.id ? await spamNewbie(from.id) : false;
   const blocked = from.id ? (await spamBlockList(env)).includes(String(from.id)) : false;
   const exempt = spamExemptAuthor(target);
-  const hit = spamRules(text, newbie);
+  const nameHit = spamNameHit(from);
+  const hit = spamRules(text, newbie, nameHit);
   let willDelete = false;
 
   if (blocked) {
@@ -2470,9 +2550,32 @@ async function spamNewbie(userId) {
   return Date.now() - at < SPAM_NEWBIE_MS;
 }
 
-function spamRules(text, newbie) {
+function spamRules(text, newbie, nameHit = '') {
+  const flat = spamFlatten(text);
+  // 昵称本身就是广告：新人直接删（这种号不会改名字，只会换文案）
+  // 「昵称像随机串」只是弱信号，不参与这条升级，避免误伤 tom2024 这种真人名
+  const weakName = nameHit === '昵称像随机串';
+  if (nameHit && newbie && !weakName) return { level: 'hard', reason: `新人 + ${nameHit}` };
   for (const [re, why] of SPAM_HARD) {
-    if (re.test(text)) return { level: 'hard', reason: why };
+    if (re.test(flat) || re.test(text)) return { level: 'hard', reason: why };
+  }
+  // 组合特征：币圈/收益 + 金额或 @账号。兑换类广告没有链接、不写「日赚」，单靠硬词永远漏
+  if (SPAM_CRYPTO.test(flat) && (SPAM_MONEY.test(flat) || SPAM_GROW.test(flat) || SPAM_AT.test(text))) {
+    return { level: 'hard', reason: '币圈兑换推广' };
+  }
+  if (SPAM_GROW.test(flat) && SPAM_MONEY.test(flat) && SPAM_AT.test(text)) {
+    return { level: 'hard', reason: '收益诱导 + 拉人' };
+  }
+  // 「BC 兑换」「BC 汇率」这种：BC 单独出现不算，和兑换/上分同现且带金额或 @ 才算
+  if (/(?:^|[^a-z0-9])bc(?:[^a-z0-9]|$)/i.test(flat)
+    && /(?:兑换|换汇|汇率|首存|上分|下分|滚雪球)/.test(flat)
+    && (SPAM_MONEY.test(flat) || SPAM_AT.test(text) || /(?:私我|加我|需要的|滴滴)/.test(flat))) {
+    return { level: 'hard', reason: 'BC 兑换推广' };
+  }
+  // 进来先发一串数字/掩码试水（3Ooo、3000、++++），看会不会被删，随后才发广告
+  if (spamProbeShape(text)) {
+    if (newbie) return { level: 'hard', reason: '新人发纯数字试探' };
+    return { level: 'soft', reason: '纯数字/符号短消息' };
   }
   for (const [re, why] of SPAM_SOFT) {
     if (!re.test(text)) continue;
@@ -2480,7 +2583,11 @@ function spamRules(text, newbie) {
     if (newbie) return { level: 'hard', reason: `新人 + ${why}` };
     return { level: 'soft', reason: why };
   }
-  if (SPAM_HINT.test(text)) return { level: 'soft', reason: '推广语气' };
+  if (SPAM_HINT.test(flat)) return { level: 'soft', reason: '推广语气' };
+  if (SPAM_CRYPTO.test(flat)) return { level: 'soft', reason: '币圈话术' };
+  if (SPAM_GROW.test(flat) && SPAM_MONEY.test(flat)) return { level: 'soft', reason: '收益诱导 + 金额' };
+  // 名字带广告、话却正常：先让模型看话，再看人
+  if (nameHit) return { level: 'soft', reason: nameHit };
   const shaped = spamScore(text);
   if (shaped.score >= 4) return { level: 'soft', reason: `招募/引流结构（${shaped.why.join('、')}）` };
   return null;
@@ -2644,14 +2751,19 @@ async function guardGroupSpam(message, env) {
     return true;
   }
 
-  const rule = spamRules(text, await spamNewbie(from.id));
-  if (!rule) return false;
+  const rule = spamRules(text, await spamNewbie(from.id), spamNameHit(from));
+  // 同一条广告换个号重发：7 天内删过的文案，再见到就直接删，不再走规则和模型
+  const seenKey = `spam-seen:${spamHash(text)}`;
+  let hitRule = rule;
+  if (!hitRule && (await recall(seenKey))) hitRule = { level: 'hard', reason: '同款广告（删过的文案又出现）' };
+  if (!hitRule) return false;
 
-  if (rule.level === 'hard') {
+  if (hitRule.level === 'hard') {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
     const strike = ok ? await spamStrike(env, chat, message) : null;
-    const verdict = { reason: rule.reason, strike };
+    const verdict = { reason: hitRule.reason, strike };
+    if (ok) await remember(seenKey, 604800); // 7 天内同文案再来直接删
     await spamNotifyAdmin(env, chat, message, verdict, ok);
     await spamTellSender(env, chat, message, verdict, ok);
     return true;
@@ -2664,7 +2776,7 @@ async function guardGroupSpam(message, env) {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
     const strike = ok ? await spamStrike(env, chat, message) : null;
-    const judged = { reason: rule.reason, ai: true, strike };
+    const judged = { reason: hitRule.reason, ai: true, strike };
     await spamNotifyAdmin(env, chat, message, judged, ok);
     await spamTellSender(env, chat, message, judged, ok);
     return true;
@@ -4357,6 +4469,42 @@ async function handleChatMember(change, env) {
   // 存在边缘缓存里，被驱逐了就当老成员处理（宁可漏判，不误删）。
   await rememberValue(`joined:${user.id}`, Date.now(), 86400);
   if (!welcomeOnce(chat.id, user.id)) return;
+
+  // 名字本身就是广告的号（「USDT 兑换 +v …」「BC 兑换」）不用等他开口，
+  // 先给管理员一张卡：他还没说话，不自动动他；点了「以后自动删此人」就进黑名单。
+  const nameHit = spamNameHit(user);
+  // 「昵称像随机串」太常见（真人也会叫 tom2024），只在发消息时算弱信号，进群不单独打扰
+  if (nameHit && nameHit !== '昵称像随机串' && env.ADMIN_CHAT_ID) {
+    const cardKey = `spam-name-card:${chat.id}:${user.id}`;
+    if (!(await cached(cardKey))) {
+      await remember(cardKey, 86400);
+      const who = [user.first_name, user.last_name].filter(Boolean).join(' ') || '某人';
+      const uname = user.username ? ` @${user.username}` : '';
+      const nameText = [user.first_name, user.last_name, user.username ? '@' + user.username : '']
+        .filter(Boolean).join(' / ');
+      await sendMessage(
+        env,
+        String(env.ADMIN_CHAT_ID),
+        [
+          '🚪 刚进群的人，名字像广告',
+          `谁：${who}${uname}（${user.id}）`,
+          `为什么：${nameHit}`,
+          `名字：${nameText}`,
+          '',
+          '他还没说话，所以我没动他。点左边进黑名单，这个号发第一条广告就会被删。',
+        ].join('\n'),
+        false,
+        null,
+        {
+          inline_keyboard: [[
+            { text: '🚫 以后自动删此人', callback_data: `s:ban:${user.id}` },
+            { text: '✅ 不用管', callback_data: 's:ok' },
+          ]],
+        },
+        true,
+      );
+    }
+  }
 
   const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
   if (!delivered) {
