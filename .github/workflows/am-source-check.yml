@@ -1,0 +1,130 @@
+name: am-source-check
+
+# 群里发了新音源（tools/audio_archive.py 存进 sources/audio/）之后，每周自动体检一次：
+# 跟 plugins/applemusic.codaplugin 里已内置的七档逐字节比 + 真网络探针实测，
+# 值得换就开个 issue 提醒，不值得就只留一份报告。
+# 结论仍需人来定：改 LX_BUNDLE、升版本、跑用例、打包、直链验收、「推」—— 这一串不自动化。
+on:
+  schedule:
+    - cron: "0 2 * * 1"      # 每周一 10:00（北京时间）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: am-source-check
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 有没有新的音源包
+        id: gate
+        run: |
+          if [ ! -s sources/audio/index.json ]; then
+            echo "sources/audio/index.json 还没有内容，跳过"
+            echo "has=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "has=1" >> "$GITHUB_OUTPUT"
+            python3 tools/audio_archive.py --list | head -5
+          fi
+
+      - name: 先确认仓库自身自洽（源码 / 成品包 / updates / index.json）
+        run: |
+          node tools/am_check.js
+          node tools/am_check.js --pkg
+          python3 tools/am_pack.py --verify
+
+      - name: 跑体检（真网络实测）
+        if: steps.gate.outputs.has == '1'
+        run: |
+          set -o pipefail
+          node tools/am_source_watch.js --latest 2>&1 | tee /tmp/check.log
+        continue-on-error: true      # 探针偶尔被挡，报告照样要留档
+
+      - name: 结论
+        id: verdict
+        if: steps.gate.outputs.has == '1'
+        run: |
+          line=$(grep -o 'VERDICT: .*' /tmp/check.log | tail -1 | sed 's/^VERDICT: //')
+          report=$(grep -o '（报告已存：.*）' /tmp/check.log | tail -1 | sed 's/^（报告已存：//; s/）$//')
+          echo "verdict=$line" >> "$GITHUB_OUTPUT"
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          echo "结论：${line:-（没跑出结论）}"
+          echo "报告：${report:-（无）}"
+
+      - name: 提交报告
+        if: steps.gate.outputs.has == '1'
+        run: |
+          if [ -z "$(git status --porcelain -- reports)" ]; then
+            echo "报告没变化，跳过"
+            exit 0
+          fi
+          git config user.name "coda-plugins bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A reports
+          git commit -m "音源体检 $(date -u '+%Y-%m-%d')"
+          for i in 1 2 3; do
+            git fetch origin main
+            if git rebase origin/main && git push; then
+              echo "push 成功（第 $i 次）"
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 2
+          done
+          echo "三次都推不上去"
+          exit 1
+
+      - name: 值得换就开 issue
+        if: steps.gate.outputs.has == '1' && steps.verdict.outputs.verdict != '' && steps.verdict.outputs.verdict != '无' && steps.verdict.outputs.verdict != '测不了'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERDICT: ${{ steps.verdict.outputs.verdict }}
+          REPORT: ${{ steps.verdict.outputs.report }}
+        run: |
+          title="音源体检：${VERDICT}（$(date -u '+%Y-%m-%d')）"
+          body=$(printf '体检结论：%s\n\n报告：%s\n\n合并/发版要人来做：改 LX_BUNDLE → 升版本 → 跑用例 → 打包 → 直链验收 → 「推」。\n' \
+            "$VERDICT" "${REPORT:-reports/}" )
+          echo "$body" > /tmp/issue.md
+          # 标签不存在就先建（第一次跑会用到）
+          gh label create am-source --color FBCA04 --description "AM 插件音源体检" 2>/dev/null || true
+          # 同一批音源别每周刷一个新 issue：有开着的就追加评论
+          existing=$(gh issue list --state open --label am-source --limit 1 --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$existing" ] && [ "$existing" != "null" ]; then
+            gh issue comment "$existing" --body-file /tmp/issue.md
+          else
+            gh issue create --title "$title" --body-file /tmp/issue.md --label am-source
+          fi
+
+      - name: 顺手推一条到 Telegram（绑了私聊才发，没绑就跳过）
+        if: steps.gate.outputs.has == '1' && steps.verdict.outputs.verdict != '' && steps.verdict.outputs.verdict != '无' && steps.verdict.outputs.verdict != '测不了'
+        continue-on-error: true
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
+          VERDICT: ${{ steps.verdict.outputs.verdict }}
+          REPORT: ${{ steps.verdict.outputs.report }}
+        run: |
+          {
+            printf '🎧 音源体检：%s\n' "$VERDICT"
+            printf '时间：%s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            printf '报告：%s\n' "${REPORT:-reports/}"
+            printf '\n接下来要人来做：改 LX_BUNDLE → 升版本 → 跑用例 → 打包 → 直链验收 → 推。\n'
+            printf '（不然就只是留档，线上不动）\n'
+          } > /tmp/note.md
+          python3 tools/notify.py --text-file /tmp/note.md
