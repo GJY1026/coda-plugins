@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.7.5';
+var PLUGIN_VERSION = '4.9.5';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -1045,6 +1045,18 @@ module.exports.activate = function (coda) {
   var RATING_TTL_MS = 8 * 1000;
   var RATING_BATCH = 100;
 
+  /** 这次评分读失败是不是「这个账号/这个资源类型根本没有评分」这类不可恢复的结论。
+   *  4.9.5：以前只认 message 前缀 'HTTP 400'，而 40015 会被包成 code=unsupported
+   *  的中文消息，判死失败 → 每开一页都再撞一次。 */
+  function rateUnavailable(e) {
+    if (!e) return false;
+    if (e.code === 'unsupported' || e.noRetry) return true;
+    var st = Number(e.status || 0);
+    if (st >= 400 && st < 500 && st !== 429) return true;
+    var t = String(e.message || '') + ' ' + String(e.body || '');
+    return /HTTP 40[0134]\b|4001[0-9]|4000[78]|not allowed|CloudLibrary|没有资料库权限/i.test(t);
+  }
+
   async function ratingsFor(rows) {
     var ids = [];
     var seen = {};
@@ -1053,6 +1065,11 @@ module.exports.activate = function (coda) {
       if (id && !seen[id]) { seen[id] = 1; ids.push(id); }
     }
     if (!ids.length || !hasSession()) return {};
+    // 4.9.5：这个账号的评分入口整族关着（写不让写、读也回同一类 400）时，
+    // 读这一跳每次都要白等 0.5~1.1 秒（真机实测 /v1/me/ratings/songs 一次 499~1115ms，
+    // 回 40015 被包成「没有资料库权限」，所以旧判断认不出来）。既然写侧已经判死，
+    // 读侧也直接跳过，只问「喜爱歌曲」。
+    if (ratingsClosed()) return {};
     var now = Date.now();
     // 资料库曲目（i.xxx）走 library-songs，目录曲目走 songs，两边分别探
     var groups = { 'library-songs': [], songs: [] };
@@ -1082,7 +1099,15 @@ module.exports.activate = function (coda) {
         } catch (e) {
           // 400 说明这个类型 Apple 根本不支持评分，标记后不再问；
           // 网络问题就这次停手，下次刷新再试。
-          if (e && String(e.message).indexOf('HTTP 400') === 0) ratingDenied[kind] = true;
+          // 4.9.5：苹果的 40015 会被请求层包成「当前账号没有资料库权限」（code=unsupported），
+          // 以前只认 message 以 'HTTP 400' 开头的写法，于是这条永远判不了死，
+          // 每开一个歌单/专辑就再白等一次。现在三类都算「这个账号没有评分入口」，
+          // 并且落盘记住（ratingsClose），重启后也不再撞。
+          var emsg = String((e && e.message) || '');
+          if (rateUnavailable(e)) {
+            ratingDenied[kind] = true;
+            if (kind === 'songs') ratingsClose();
+          } else if (!emsg) { /* 什么都没带：当作网络抖动，下次再试 */ }
           break;
         }
       }
@@ -1815,7 +1840,7 @@ module.exports.activate = function (coda) {
     if (ratingClosedMemo === true) return;
     ratingClosedMemo = true;
     try { coda.storage.set(ratingModeKey(), 'closed'); } catch (e) { }
-    coda.log.warn('AM 收藏：这个账号的评分写入口被 Apple 关掉了，之后点星直接走 favorites（每次省一跳）');
+    coda.log.warn('AM 收藏：这个账号的评分入口被关着，之后点星和标星都直接走 favorites（每次省一跳）');
   }
   /** 这次失败是「这条路彻底关了」还是「这次不行」 */
   function ratingsVerdict(e) {
@@ -2623,6 +2648,12 @@ module.exports.activate = function (coda) {
   // /v1/catalog/{sf}/artists/{id}/songs 的 limit 上限是 20：24 以上直接
   // 400「Value must be an integer less than or equal to 20」。宿主默认要 50，
   // 以前一页就 400、整个「全部歌曲」列表是空的。这里按 20 一页翻，最多 3 页。
+  // 4.9.5：艺人页的歌曲列表按 (艺人, 页) 记 90 秒。真机上「艺人页 → 全部歌曲」
+  // 会把同一页再要一遍（第二遍 1.2 秒里有 1.15 秒就是白等同一笔 cn 404），
+  // 顺着列表往下滑、退回来再进也都在这个窗口里。
+  var artistPageCache = {};
+  var ARTIST_PAGE_TTL_MS = 90 * 1000;
+  function artistPageKey(id, page, off) { return id + '|' + page + '|' + off; }
   async function artistSongs(id, limit, offset) {
     var want = numOr(limit, 20);
     var start = numOr(offset, 0);
@@ -2630,11 +2661,20 @@ module.exports.activate = function (coda) {
     while (rows.length < want) {
       var page = Math.min(want - rows.length, 20);
       if (page <= 0) break;
-      var json = await catalogFetch('artists/' + id + '/songs', '', {
-        limit: String(page),
-        offset: String(start + rows.length),
-      });
-      var batch = dataList(json);
+      var pOff = start + rows.length;
+      var ck = artistPageKey(id, page, pOff);
+      var hit = artistPageCache[ck];
+      var batch = null;
+      if (hit && Date.now() - hit.at < ARTIST_PAGE_TTL_MS) batch = hit.rows;
+      if (!batch) {
+        var json = await catalogFetch('artists/' + id + '/songs', '', {
+          limit: String(page),
+          offset: String(pOff),
+        });
+        batch = dataList(json);
+        if (Object.keys(artistPageCache).length > 120) artistPageCache = {};
+        artistPageCache[ck] = { at: Date.now(), rows: batch };
+      }
       rows = rows.concat(batch);
       if (batch.length < page) break;   // 到头了
       if (rows.length >= 60) break;     // 一次最多翻三页，别把一个列表拖成六秒
@@ -2669,6 +2709,49 @@ module.exports.activate = function (coda) {
     catSfSavedAt = Date.now();
     try { coda.storage.set(CAT_SF_KEY, JSON.stringify(catSfMap)); } catch (e) { }
     if (Object.keys(catSfMap).length > 600) { catSfMap = {}; }   // 太大就重学，内存可控
+  }
+
+  // 4.9.5：「这条 id 在这个区服 404」的负缓存。真机量到的一次 404 要 1.0~1.1 秒
+  // （锁国区时进周杰伦页：cn 404 1.1s、hk 200 50ms），而且每跳都会重来一遍。
+  // 记住 30 分钟，期间把这个区服排到候选队伍最后；到期自动作废，上架了新内容照旧能取到。
+  var sfMissMap = null;
+  var SF_MISS_KEY = 'am-sfmiss:' + SESSION_SLOT;
+  var SF_MISS_MS = 30 * 60 * 1000;
+  var sfMissSavedAt = 0;
+  function sfMissLoad() {
+    if (sfMissMap) return;
+    try { sfMissMap = JSON.parse(coda.storage.get(SF_MISS_KEY, '{}')) || {}; }
+    catch (e) { sfMissMap = {}; }
+    if (typeof sfMissMap !== 'object' || !sfMissMap) sfMissMap = {};
+  }
+  function sfMissGet(key) {
+    sfMissLoad();
+    var rec = sfMissMap[String(key || '')];
+    if (!rec || !rec.s || !rec.at) return null;
+    if (Date.now() - rec.at > SF_MISS_MS) return null;
+    return String(rec.s).split(',');
+  }
+  function sfMissMark(key, sf) {
+    key = String(key || '');
+    if (!key || !/^[a-z]{2}$/.test(String(sf || ''))) return;
+    sfMissLoad();
+    var rec = sfMissMap[key] || { s: '', at: 0 };
+    var have = rec.s ? rec.s.split(',') : [];
+    if (have.indexOf(sf) >= 0) { rec.at = Date.now(); return; }
+    have.push(sf);
+    rec.s = have.slice(-3).join(',');       // 一条最多记三个区服，别让它无界增长
+    rec.at = Date.now();
+    sfMissMap[key] = rec;
+    if (Date.now() - sfMissSavedAt < 1500) return;
+    sfMissSavedAt = Date.now();
+    var keys = Object.keys(sfMissMap);
+    if (keys.length > 400) {
+      // 太胖就整表重学：留着只会让落盘越来越慢，30 分钟后又都是新鲜结论
+      for (var i = 0; i < keys.length && Object.keys(sfMissMap).length > 300; i++) {
+        if (Date.now() - (sfMissMap[keys[i]].at || 0) > 5 * 60 * 1000) delete sfMissMap[keys[i]];
+      }
+    }
+    try { coda.storage.set(SF_MISS_KEY, JSON.stringify(sfMissMap)); } catch (e) { }
   }
 
   // 1.6.1：艺人页跳不动，多半是这个艺人在「内容区 / cn / us」都没有页面。
@@ -2737,6 +2820,22 @@ module.exports.activate = function (coda) {
         if (order.indexOf(one) < 0) order.push(one);
       }
     }
+    // 4.9.5：这条 id 在某个区服明确 404 过，就别每跳都拿它打头。
+    // 真机实测（锁国区、周杰伦）：/v1/catalog/cn/artists/<id> 一次 404 要 1.0~1.1 秒，
+    // 而 hk 那份 200 只要 50 毫秒——进一次艺人页 1.1 秒里几乎全是这发白等的 404，
+    // 艺人歌曲列表也是同一笔。记 30 分钟的负缓存后，直接从已知能取到的区开问。
+    // 只调顺序、不删候选：真在国区上架了，30 分钟后照旧会先问国区。
+    var missKey = '';
+    if (id && /^(playlists|albums|artists)$/.test(kindSegment)) missKey = kindSegment + '/' + id;
+    else if (/^artists\/[^/]+/.test(kindSegment)) missKey = kindSegment + (id ? '/' + id : '');
+    if (missKey) {
+      var missSfs = sfMissGet(missKey);
+      if (missSfs && missSfs.length) {
+        var rest0 = order.filter(function (x) { return missSfs.indexOf(x) < 0; });
+        var tail0 = order.filter(function (x) { return missSfs.indexOf(x) >= 0; });
+        if (rest0.length) order = rest0.concat(tail0);
+      }
+    }
     var last = null;
     for (var i = 0; i < order.length; i++) {
       var path = '/v1/catalog/' + order[i] + '/' + kindSegment;
@@ -2758,6 +2857,12 @@ module.exports.activate = function (coda) {
           // 否则一次空响应就把归属区服记成当前内容区，之后一直按错的区服去查。
           if (kindSegment === 'playlists' && id && dataList(parsed).length) catSfSet(id, order[i]);
           if (isArtist && artId && dataList(parsed).length) artSfSet(artId, order[i]);
+          // 4.9.5：艺人详情在别的区取到，说明国区没有这个艺人——它的歌曲/专辑子列表
+          // 在国区同样是 404（真机实测同一秒里连撞三发）。一并记上，省掉后面两次白等。
+          if (kindSegment === 'artists' && artId && order[i] !== CN_SF && dataList(parsed).length) {
+            sfMissMark('artists/' + artId + '/songs', CN_SF);
+            sfMissMark('artists/' + artId + '/albums', CN_SF);
+          }
           return parsed;
         }
         // 401/403 是会话问题，换成别的店面也没用，直接让宿主提示重新登录
@@ -2765,6 +2870,8 @@ module.exports.activate = function (coda) {
           throw coda.sources.error('auth-required', 'Apple Music 登录已过期，请重新登录');
         }
         last = coda.sources.error('network', 'HTTP ' + res.status);
+        // 404 = 这个区服确实没有这条，记进负缓存（按 kind/id 分开记）
+        if (res.status === 404 && missKey) sfMissMark(missKey, order[i]);
         if (res.status !== 404) throw last;
       } catch (e) {
         if (e && e.code === 'auth-required') throw e;
@@ -3257,6 +3364,18 @@ module.exports.activate = function (coda) {
       coda.storage.set(artMemoPersistKey(), JSON.stringify({ at: Date.now(), m: artMemo }));
     } catch (e) { /* 落不了盘不影响本次会话 */ }
   }
+  /** 4.9.5：别的请求顺手带回来的艺人关系直接记进记忆。
+   *  曲目索要名字那一发（libNameResolve，include=artists）和「补艺人 id」那一发
+   *  问的是同一批 id：先记下，后面这批发不出去就省了。 */
+  function artMemoSeed(cat, list) {
+    cat = String(cat || '');
+    if (!cat || !list || !list.length) return;
+    if (!artMemoAt || Date.now() - artMemoAt > ARMEMO_TTL_MS) { artMemo = {}; artMemoAt = Date.now(); }
+    var cur = artMemo[cat];
+    if (cur && cur.length && cur[0] && cur[0].id) return;
+    artMemo[cat] = list;
+    try { artMemoSave(); } catch (e) { /* 落不了盘不影响 */ }
+  }
   /** 2.4.22：已有中文艺人名就别被外区英文名盖掉（id 照收，点歌手名照样能跳） */
   function artKeepHan(prev, next) {
     var list = next || [];
@@ -3535,7 +3654,10 @@ module.exports.activate = function (coda) {
       var j = await api('/v1/catalog/' + sf + '/songs', {
         quiet: true,
         timeout: 3500,
-        query: { 'filter[isrc]': miss.join(','), limit: '50' },
+        // 4.9.5：认 id 的这一发顺手把艺人关系带回来（不额外计价）。
+        // 进专辑时「补中文名」和「补艺人 id」问的是同一批 id，以前各发一次，
+        // 真机两次各 1.2~1.3 秒；现在后一发能直接在记忆里命中。
+        query: { 'filter[isrc]': miss.join(','), limit: '50', include: 'artists' },
       });
       var rows = dataList(j);
       for (var r = 0; r < rows.length; r++) {
@@ -3545,6 +3667,14 @@ module.exports.activate = function (coda) {
         if (is && /^\d+$/.test(cat) && miss.indexOf(is) >= 0) {
           isrcCatLearn(is, sf, cat);
           try { zhLearn(is, cat, at.name, at.artistName); } catch (eZ) { }
+          var relAr = rows[r].relationships && rows[r].relationships.artists && rows[r].relationships.artists.data;
+          if (relAr && relAr.length) {
+            try {
+              artMemoSeed(cat, relAr.map(function (ax) {
+                return { id: String(ax.id), name: (ax.attributes && ax.attributes.name) || '' };
+              }));
+            } catch (eRa) { }
+          }
           got++;
         }
       }
@@ -4366,8 +4496,11 @@ module.exports.activate = function (coda) {
     for (var o = 0; o < ids.length; o += 40) {
       var chunk = ids.slice(o, o + 40);
       try {
+        // 4.9.5：这一发顺手把艺人关系一起要回来（include=artists 不额外计价）。
+        // 以前名字这一发和紧接着「补艺人 id」那一发是同一批 id 的两次往返：
+        // 真机进专辑 14 首，两次各 1.2~1.3 秒，等于每开一张碟白等一整跳。
         var j = await api('/v1/catalog/' + LIB_SF + '/songs', {
-          quiet: true, timeout: 4000, query: { ids: chunk.join(',') },
+          quiet: true, timeout: 4000, query: { ids: chunk.join(','), include: 'artists' },
         });
         var rr = dataList(j);
         for (var x = 0; x < rr.length; x++) {
@@ -4377,6 +4510,12 @@ module.exports.activate = function (coda) {
           if (!own) continue;
           zhLearn(own, cat, a.name, a.artistName, a.albumName);
           learned++;
+          var relAx = rr[x].relationships && rr[x].relationships.artists && rr[x].relationships.artists.data;
+          if (relAx && relAx.length) {
+            artMemoSeed(cat, relAx.map(function (ax) {
+              return { id: String(ax.id), name: (ax.attributes && ax.attributes.name) || '' };
+            }));
+          }
         }
       } catch (e) { }
     }
@@ -5216,12 +5355,16 @@ module.exports.activate = function (coda) {
     if (recCache && recCache.sf === sfKey &&
       Date.now() - recCache.at < (recCache.empty ? REC_EMPTY_TTL_MS : REC_TTL_MS)) return recCache.items;
     if (!(await recsMatchRegion())) {
-      try {
-        coda.log.warn('AM 推荐：账号区与内容区（' + String(REGION_OVERRIDE) + '）不一致，跳过账号推荐，改由本区榜单补位');
-      } catch (eRg) { }
+      // 4.7.7：开屏会同时问两三次，这句以前三行一模一样地刷出来（真机日志 03:14:02.754）。
+      logOnce('recD', 'AM 推荐：账号区与内容区（' + String(REGION_OVERRIDE) + '）不一致，跳过账号推荐，改由本区榜单补位', 120000);
       recCache = { at: Date.now(), sf: sfKey, items: [], empty: true };
       return [];
     }
+    // 4.7.7：等账号区的这一下是异步的，开屏的几个调用会一起挤在这里。
+    // 前一个已经算完并写好缓存了，后面的还照旧再跑一遍（日志里「推荐兜底：索引 3ms / 2ms」
+    // 两行、用时不一样，就是这么来的）。落缓存后复查一次，接力的人直接拿结果。
+    if (recCache && recCache.sf === sfKey &&
+      Date.now() - recCache.at < (recCache.empty ? REC_EMPTY_TTL_MS : REC_TTL_MS)) return recCache.items;
     if (recPending) return recPending;   // 并发调用共用同一次请求
     recPending = fetchRecommendationItems(sfKey);
     try {
@@ -7356,6 +7499,10 @@ module.exports.activate = function (coda) {
   // 这种就一定落在重叩这边，死链当场被抓住。
   var RELAY_REPROBE_MS = 60 * 1000;    // 4.6.3：刚取到的地址 60 秒内直接信，别为一次重播再往返
   var RELAY_MISS_MS = 5 * 60 * 1000;     // 没搜到只记 5 分钟，别把偶然的失败锁死
+  // 4.7.6：失败要分两种。真「各源都搜不到这条录音」是事实，记 5 分钟合理；
+  // 但「有候选、只是这次一条地址都没拿到」多半是通道抽风（超时/风控/换网），
+  // 锁 5 分钟等于宿主一重试就 0 秒返回失败，歌就这一段时间都听不成了。这种只记 60 秒。
+  var RELAY_SOFT_MISS_MS = 60 * 1000;
   // 1.3.9 提速：宿主明明给了 30 秒，我们也别真用满。搜索整段压 4.2 秒、取流压 4 秒，
   // 拿不到就交回宿主换源——干等 12 秒比「没有」更让人以为卡死。
   var RELAY_SEARCH_BUDGET_MS = 4200;
@@ -7366,6 +7513,22 @@ module.exports.activate = function (coda) {
   /** 4.6.3：缓存满了别整锅倒掉。以前是「超过上限就整个清空」，长播一轮之后
    *  所有候选、所有验过活的地址全没了，下一首又要从零搜一遍。
    *  现在按「最久没用」淘汰掉多出来的那几条，留低水位，省得每次插入都排序。 */
+  // 4.9.4：几个「只往里写、从来不删」的小缓存（专辑试听、音质、头像、评分、资料库对照表）
+  // 在长时间浏览里会一直长——JSContext 是整场会话常驻的，等于慢慢吃内存。给它们封顶，
+  // 按写入时间淘汰最旧的，30 秒最多扫一次，别让清理本身成为负担。
+  var smallTrimAt = 0;
+  function trimSmallCaches() {
+    var now = Date.now();
+    if (now - smallTrimAt < 30000) return;
+    smallTrimAt = now;
+    try { relayLruTrim(previewCache, 300); } catch (eT1) { }
+    try { relayLruTrim(qualityCache, 400); } catch (eT2) { }
+    try { relayLruTrim(avatarCache, 240); } catch (eT3) { }
+    try { relayLruTrim(countCache, 1500); } catch (eT4) { }
+    try { relayLruTrim(ratingCache, 2000); } catch (eT5) { }
+    try { relayLruTrim(libLibCache, 1200); } catch (eT6) { }
+  }
+
   function relayLruTrim(map, cap) {
     var keys = [], i;
     for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) keys.push(k);
@@ -8064,6 +8227,11 @@ module.exports.activate = function (coda) {
   // 几首都取不到地址」。10 秒内第 3 首起自动降档：候选 2 条、每家只问 2 条通道。
   var relayRecentAsk = [];     // 4.7.3：{ t, bad, ms }——不只是「问了几次」，还记这一首顺不顺
   var altFast = false;
+  // 4.8.0：取流跑到哪一步了。真机日志里有一类失败是「宿主只等到 1 秒就把这一路收走」，
+  // 那时我们的搜索/取流都还没回来，一句日志都没有——事后完全看不出是慢、还是没被调用。
+  // 现在把阶段和候选数挂在全局，900ms 还没出地址就先报一句「卡在哪」。
+  var relayStage = '';
+  var relayCandN = 0;
   // 4.6.8：请求账本。一首歌到底打出去多少个请求，以前只能靠数日志猜；现在每次
   // relayFetch 和每条通道各记一笔，「relay 用时」那行末尾直接写出来，调参有依据。
   var relayReqN = 0;
@@ -8074,6 +8242,10 @@ module.exports.activate = function (coda) {
   var relayReqB0 = 0;             // 这一首开始时的请求计数（relayResolve 开头记一笔）
   function relayLeftReq() { return RELAY_REQ_BUDGET - (relayReqN - relayReqB0); }
   /** 额度 → 这一轮最多问几家通道（0 表示这轮别再问了） */
+  // 4.8.4：收工之后 / 额度见底之后还想开腿的次数（日志里要说清为什么没开）
+  var relaySkipN = 0;
+  function relayLegAllow() { return relayLeftReq() > 0; }
+
   function relayJobCap(left, n) {
     if (left <= 0) return 0;
     var cap = left >= 40 ? n : left >= 20 ? 3 : left >= 10 ? 2 : 1;
@@ -9261,6 +9433,7 @@ module.exports.activate = function (coda) {
 
   /** 「有候选但拿不到播放地址」的按源计数，用来把失败原因说清楚 */
   var relayMissBy = {};
+  var relayLastNetDead = false;   // 4.7.8：这一首各家搜索是不是全都没答上来
   /** 本次搜索每个源进了几条池（候选 0 时说明「是没搜到，还是搜到全被判掉」） */
   var relayPoolBy = {};
   var relayCrossScriptSkip = 0;
@@ -9358,6 +9531,31 @@ module.exports.activate = function (coda) {
     }
   }
 
+  // 4.7.8：「没找到」以前只写 info，导出的日志里根本没有这一行——真机上连续十次
+  // 「没有找到同一首歌」，是搜索超时还是各源都回了 0 条，谁也说不清（info 不进日志文件）。
+  // 现在按家记一笔：几条候选、还是这一家整个问崩了，失败时一句话说清。
+  var relayProvStat = {};
+  var RELAY_PROV_NAME = { netease: '网易云', migu: '咪咕', kuwo: '酷我', kg: '酷狗', qq: 'QQ', qs: '汽水' };
+  function relayProvHit(name, n) {
+    var st = relayProvStat[name] || (relayProvStat[name] = { n: 0, err: 0 });
+    if (n < 0) st.err++;
+    else st.n += n;
+  }
+  function relayProvNote(list) {
+    var parts = [];
+    var names = (list && list.length) ? list : relayProviderList();
+    for (var i = 0; i < names.length; i++) {
+      var nm = names[i];
+      var st = relayProvStat[nm];
+      var label = RELAY_PROV_NAME[nm] || nm;
+      if (!st) { parts.push(label + ' 没轮上'); continue; }
+      if (!st.n && st.err) parts.push(label + ' 问崩了');
+      else if (!st.n) parts.push(label + ' 0 条');
+      else parts.push(label + ' ' + st.n + ' 条' + (st.err ? '／崩 ' + st.err : ''));
+    }
+    return parts.join(' / ');
+  }
+
   async function relayQueryPool(queries, timeoutMs, providers, want, softMs) {
     var list = (providers && providers.length) ? providers : relayProviderList();
     var seen = {}, out = [];
@@ -9387,12 +9585,15 @@ module.exports.activate = function (coda) {
           : name === 'qq' ? qqSearch(queries[q], timeoutMs)
           : name === 'qs' ? qsSearch(queries[q], timeoutMs)
           : miguSearch(queries[q], timeoutMs);
-        tasks.push(pr.then((function (key) {
+        tasks.push(pr.then((function (key, pname) {
           return function (rows) {
             searchMemSet(key, rows);
+            relayProvHit(pname, (rows || []).length);
             addRows(rows);
           };
-        })(memKey), function () { }));
+        })(memKey, name), (function (pname) {
+          return function () { relayProvHit(pname, -1); };   // -1：这一家这一句问崩了（超时/风控/连不上）
+        })(name)));
       }
     }
     var finished = false;
@@ -9512,7 +9713,7 @@ module.exports.activate = function (coda) {
   }
 
   /** 两源一起搜（带艺人一轮 + 只搜歌名一轮），按 relayScore 从高到低 */
-  async function relayRanked(item, timeoutMs, budgetMs, providers, noCross) {
+  async function relayRanked(item, timeoutMs, budgetMs, providers, noCross, quick) {
     var started = Date.now();
     var budget = budgetMs || RELAY_SEARCH_BUDGET_MS;
     var want = relayWant(item);
@@ -9551,7 +9752,9 @@ module.exports.activate = function (coda) {
     // 而它每次都要按平台数再发一遍（4~5 家），等于一半请求都花在重复召回上。
     // 现在给第一条 300ms：已经拿到强候选（≥300 分）就不发裸名；给了 0 条或者
     // 全是弱候选才立刻补上。日志里那句「一轮 relay 25 个请求」就是这么省下来的。
-    var poolTask = relayQueryPool([queries[0]], Math.min(timeoutMs || 2600, 2600), providers, want, 700);
+    // 4.8.2：给别人平台的曲目当音源时，第一轮「等强候选」的 700ms 就是整首歌的地板
+    // （真机《老街》搜索 710ms，其中 700ms 是这一等在等）——这类曲目压到 420ms。
+    var poolTask = relayQueryPool([queries[0]], Math.min(timeoutMs || 2600, 2600), providers, want, quick ? 420 : 700);
     var tailTask = null;
     var startTail = function () {
       if (tailTask || queries.length < 2) return null;
@@ -9810,15 +10013,20 @@ module.exports.activate = function (coda) {
   // 匹配仍然由本插件的 relayRanked 负责：先认出「同一条录音」，再让它换个地址。
   // 2.8.1：每平台按实测「先出真无损的那家」排前面，最多 4~5 条通道，
   // 免得一次播放扇出十几条请求互相抢带宽；星尘补 QQ/咪咕，非常刀补酷我的极高码率。
+  // 4.9.0：这张表按「真网 34 家 × 4 首歌」的实测重排过一次（不是拍脑袋）：
+  //   · 网易：只有一家给得出 24bit（2678~2914kbps），其余家是 777~1567 的 16bit → 它排第一。
+  //   · 酷狗：同一家给 3394kbps，别家 773 → 也排第一。
+  //   · 咪咕：只有一家给到 1466kbps（另几家只回 128k）→ 那家排第一。
+  //   · 星尘 这一阵四首歌全超时（真机上也被连着冷却两次）→ 从先锋位挪到每块最后，等它活过来账本自己会把它提上去。
   var LX_ORDER = [
-    ['qq', 'yuzhou'], ['qq', 'xingchen'], ['qq', 'anny'], ['qq', 'shiguang'],
-    ['kg', 'xingchen'], ['kg', 'anny'], ['kg', 'yuzhou'], ['kg', 'xinghai'],
-    ['netease', 'xingchen'], ['netease', 'xinghai'], ['netease', 'yuzhou'], ['netease', 'shiguang'], ['netease', 'anny'],
+    ['qq', 'yuzhou'], ['qq', 'anny'], ['qq', 'shiguang'], ['qq', 'xingchen'],
+    ['kg', 'yuzhou'], ['kg', 'anny'], ['kg', 'xinghai'], ['kg', 'xingchen'],
+    ['netease', 'yuzhou'], ['netease', 'xinghai'], ['netease', 'anny'], ['netease', 'shiguang'], ['netease', 'xingchen'],
     ['kuwo', 'feichangdao'], ['kuwo', 'hyw'], ['kuwo', 'yuzhou'], ['kuwo', 'anny'],
     // 4.6.4：咪咕原来只有 4 条。实测（真网探针）能给咪咕 flac 的只有星海(≈300ms)和拾光(≈870ms)，
     // 星尘给无效地址、宇宙无链接、HYW 调度 502、非常刀全失败 —— 好用的排前面，
     // 剩下的留在尾部当廉价兜底（失败也就几十毫秒）。
-    ['migu', 'xinghai'], ['migu', 'shiguang'], ['migu', 'xingchen'], ['migu', 'yuzhou'],
+    ['migu', 'shiguang'], ['migu', 'xinghai'], ['migu', 'yuzhou'], ['migu', 'xingchen'],
     ['migu', 'hyw'], ['migu', 'feichangdao'],
     // 4.6.4：汽水这四条链路一直空着。实测星海四档都能出（128k/320k/flac/master 四个地址互不相同），
     // 宇宙只给 128k，HYW 那边 qs 通道没启用、非常刀全失败，所以按实测成功率排序。
@@ -9943,6 +10151,19 @@ module.exports.activate = function (coda) {
   var LX_QUALITY_STEP_MS = 700;  // 无损还没回来时，多久后同时开 320k 那条腿
   var LX_LOW_KBPS = 64;          // 低于这个码率当「试听片段 / 死链」丢掉
   var LX_HI_KBPS = 600;          // 高于这个码率当无损（真 FLAC 都在 850+）
+  // 4.9.0：同为「无损」标签，重量能差 3~4 倍。实测（真网 34 家对照）：
+  //   网易 一家给 2678~2914kbps，其余家只给 777~1567；酷狗 一家 3394，其余 773。
+  // 以前第一条无损到手就交卷，于是「母带」经常是 773kbps 那条 16bit 的。
+  // 既然重量还差一截、而那家重的已经发出去了，就多等一小会儿把它接住。
+  var LX_HEAVY_KBPS = 2000;      // 到这个码率就算「重的那条」，不必再等
+  var LX_HEAVY_WAIT_MS = 220;    // 等重的那条最多等多久
+  // 4.9.1：要的是母带，抢地址这一枪以前 150ms 就交卷（用的是 320k 那条），母带常常只差 0.2~0.3 秒
+  // 就落在「先交能播的」后面，用户看到的就是「期望母带、实际标准」。
+  // 4.9.3：直接读宿主源码（AudioSourceResolver.QualityRace.window = 6 秒）确认——宿主拿到「没到期望档」
+  // 的答案并不会立刻收，还会再等整整 6 秒看有没有更好的；给脚本的取流超时也有 25 秒。原先按「只等 1.2 秒」
+  // 收卷，是自己把自己卡死了。现在把等待放进宿主真实的窗口里：母带那条腿还在跑就等它，最多等到进门后 5.4 秒
+  // （比宿主的 6 秒提前 0.6 秒交卷，留出脚本回话的余量）。
+  var LX_MASTER_WAIT_MS = 5400;  // 要母带时，最多等到进门第几毫秒（含搜索那一段）
   var lxSlots = null;
   var lxBootTask = null;
 
@@ -10347,10 +10568,11 @@ module.exports.activate = function (coda) {
     var seen = 0;
     try {
       var head = await relayFetch(url, { method: 'HEAD', timeout: budget });
-      if (head.status >= 200 && head.status < 400) return { ok: true, status: head.status, url: url };
+      // 4.7.7：HEAD 顺手就把大小带回来（content-length），别等下面 lxMeta 再叩一次同一颗头。
+      if (head.status >= 200 && head.status < 400) return { ok: true, status: head.status, url: url, bytes: Number(head.length) || 0 };
       seen = head.status || 0;
       if (head.status && head.status !== 405 && head.status !== 403) {
-        return { ok: false, status: head.status, url: url };
+        return { ok: false, status: head.status, url: url, bytes: 0 };
       }
     } catch (eH) { }
     try {
@@ -10359,10 +10581,26 @@ module.exports.activate = function (coda) {
         headers: { 'Range': 'bytes=0-1023', 'Accept': '*/*', 'User-Agent': RELAY_UA_PLAYER },
         timeout: budget,
       });
-      if (got.status >= 200 && got.status < 400) return { ok: true, status: got.status, url: url };
+      if (got.status >= 200 && got.status < 400) {
+        // 206 的 content-length 只是这一小段的长度，真身大小在 content-range 的斜杠后面
+        var total = lxRangeTotal(got.range || got.length);
+        return { ok: true, status: got.status, url: url, bytes: total };
+      }
       seen = got.status || seen;
     } catch (eG) { }
-    return { ok: false, status: seen, url: url };
+    return { ok: false, status: seen, url: url, bytes: 0 };
+  }
+
+  /** 「bytes 0-1023/6713375」→ 6713375；没有 total 就当 0 */
+  function lxRangeTotal(v) {
+    var s = String(v == null ? '' : v);
+    var m = /\/(\d+)\s*$/.exec(s);
+    if (m) return Number(m[1]) || 0;
+    if (/^\d+$/.test(s)) {             // 传进来的是 content-length
+      var n = Number(s) || 0;
+      return n > 4096 ? n : 0;         // 1024/2048 那种是这段的长度，不是整条
+    }
+    return 0;
   }
 
   /** 同 lxPickPlayable，但把「为什么不算活」带出来（status=0 表示根本没连上） */
@@ -10459,8 +10697,13 @@ module.exports.activate = function (coda) {
     }
     if (!url) throw new Error(label + '没地址');
     // 量一下这份文件有多重，判断它到底是无损还是 320k
+    // 4.7.7：验链那一步的 HEAD 已经把 content-length 带回来了，这里就别再叩一遍同一颗头
+    //（真机上一首歌对同一个 CDN 发 7 个请求，其中两个就是这一对重复的 HEAD）。
     var meta = { ok: unverified, bytes: 0 };
-    if (!unverified) meta = await lxMeta(url, Math.min(budget, LX_PROBE_MS));
+    if (!unverified) {
+      var preBytes = (pick && pick.bytes) || 0;
+      meta = preBytes > 4096 ? { ok: true, bytes: preBytes } : await lxMeta(url, Math.min(budget, LX_PROBE_MS));
+    }
     var kbps = meta.bytes && durSec ? Math.round(meta.bytes * 8 / durSec / 1000) : 0;
     var tier = lxTierOfKbps(kbps, want);
     if (!tier) throw new Error(label + '只给了片段(' + kbps + 'k)');
@@ -10485,6 +10728,18 @@ module.exports.activate = function (coda) {
         try { coda.log.info('内置源：' + (LX_LABEL[ch] || ch) + ' 恢复（冷却结束，重新入列）'); } catch (eR) { }
       }
       h.nf = 0; h.until = 0; h.why = '';
+      // 能出地址就说明这条路通了：共享冷却和这家通道在别的平台上的冷却一起解掉。
+      // 反过来说，超时那几次是网络层的事，一家通了就没必要让它在别的平台继续罚站。
+      try {
+        var suf = ':' + String(ch || '');
+        for (var hk in lxHealth) {
+          if (!Object.prototype.hasOwnProperty.call(lxHealth, hk)) continue;
+          if (hk !== suf && hk.slice(-suf.length) !== suf) continue;
+          var hh = lxHealth[hk];
+          if (!hh) continue;
+          hh.until = 0; hh.nf = 0; hh.why = '';
+        }
+      } catch (eG2) { }
       lxPerfSave();
       return;
     }
@@ -10496,6 +10751,14 @@ module.exports.activate = function (coda) {
     if (h.nf >= LX_COOL_FAILS && !(h.until > Date.now())) {
       h.until = Date.now() + LX_COOL_MS;
       h.nf = 0;
+      // 4.7.6：连不上是网络层的事，跟曲目来自哪个平台无关。真机上同一家通道在
+      // 一个平台冷却 10 分钟，五分钟后换个平台又被问、又连挂 3 次，等于白等三次超时。
+      // 这里同时写一条共享冷却（键 '*'），各平台的账本仍旧各记各的。
+      try {
+        var gKey = lxPerfKey('*', ch);
+        var gHit = lxHealth[gKey] || (lxHealth[gKey] = { ok: 0, fail: 0, ms: 0, nf: 0, until: 0, why: '' });
+        gHit.until = h.until; gHit.why = h.why; gHit.at = Date.now(); gHit.nf = 0;
+      } catch (eG) { }
       try {
         coda.log.warn('内置源：' + (LX_LABEL[ch] || ch) + ' 连续 ' + LX_COOL_FAILS + ' 次没连上（' +
           h.why + '），先冷却 ' + Math.round(LX_COOL_MS / 60000) + ' 分钟');
@@ -10506,8 +10769,12 @@ module.exports.activate = function (coda) {
 
   /** 这个通道在这个平台上是不是正在冷却期 */
   function lxCooling(pf, ch) {
+    var now = Date.now();
     var h = lxHealth[lxPerfKey(pf, ch)];
-    return !!(h && h.until && h.until > Date.now());
+    if (h && h.until && h.until > now) return true;
+    if (pf === '*') return false;
+    var g = lxHealth[lxPerfKey('*', ch)];     // 4.7.6：任平台判定的连不上，这一轮都不问
+    return !!(g && g.until && g.until > now);
   }
 
   function altOrder() {
@@ -10579,7 +10846,11 @@ module.exports.activate = function (coda) {
    *   3) 谁给的无损先到就定案；只有 320k 时，再等 900ms 看有没有无损，没有就用它。
    * 只认 netease/qq/kuwo/kg/migu 五种候选——通道要的是对方平台的 id。
    */
-  async function altStream(cand, deadline, wantHi, want, wantTier) {
+  async function altStream(cand, deadline, wantHi, want, wantTier, quick, stopRef) {
+    // 4.8.4：这一轮只要有人把地址交上去了，其余候选/通道立刻收工。
+    // 真机日志里「请求 79 个（上限 64）」多出来的那十几个，全是拿到地址以后还在空转的腿。
+    var stopNow = function () { return !!(stopRef && stopRef.stop); };
+    if (stopNow()) return null;          // 4.8.4：这一轮已经有人交卷了，连问都不问
     var platform = cand && cand.provider;
     if (platform !== 'netease' && platform !== 'qq' && platform !== 'kuwo' && platform !== 'kg' && platform !== 'migu' && platform !== 'qs') return null;
     var id = String((cand && cand.id) || '');
@@ -10613,15 +10884,20 @@ module.exports.activate = function (coda) {
       if (keptJobs.length) jobs = keptJobs;
     }
     // 4.6.8：连着切歌时每家只问排在最前的那 2 条通道（altOrder 已按实测出地址的先后来排）
-    if (altFast && jobs.length > 2) jobs = jobs.slice(0, 2);
+    if (altFast && !quick && jobs.length > 2) jobs = jobs.slice(0, 2);
     // 4.7.4：按剩余额度收紧这一轮问几家。额度还宽就问满，紧了只问最靠前的几家——
     // 少了这几家也不会没有地址，真正出地址的往往就是排在前面的那两条。
     var reqCap = relayJobCap(relayLeftReq(), jobs.length);
-    if (!reqCap) return null;
+    if (!reqCap) { relaySkipN++; return null; }   // 4.8.4：额度见底，这一条候选干脆不问（日志要报出来）
     if (jobs.length > reqCap) jobs = jobs.slice(0, reqCap);
     var durSec = Math.max(30, Math.round(Number((cand && cand.ms) || 0) / 1000) || 240);
     var best = null, pending = 0, done = false, phase2 = false, phase3 = false;
     var lowTimer = null, lowTimer2 = null, tick = null, goodSince = 0;
+    // 4.9.0：这一轮里「重量级」那条腿还回不回来（只有它给得出 24bit）
+    var heavyCh = (platform === 'netease' || platform === 'kg') ? 'yuzhou' : '';
+    var heavyOut = !heavyCh || jobs.indexOf(heavyCh) < 0;
+    var lightAt = 0;
+    var heavyPending = function () { return !heavyOut; };
 
     return await new Promise(function (resolve) {
       var cleanup = function () {
@@ -10637,9 +10913,15 @@ module.exports.activate = function (coda) {
           best = hit;
           altLastBy = hit.ch;
         }
-        if (best && altHi(best.tier)) finish();
+        if (best && altHi(best.tier)) {
+          // 4.9.0：同是「无损」，手里这条还不够重、而那家重的还在路上 —— 给它 220ms
+          var thin = want === 'flac24bit' && (best.kbps || 0) > 0 && (best.kbps || 0) < LX_HEAVY_KBPS;
+          if (thin && heavyPending()) { if (!lightAt) lightAt = Date.now(); return; }
+          finish();
+        }
       };
       var fire = function (ch, type) {
+        if (stopNow() || !relayLegAllow()) { relaySkipN++; return; }
         pending++;
         relayReqN++;
         var tFire = Date.now();     // 4.6.9：这家从发问到给地址用了多久，记进排序账本
@@ -10650,6 +10932,7 @@ module.exports.activate = function (coda) {
             // 24-bit 那条腿出来的流按用户选的档回标（Hi-Res / 母带），
             // 否则宿主会把 ✓ 打在「无损」那行上，母带永远选不中。
             if (hit && type === 'flac24bit' && hit.tier === 'lossless') hit.tier = wantTier || 'jymaster';
+            if (ch === heavyCh) heavyOut = true;          // 4.9.0：重的那家已经回话了
             if (hit && hit.url) {
               lxHealthMark(platform, ch, '', true);      // 4.6.3：能出地址就是活的
               lxPerfMark(platform, ch, true, Date.now() - tFire);
@@ -10678,7 +10961,7 @@ module.exports.activate = function (coda) {
       if (wantHi && firstType !== '320k') {
         // 无损那条腿可能要等 3 秒（酷我），先让 320k 兜底跑起来，最后仍按音质挑
         lowTimer = setTimeout(function () {
-          if (done || phase2) return;
+          if (done || phase2 || stopNow()) return;
           phase2 = true;
           // 4.7.4：后两轮只补排在最前的两家。以前是全部 jobs 再来一遍，
           // 等于把前三轮的问询量乘了三倍——真机上那 116 个请求多半就是这么来的。
@@ -10688,19 +10971,23 @@ module.exports.activate = function (coda) {
           //（真机：咪咕《皇后大道东》暗夜 · flac 三家全拒，320k 也空手），
           // 128k 几乎是它们最后还肯给的档位——听感差一点总比「无法播放」强。
           lowTimer2 = setTimeout(function () {
-            if (done || phase3) return;
+            if (done || phase3 || stopNow()) return;
             phase3 = true;
             if (relayLeftReq() < RELAY_REQ_LEG_MIN) return;   // 4.7.4：额度见底就别开第三轮
             jobs.slice(0, 1).forEach(function (ch) { if (!done) fire(ch, '128k'); });
           }, LX_QUALITY_STEP_MS);
         }, LX_QUALITY_STEP_MS);
       }
-      // 已经有 320k 到手、无损还在路上时，最多再等 900ms
+      // 已经有 320k 到手、无损还在路上时，最多再等一会儿。
+      // 4.8.0：咪咕那几条腿根本给不出无损（toneFlag 从 PQ 到 ZQ 实测回的都是同一条
+      // MP3_128），以前照样陪它等 900ms，等于白白错过宿主那一秒的窗口；这一家只等 300ms。
+      var hiWaitMs = (platform === 'migu') ? 300 : 900;
       tick = setInterval(function () {
         if (done) return;
+        if (lightAt && (Date.now() - lightAt >= LX_HEAVY_WAIT_MS || !heavyPending())) { finish(); return; }
         if (best && !altHi(best.tier)) {
           if (!goodSince) goodSince = Date.now();
-          if (Date.now() - goodSince > 900) finish();
+          if (Date.now() - goodSince > hiWaitMs) finish();
         }
         if (Date.now() > deadline + 200) finish();
       }, 100);
@@ -11194,34 +11481,56 @@ module.exports.activate = function (coda) {
   }
 
   /** 认歌 + 取流一把做完；拿不到回 null（不抛） */
-  async function wyResolve(want, deadline, quality) {
+  async function wyResolve(want, deadline, quality, known) {
     if (!want || !want.title) return null;
     var wq = qualityWant(quality);
     var br = wq === '128k' ? 128000 : 320000;
     var arts = want.artists || [];
     var queries = [want.title + (arts[0] ? (' ' + arts[0]) : '')];
     if (arts.length) queries.push(want.title);
-    var picks = [];
-    for (var i = 0; i < queries.length; i++) {
-      if (deadline - Date.now() < 700) break;
-      var rows = [];
-      try { rows = await yxSearchNetease(queries[i], Math.min(1800, Math.max(700, deadline - Date.now()))); }
-      catch (eS) { rows = []; }
-      picks = yxRank([rows], want);
-      if (picks.length) break;
-    }
-    if (!picks.length) return null;
-    for (var p = 0; p < picks.length && p < 2; p++) {
-      if (deadline - Date.now() < 600) break;
-      var got = null;
-      try { got = await wyUrlOf(picks[p].id, br, deadline); } catch (eU) { got = null; }
-      if (got) {
-        return {
-          url: got.url, cand: picks[p], channel: 'wy',
-          quality: got.br >= 300000 ? 'exhigh' : 'standard',
-          format: 'mp3', bitrate: got.br,
-        };
+    // 4.9.4：接力那一轮已经把网易搜过了（relayRanked 的候选池就含网易），这里又照同一组
+    // 查询再搜一遍，等于同一首歌白打两三个搜索请求、还要多等一次往返。候选认出来了就先
+    // 拿它的 id 直接问地址；只有它给不出、时间又还够，才退回自己搜。
+    var picks = (known && known.length) ? known.slice(0, 2) : [];
+    var selfSearched = false;
+    var searchOwn = async function () {
+      if (selfSearched) return picks;
+      selfSearched = true;
+      for (var i = 0; i < queries.length; i++) {
+        if (deadline - Date.now() < 700) break;
+        var rows = [];
+        try { rows = await yxSearchNetease(queries[i], Math.min(1800, Math.max(700, deadline - Date.now()))); }
+        catch (eS) { rows = []; }
+        var got2 = yxRank([rows], want);
+        if (got2.length) { picks = got2; break; }
       }
+      return picks;
+    };
+    var ask = async function () {
+      for (var p = 0; p < picks.length && p < 2; p++) {
+        if (deadline - Date.now() < 600) break;
+        var got = null;
+        try { got = await wyUrlOf(picks[p].id, br, deadline); } catch (eU) { got = null; }
+        if (got) {
+          return {
+            url: got.url, cand: picks[p], channel: 'wy',
+            quality: got.br >= 300000 ? 'exhigh' : 'standard',
+            format: 'mp3', bitrate: got.br,
+          };
+        }
+      }
+      return null;
+    };
+    if (!picks.length) await searchOwn();
+    if (!picks.length) return null;
+    var hit = await ask();
+    if (hit) return hit;
+    // 拿候选池里的 id 问不出地址（锁区/风控/那条是试听）时，再自己搜一次——
+    // 只是把「本来第一件事就做的重复搜索」挪到失败之后，成功路径上省掉一整轮。
+    if (known && known.length) {
+      picks = [];
+      await searchOwn();
+      if (picks.length) return await ask();
     }
     return null;
   }
@@ -11263,11 +11572,49 @@ module.exports.activate = function (coda) {
   }
 
   /**
+   * 4.8.1：抢地址这一枪提前收了之后，还没回来的高音质腿不浪费——
+   * 谁最后给了无损/母带，就把它塞进这首的 24bit 缓存，切档或重播立刻拿到。
+   */
+  function relayParkHi(pros, id, title) {
+    if (!id || !pros || !pros.length) return;
+    pros.forEach(function (p) {
+      try {
+        Promise.resolve(p).then(function (h) {
+          try {
+            if (!h || !h.stream) return;
+            if (streamRank(h.stream) < 3) return;
+            if (relayHiCache[id]) return;
+            relayHiCache[id] = {
+              at: Date.now(),
+              urlAt: Date.now(),
+              value: {
+                ch: h.stream.ch || '',
+                url: h.stream.url,
+                quality: h.stream.quality || 'jymaster',
+                format: h.stream.format || '',
+                bitrate: h.stream.bitrate || 0,
+                durationMs: h.stream.durationMs || 0,
+                title: h.stream.title || ''
+              }
+            };
+            coda.log.warn('relay: 《' + title + '》先交了能播的，母带晚到一步，已存进缓存（切档即用）');
+            relayDiskTouch();     // 4.9.2：这条也落盘，宿主重启后还能接着用
+          } catch (ePk) { }
+        }).catch(function () { });
+      } catch (eP2) { }
+    });
+  }
+
+  /**
    * 3.2.0：多个源一起抢地址，按音质定案（无损 > 320k > 128k）。
    * 以前只有「自家地址 vs 内置源」两家在抢，映匣只能等它们全挂才上场；
    * 现在映匣也是选手之一，谁先给出高音质用谁。
    */
-  async function raceSources(pros, graceMs) {
+  function hiAliveNow(done, hiIdx) {
+    return (hiIdx == null || hiIdx < 0) ? true : !done[hiIdx];
+  }
+
+  async function raceSources(pros, graceMs, quick, hiUntil, hiIdx) {
     var list = [], done = [], ps = [], i;
     for (i = 0; i < pros.length; i++) {
       list.push(null); done.push(false);
@@ -11285,11 +11632,20 @@ module.exports.activate = function (coda) {
       }
       if (best >= 3) break;                       // 无损到手，不再等别家
       if (allDone) break;
-      if (any && Date.now() - t0 >= graceMs) break;   // 先有低音质，最多再等 grace 看有没有无损
-      if (Date.now() - t0 >= graceMs + 3400) break;
+      // 4.8.1：给别人平台的曲目当音源时，宿主那一轮只肯等到 1 秒上下——先有能播的就交，
+      // 别为了等母带把整首拖到窗口外面（真机：老街 2.2 秒才定案，宿主 1.0~1.2 秒就记了失败）。
+      if (any && Date.now() - t0 >= (quick ? 150 : graceMs)) {
+        // 4.9.1：要母带、手里这条还不够重、外面还有腿在跑——再等，但不超过进门后的总预算
+        // 4.9.1：只有「能给 24bit 的那条腿」还在跑时才值得等；它已经回来了却没有母带，立刻交卷
+        var hiAlive = (hiIdx == null || hiIdx < 0) ? true : !done[hiIdx];
+        if (quick && hiUntil && best < 3 && hiAlive && Date.now() < hiUntil) { await relaySleep(60); continue; }
+        break;
+      }
+      // 4.9.3：连「一条能播的都还没有」时，也别在母带腿还在跑的时候提前收卷
+      if (Date.now() - t0 >= graceMs + 3400 && !(quick && hiUntil && hiAliveNow(done, hiIdx) && Date.now() < hiUntil)) break;
       await relaySleep(60);
     }
-    try { await Promise.race([Promise.all(ps), relaySleep(400)]); } catch (e) { }
+    try { await Promise.race([Promise.all(ps), relaySleep(quick ? 80 : 400)]); } catch (e) { }
     var pick = null, pickRank = -1;
     for (i = 0; i < list.length; i++) {
       if (!list[i]) continue;
@@ -11319,15 +11675,16 @@ module.exports.activate = function (coda) {
 
   var ALT_CAND_STAGGER_MS = 450;   // 候选之间不再排队等：前一条过了 450ms 还没给出可用档，后一条就起跑
 
-  async function relayAltPass(cands, deadline, quality) {
+  async function relayAltPass(cands, deadline, quality, quick) {
     if (!cands || !cands.length) return null;
+    var stopRef = { stop: false };   // 4.8.4：有人给了地址就全体收工
     var want = qualityWant(quality);
     var wantHi = want !== '320k' && want !== '128k';
     // 24-bit 一律回标母带：菜单里只留了母带那一行，回标 hires 会让 ✓ 悬空
     var wantTier = 'jymaster';
     // 拿到不低于所选档的流就收，别为了找更好的再耗三条候选
     var wantRank = want === '128k' ? 1 : (want === '320k' ? 2 : 3);
-    var list = cands.slice(0, 4);
+    var list = cands.slice(0, quick ? 6 : 4);
     var fallback = null;
     // 2.9.8：以前是「候选一等到死才轮到候选二」——320k 档上真机实测要 4.5 秒（宇宙那条
     // 酷狗腿很慢，别家 0.4 秒就能给）。现在改成梯队：第一个立刻发，之后每 450ms 起一个，
@@ -11338,6 +11695,7 @@ module.exports.activate = function (coda) {
       var finish = function (v) {
         if (finished) return;
         finished = true;
+        stopRef.stop = true;
         stop();
         resolve(v || fallback);
       };
@@ -11353,7 +11711,7 @@ module.exports.activate = function (coda) {
         var cand = list[started++];
         pending++;
         var p = null;
-        try { p = altStream(cand, deadline, wantHi, want, wantTier); } catch (e0) { p = null; }
+        try { p = altStream(cand, deadline, wantHi, want, wantTier, quick, stopRef); } catch (e0) { p = null; }
         if (!p || !p.then) { pending--; return; }
         p.then(function (s) {
           pending--;
@@ -11369,7 +11727,13 @@ module.exports.activate = function (coda) {
           if (!finished && pending <= 0 && started >= list.length) finish(null);
         });
       };
-      startOne();
+      if (quick) {
+        // 4.8.2：给别人平台当音源时不等梯队，候选一上来就全发——真机上顺着 450ms 排队，
+        // 排在第 4 位的通道还没轮到，宿主那一轮已经结束了。
+        while (started < list.length) startOne();
+      } else {
+        startOne();
+      }
       timer = setInterval(function () {
         if (finished) { stop(); return; }
         if (started >= list.length) { if (pending <= 0) finish(null); return; }
@@ -11505,7 +11869,7 @@ module.exports.activate = function (coda) {
     } catch (e0) { return null; }
   }
 
-  async function relayRankedCached(item) {
+  async function relayRankedCached(item, quick) {
     var id = relayItemKey(item);   // 4.6.7：带曲目指纹，别让别的平台的同 id 曲目吃到别人的候选
     var hit = id ? relayRankCache[id] : null;
     if (hit && Date.now() - hit.at < RELAY_RANK_MS) {
@@ -11515,7 +11879,7 @@ module.exports.activate = function (coda) {
       relayLastClose = hit.close || '';
       return hit.rows;
     }
-    var rows = await relayRanked(item);
+    var rows = await relayRanked(item, 0, 0, null, false, quick);
     if (id && rows && rows.length) {
       if (Object.keys(relayRankCache).length > 200) relayLruTrim(relayRankCache, 150);
       relayRankCache[id] = {
@@ -11549,6 +11913,18 @@ module.exports.activate = function (coda) {
       keys.sort(function (a, b) { return (relayCache[b].at || 0) - (relayCache[a].at || 0); });
       var out = {};
       for (var i = 0; i < keys.length && i < RELAY_DISK_CAP; i++) out[keys[i]] = relayCache[keys[i]];
+      // 4.9.2：晚到的那条 24bit 也要落盘。以前它只在内存里，宿主一重启就没了，
+      // 于是同一首又得从 320k 重新熬一遍（酷狗那条腿要 5 秒，永远赶不上宿主那一轮）。
+      var hn = 0;
+      for (var hk in relayHiCache) {
+        if (!Object.prototype.hasOwnProperty.call(relayHiCache, hk)) continue;
+        if (hn >= 120) break;
+        var he = relayHiCache[hk];
+        if (!he || !he.value || !he.value.url) continue;
+        if (now - (he.at || 0) >= RELAY_OK_MS) continue;
+        out['hi|' + hk] = he;
+        hn++;
+      }
       coda.storage.set(RELAY_DISK_KEY, JSON.stringify(out));
     } catch (eDS) { }
   }
@@ -11575,6 +11951,11 @@ module.exports.activate = function (coda) {
         var e = obj[k];
         if (!e || !e.value || !e.value.url) continue;
         if (now - (e.at || 0) >= RELAY_OK_MS) continue;          // 半小时前的地址早就烂了
+        if (k.indexOf('hi|') === 0) {
+          var hid = k.slice(3);
+          if (hid && !relayHiCache[hid]) { relayHiCache[hid] = e; n++; }
+          continue;
+        }
         if (relayCache[k]) continue;                             // 内存里这份更新，别盖回去
         relayCache[k] = e;
         relayCacheCount++;
@@ -11609,16 +11990,28 @@ module.exports.activate = function (coda) {
 
   async function relayResolve(item, quality) {
     var id = relayItemKey(item);   // 4.6.7：id|指纹，聚合模式下各平台曲目共用缓存也不会互相顶掉
+    var tGS0 = Date.now();         // 4.7.8：没找到时那行日志要报「整首花了多久」
+    var tEnter = tGS0;             // 4.9.1：要母带时「多等一会儿」的总预算从进门算起
     var tReq0 = relayReqN;         // 4.6.8：这一首打出去多少请求，末尾那行日志要报
     relayReqB0 = tReq0;            // 4.7.4：预算也从这里算起
     var title = String((item && item.title) || '');
-    if (!title) return null;
+    relayStage = '拿歌名';
+    relayCandN = 0;
+    if (!title) {
+      // 4.8.0：以前这里一声不响就回 null，真机上看到的是「0.0 秒失败、零日志」。
+      logOnce('notitle:' + id, 'relay: 宿主给的这条没有歌名，认不了（id ' + (id || '空') + '）', 60 * 1000);
+      return null;
+    }
     relayDiskLoad();     // 4.6.6：先把上次落盘的地址捞回来，命中就不必再搜
+    trimSmallCaches();   // 4.9.4：顺手把几个没有上限的小缓存收一收（30 秒最多一次）
     relayMissBy = {};
+    relayProvStat = {};
+    relayLastNetDead = false;
     altWhy = {};
     altLastBy = '';
     lxUnverified = {};
     relayShortSkip = 0;
+    relaySkipN = 0;
     relayCrossScriptSkip = 0;
     relayArtistSkip = 0;
     relayLastCover = '';
@@ -11655,11 +12048,16 @@ module.exports.activate = function (coda) {
       cached = null;
     }
     // 母带档：先看这首曲有没有现成的 24bit 地址（上一步在无损档取到的那条就是它）
-    if (!cached && id && qualityWant(quality) === 'flac24bit') {
+    // 4.9.2：这里以前有个 `!cached` —— 母带档上一轮只拿到了 320k 时，那条 320k 也是按
+    // 母带这个 key 存下的，于是下一次进来「有缓存」就 0.2 秒把 320k 又还回去，明明手里
+    // 已经攥着那首的 24bit（晚到那条早就进了 hi 缓存）。现在只要缓存里那条不是母带，
+    // 就优先用 hi 缓存里那条。
+    if (id && qualityWant(quality) === 'flac24bit') {
       var hi = relayHiCache[id];
-      if (hi && Date.now() - hi.at < RELAY_OK_MS && hi.value && (!hi.value.cover || relayCoverOn())) {
+      var hiWins = !cached || !cached.value || streamRank(cached.value) < 3;
+      if (hi && hiWins && Date.now() - hi.at < RELAY_OK_MS && hi.value && (!hi.value.cover || relayCoverOn())) {
         if (await relayCachedAlive(hi)) {
-          coda.log.info('relay: 命中缓存（同曲 24bit 复用）', title);
+          coda.log.info('relay: 命中缓存（同曲 24bit 复用' + (cached && cached.value ? '，优先于手里那条低档' : '') + '）', title);
           return hi.value;
         }
         coda.log.warn('relay: 同曲 24bit 地址已失效（' + relayDeadNote() + '），换通道重取', title);
@@ -11667,7 +12065,8 @@ module.exports.activate = function (coda) {
         try { delete relayHiCache[id]; } catch (eHi) { }
       }
     }
-    if (cached && Date.now() - cached.at < (cached.value ? RELAY_OK_MS : RELAY_MISS_MS)) {
+    var cachedTtl = cached ? (Number(cached.ttl) || (cached.value ? RELAY_OK_MS : RELAY_MISS_MS)) : 0;
+    if (cached && Date.now() - cached.at < cachedTtl) {
       if (cached.value && (!cached.value.cover || relayCoverOn())) {
         if (await relayCachedAlive(cached)) {
           coda.log.info('relay: 命中缓存', title);
@@ -11684,20 +12083,36 @@ module.exports.activate = function (coda) {
           try { delete relayHiCache[id]; } catch (eDel2) { }
         }
         cached = null;
-      } else if (!cached.value) return null;
+      } else if (!cached.value) {
+        // 4.7.6：宿主重试同一首时这里会 0 秒返回失败，日志里以前一行都没有，
+        // 看着像插件当场崩了。说明白：是上次的结论，什么时候再试。
+        try {
+          coda.log.warn('relay: 上次没找到，直接按缓存回绝（' + Math.max(0, Math.round((cachedTtl - (Date.now() - cached.at)) / 1000)) +
+            ' 秒后再试）· ' + title + (cached.soft ? ' · 当时是通道没给地址' : ' · 当时各源都没这条'));
+        } catch (eCm) { }
+        return null;
+      }
       // 缓存里是翻唱、开关已经关了 → 当没命中，重新按当前开关算
     }
 
     var want = relayWant(item);
-    if (!want) return null;
+    if (!want) {
+      // 4.8.0：认不了就回 null 以前也是静默的。歌名在、但艺人/时长组合被判成「认不了」时，
+      // 真机日志里同样是「0.0 秒失败、零日志」。
+      logOnce('nowant:' + id, 'relay: 这条的歌名/艺人凑不出可用的认歌条件《' + title + '》', 60 * 1000);
+      return null;
+    }
     var tRank = Date.now();
+    relayStage = '搜索';
     // 2.5.1：映匣的「认录音」跟自家搜索同时起跑。以前是自家候选全挂才开搜，真机日志里
     // 等于「搜索 828ms + 取流 807ms」，比自定义音源晚 0.3 秒出结果，宿主早用别人的源定案了，
     // 兜底永远白干。现在两边并行，结果仍然只在自家全挂、原站也不给地址时才采用。
     // 2.7.0：远端映匣那份兜底不再跑（宿主里一堆插件会抢，而且它的配置域名常被封）。
     // 换成插件内置的星海 / HYW / 安妮，候选一认出来就并行问地址。
-    var ranked = await relayRankedCached(item);
+    var ranked = await relayRankedCached(item, quickServe);
     var rankMs = Date.now() - tRank;
+    relayStage = '取流';
+    relayCandN = ranked.length;
 
     // 原版候选先抢，全挂了才轮到同曲录音：它永远不许抢在原版前面出声。
     // 1.6.9：以前这里按「前 8 条」截断，原版候选一多（网易云一次能给 8 条试听）
@@ -11718,6 +12133,14 @@ module.exports.activate = function (coda) {
     }
     var value = null;
     var tStream = Date.now();
+    // 4.8.2：宿主把别的平台的曲目交进来时（platform 不是本插件自己），这一轮大约只等到
+    // 1 秒上下，慢慢排队等于没上场。这类曲目一律「全员并发」：所有通道一次全发，
+    // 候选放宽到 6 条，汽水那条兜底也提前到第一波。
+    var quickServe = false;
+    try {
+      var pfIn = String((item && item.platform) || '');
+      quickServe = !!pfIn && pfIn !== 'applemusic';
+    } catch (eQs0) { quickServe = false; }
     // 3.2.0：映匣不再等所有人挂掉才上场——它跟自家地址、七个内置源**同时**去认录音、抢地址。
     // 真机上它给的是 874kbps 的 FLAC，跟内置源同档甚至更好，没有理由让它排在最后。
     var yxP = null;
@@ -11733,35 +12156,66 @@ module.exports.activate = function (coda) {
         .then(function (h) { return h ? yxWrap(h) : null; })
         .catch(function () { return null; });
     } catch (eYx0) { yxP = null; }
+    // 4.8.2：这类曲目本来就来自汽水，它的搜索最快、独占曲只有它有——以前排到「谁都没给地址」
+    // 才问，等它上场宿主早收摊了。现在第一波就发，和其它腿一起抢。
+    var qsP = null;
+    if (quickServe) {
+      try {
+        qsP = relayQsRescue(item, want, ranked, tStream + RELAY_STREAM_BUDGET_MS + 1200, quality)
+          .catch(function () { return null; });
+      } catch (eQp) { qsP = null; }
+    }
     var ownP = relayFirstStream(originals.slice(0, 4), tStream + RELAY_STREAM_BUDGET_MS, want.ms);
     // 内置源：候选刚认出来就并行问，不排到自家搜完之后（自家那条 VIP/风控经常要等满 2.6s）
     var lxP = null;
     try {
-      lxP = relayAltPass(originals, tStream + RELAY_STREAM_BUDGET_MS + 2600, quality);
+      lxP = relayAltPass(originals, tStream + RELAY_STREAM_BUDGET_MS + 2600, quality, quickServe);
     } catch (eLxP) { lxP = null; }
     // 3.7.0：网易云直连也上同一条赛道——它给的是 320k 直链、不用中转，比七个 lx 源更快落到 320k
     var wyP = null;
     try {
+      // 4.9.4：把候选池里已经认出来的网易条目直接交给直连那条腿，别让它再搜一遍
+      var wyKnown = [];
+      for (var wk0 = 0; wk0 < originals.length && wyKnown.length < 2; wk0++) {
+        var oc0 = originals[wk0];
+        if (oc0 && oc0.provider === 'netease' && oc0.id) {
+          wyKnown.push({ id: oc0.id, title: oc0.title || '', artists: oc0.artists || [], ms: oc0.ms || 0 });
+        }
+      }
       wyP = wyResolve({ title: title, artists: yxNames, ms: want.ms },
-        Math.max(tStream + RELAY_STREAM_BUDGET_MS, Date.now() + 2400), quality)
+        Math.max(tStream + RELAY_STREAM_BUDGET_MS, Date.now() + 2400), quality, wyKnown)
         .then(function (h) { return h ? wyWrap(h) : null; })
         .catch(function () { return null; });
     } catch (eWy0) { wyP = null; }
     var hits = null;
-    if (lxP || yxP || wyP) {
+    if (lxP || yxP || wyP || qsP) {
       // 2.8.0：自家地址和内置源并行，但按音质定案（128k 不抢无损）；3.2.0 起映匣也在这条赛道上
       var racers = [ownP];
       if (lxP) racers.push(lxP);
       if (yxP) racers.push(yxP);
       if (wyP) racers.push(wyP);
-      hits = await raceSources(racers, 1100);
+      if (qsP) racers.push(qsP);
+      // 4.8.1：宿主把别的平台的曲目交进来时那一轮大约只等到 1 秒；先交一份能播的，
+      // 晚到的更高档留在缓存里，用户切档/重播立刻拿到。
+      // 4.9.1：宿主期望母带（24bit）时，别让 320k 那条以 150ms 的速度抢先定案
+      var askMaster = false;
+      try { askMaster = qualityWant(quality) === 'flac24bit'; } catch (eAM) { askMaster = false; }
+      var hiIdx = lxP ? racers.indexOf(lxP) : -1;
+      hits = await raceSources(racers, 1100, quickServe, askMaster ? tEnter + LX_MASTER_WAIT_MS : 0, hiIdx);
+      if (quickServe && hits) {
+        relayParkHi(racers, relayItemKey(item), title);
+        if (streamRank(hits.stream) < 3) {
+          logOnce('fast:' + relayItemKey(item), 'relay: 等到' + (Date.now() - tEnter) + 'ms 母带还没回来，'
+            + '先把能播的交上去（' + (hits.quality || '未知档') + '）《' + title + '》', 60 * 1000);
+        }
+      }
     } else {
       hits = await ownP;
     }
     if (!hits) {
       // 2.4.25：原站认得出这条录音却不给地址（VIP 独占/锁区/风控）时，拿它的 id
       // 去问第三方解析通道。匹配没变，只是把同一条录音换成一条能播的地址。
-      hits = await relayAltPass(originals, Math.min(Date.now() + 3200, tStream + RELAY_STREAM_BUDGET_MS + 2600), quality);
+      hits = await relayAltPass(originals, Math.min(Date.now() + 3200, tStream + RELAY_STREAM_BUDGET_MS + 2600), quality, quickServe);
     }
     // 4.6.7：谁都没给地址时，汽水是唯一还没被问过的一家——它的独占曲（新歌、说唱、
     // 网络热歌）在别家平台根本不存在。以前只在「一条候选都没有」时搜它；候选有、
@@ -11872,8 +12326,14 @@ module.exports.activate = function (coda) {
       } else if (!value) {
         zeroNote = ' · 通道 ' + relayAltNote();
       }
-      coda.log.warn('relay 用时：搜索 ' + rankMs + 'ms · 取流 ' + streamMs + 'ms（候选 ' + ranked.length +
-        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）· 请求 ' + (relayReqN - tReq0) + ' 个（上限 ' + RELAY_REQ_BUDGET + '）');
+      // 4.8.0：这一行以前是 info，导出的日志只收 warn 以上，于是「搜了几毫秒、取流几毫秒、
+      // 打出去几个请求」在真机日志里一行都没有——每次只能看到宿主那句「没有找到同一首歌」。
+      // 改成 warn，按同一首 60 秒去重（宿主重试十次也只留一行）。
+      logOnce('cost:' + (id || title),
+        'relay 用时：搜索 ' + rankMs + 'ms · 取流 ' + streamMs + 'ms（候选 ' + ranked.length +
+        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）· 请求 ' + (relayReqN - tReq0) +
+        ' 个（上限 ' + RELAY_REQ_BUDGET + '）' + (relaySkipN > 0 ? ' · 收工后少开 ' + relaySkipN + ' 条' : '') +
+        '《' + title + '》', 60 * 1000);
     } catch (e0) { }
     // 4.6.6：把这些零碎的单源情况压成最多两行——哪几家「给了地址但没验过」、
     // 跳过了几条只给片段的候选。以前是一家里一行，一首歌能刷掉四五行日志。
@@ -11889,6 +12349,21 @@ module.exports.activate = function (coda) {
 
     
     altDemote = '';   // 3.4.4：降级只管这一轮，别渗到别的歌
+    // 4.7.8：候选 0 条有两种完全不同的原因——各家都回了 0 条（这条真没有，锁 5 分钟合理），
+    // 和各家一个都没答上来（网络崩了，锁 5 分钟等于白白放弃这首歌）。
+    try {
+      if (!value && !ranked.length) {
+        var plND = relayProviderList(), rowsND = 0, errND = 0, askND = 0;
+        for (var pND = 0; pND < plND.length; pND++) {
+          var stND = relayProvStat[plND[pND]];
+          if (!stND) { rowsND += 1; continue; }   // 没轮上就还有希望，别当网络崩
+          askND++;
+          rowsND += stND.n;
+          errND += stND.err;
+        }
+        relayLastNetDead = rowsND === 0 && errND > 0 && errND >= askND;
+      }
+    } catch (eND) { }
     if (ck) {
       if (relayCacheCount > 400 && !relayCache[ck]) {
         relayLruTrim(relayCache, 300);
@@ -11897,7 +12372,12 @@ module.exports.activate = function (coda) {
         relayCacheCount = live;
       }
       if (!relayCache[ck]) relayCacheCount++;
-      relayCache[ck] = { at: Date.now(), urlAt: Date.now(), value: value };
+      relayCache[ck] = {
+        at: Date.now(), urlAt: Date.now(), value: value,
+        // 4.7.6：没拿到地址时按原因给寿命——通道抽风只锁 1 分钟，真没这条才锁 5 分钟
+        ttl: value ? RELAY_OK_MS : ((relayLastNetDead || ranked.length) ? RELAY_SOFT_MISS_MS : RELAY_MISS_MS),
+        soft: !value && (relayLastNetDead || ranked.length > 0),
+      };
       if (value && value.url) relayDiskTouch();      // 4.6.6：真拿到地址才值得落盘
       // 只认真正的 24-bit（16bit flac 的 altRank 也是 3，但它不是 24bit，不能顶替母带）
       if (id && value && /^(jymaster|hires)$/i.test(String(value.quality || ''))) {
@@ -11921,12 +12401,19 @@ module.exports.activate = function (coda) {
           }
         } catch (eQ) { }
       }
-      coda.log.info(ranked.length
+      // 4.7.8：这两句原来是 info，导出的日志里一行都没有——真机上同一首歌连续十次
+      // 「没有找到同一首歌」，是搜索超时、还是各源都回了 0 条，事后完全看不出来。
+      // 现在用 warn 打，并且按同一首 90 秒去重（宿主重试十次也只留一句），
+      // 同时把每家这轮回了几条、有没有问崩带上。
+      var provNote = relayProvNote();
+      var tookMs = Date.now() - tGS0;
+      var missLine = ranked.length
         ? ('relay: 找到 ' + ranked.length + ' 个同曲候选，但没有可播地址（' + (missNote || '版权独占或风控') + '）' + qqHint)
-        : ('relay: 网易云 / 咪咕 / 酷我 / 酷狗都没有这条录音' +
+        : ('relay: 各家都没搜到这条录音（' + provNote + '）' +
           (relayLastCover ? ('；平台上只有翻唱/他人同名曲（' + relayLastCover +
             '），署名不是本尊，不放') : '') +
-          (relayLastClose ? ('；标题沾边被拒：' + relayLastClose) : '')), title);
+          (relayLastClose ? ('；标题沾边被拒：' + relayLastClose) : ''));
+      logOnce('miss:' + (id || title), missLine + ' · 用时 ' + tookMs + 'ms《' + title + '》', 90 * 1000);
     }
     return value;
   }
@@ -12490,6 +12977,39 @@ module.exports.activate = function (coda) {
     return '';
   }
 
+  // 4.9.5：AM 侧「这条曲目没有词」是稳定事实（14 天不会变）。以前每开一次播放页
+  // 都要先撞两次 404（锁国区时国区 + 内容区各一发，真机 856ms / 1160ms），
+  // 然后再交给跨源找词——等于每首歌白等 1~2 秒。这里按 catalog id 记负缓存。
+  var AM_LYR_MISS_KEY = 'am-lyrmiss:' + SESSION_SLOT;
+  var AM_LYR_MISS_MS = 14 * 24 * 60 * 60 * 1000;
+  var amLyrMiss = null, amLyrMissSavedAt = 0;
+  function amLyrMissLoad() {
+    if (amLyrMiss) return;
+    try { amLyrMiss = JSON.parse(coda.storage.get(AM_LYR_MISS_KEY, '{}')) || {}; }
+    catch (e) { amLyrMiss = {}; }
+    if (typeof amLyrMiss !== 'object' || !amLyrMiss) amLyrMiss = {};
+  }
+  function amLyrMissHas(cat) {
+    amLyrMissLoad();
+    var at = amLyrMiss[String(cat || '')];
+    return !!at && Date.now() - at < AM_LYR_MISS_MS;
+  }
+  function amLyrMissMark(cat) {
+    cat = String(cat || '');
+    if (!cat) return;
+    amLyrMissLoad();
+    amLyrMiss[cat] = Date.now();
+    if (Date.now() - amLyrMissSavedAt < 3000) return;
+    amLyrMissSavedAt = Date.now();
+    var keys = Object.keys(amLyrMiss);
+    if (keys.length > 1200) {
+      // 只留最近的，负缓存不需要无限长（超过 14 天的本来也判过期了）
+      keys.sort(function (a, b) { return (amLyrMiss[a] || 0) - (amLyrMiss[b] || 0); });
+      for (var i = 0; i < keys.length - 900; i++) delete amLyrMiss[keys[i]];
+    }
+    try { coda.storage.set(AM_LYR_MISS_KEY, JSON.stringify(amLyrMiss)); } catch (e) { }
+  }
+
   /** Apple 自己的 catalog 词（TTML→LRC）；没词/没权限返回 null，绝不抛给宿主 */
   async function amCatalogLyric(item, id) {
     var sf = await storefront();
@@ -12498,6 +13018,8 @@ module.exports.activate = function (coda) {
     var target = catalogIdOf(item);
     if (!target) target = /^i\./.test(id) ? await libraryCatalogId(id) : id;
     if (!target) return null;
+    // 4.9.5：这条曲目 AM 侧已经确认没词，直接返回 null 给跨源兜底，别再撞两发 404
+    if (amLyrMissHas(target)) return null;
     var lq = { extend: 'ttmlLocalizations' };
     var lang = (item && (item.lang || item.language)) || '';
     if (lang) lq.l = lang;   // 不指定就下发原语言，翻译交给宿主
@@ -12505,24 +13027,77 @@ module.exports.activate = function (coda) {
     // 2.4.26：锁国区时先要国区那份词（同一首曲目国区有词才给），国区没有这条再回内容区
     var lyrChain = (detailLockOn() && sf !== CN_SF) ? [CN_SF, sf] : [sf];
     var json = null;
-    for (var lc = 0; lc < lyrChain.length && !json; lc++) {
-      try {
-        json = await api('/v1/catalog/' + lyrChain[lc] + '/songs/' + target + '/lyrics', { query: lq, timeout: 8000 });
-      } catch (eLy) {
-        if (lc === lyrChain.length - 1) throw eLy;
-      }
+    var gone = 0;
+    // 4.9.5：国区和内容区一起问。锁定国区时这两发都在，以前是「国区 404 等 962ms
+    // 再问内容区 519ms」，两发加起来 1.4 秒全花在等待上；并发后取先回来的那份，
+    // 仍然是国区优先（语义不变：同一首国区有词才给国区那份）。
+    var settledChain = await Promise.all(lyrChain.map(function (oneSf) {
+      return api('/v1/catalog/' + oneSf + '/songs/' + target + '/lyrics', { query: lq, timeout: 8000 })
+        .then(function (v) { return { ok: true, v: v }; })
+        .catch(function (e) { return { ok: false, e: e }; });
+    }));
+    for (var lc = 0; lc < settledChain.length; lc++) {
+      var one = settledChain[lc];
+      if (one.ok) { json = one.v; gone = 0; break; }
+      var eLy = one.e;
+      if (Number(eLy && eLy.status) === 404 || /HTTP 404/.test(String((eLy && eLy.message) || ''))) { gone++; continue; }
+      // 最后一发也出错、且不是「没词」这种正常结论，才当故障抛出去
+      if (lc === settledChain.length - 1) throw eLy;
     }
     var row = (json && json.data && json.data[0]) || null;
     var ttml = (row && row.attributes && row.attributes.ttml) || '';
     var parsed = ttmlLyrics(ttml);
-    if (!parsed || !parsed.lrc) return null;
+    // 整条链都 404 / 拿到了条目却没词 → 都是「AM 侧没词」，记 14 天
+    if (!parsed || !parsed.lrc) {
+      if (gone >= lyrChain.length || row) amLyrMissMark(target);
+      return null;
+    }
     try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 走 AM（catalog ' + target + (parsed.yrc ? ' · 逐字' : '') + '）'); } catch (e7) { }
     // 有词级时间轴就把 yrc 一起交上去，宿主据此做逐字高亮
     return parsed.yrc ? { lrc: parsed.lrc, yrc: parsed.yrc } : { lrc: parsed.lrc };
   }
 
+  // 4.7.9：宿主一次切歌会连着问两三遍歌词（播放页、控制中心、锁屏各问一次），
+  // 每次都是「按本平台找词」整条网络链路。真机日志同一首《失戀陣線聯盟》打了三行
+  // 「找词 → 命中」，652ms / 98ms / 115ms——同一份词算了三遍。
+  // 两种重复各治一种：同一个 id 的并发调用合成一次（pending），
+  // 不同 id 但同一条录音（同曲名同艺人同长度）走指纹二级索引。
+  var relayLyricPending = {};
+  var relayLyricFpIdx = {};
+  function relayLyricFpKey(item) {
+    var fp = relayItemFp(item);
+    if (!fp) return '';
+    var sec = Math.round((Number(item && item.durationMs) || 0) / 1000);
+    return fp + '|' + sec;
+  }
+  function relayLyric(item) {
+    var lkey = relayItemKey(item);
+    var fpk = relayLyricFpKey(item);
+    var slot = lkey || ('#' + fpk);
+    if (relayLyricPending[slot]) return relayLyricPending[slot];
+    if (fpk) {
+      var aliasKey = relayLyricFpIdx[fpk];
+      if (aliasKey && aliasKey !== lkey) {
+        var alias = relayLyricCache[aliasKey];
+        if (alias && Date.now() - alias.at < (alias.value ? RELAY_LYR_OK_MS : RELAY_LYR_MISS_MS)) {
+          // 同一条录音换个 id 又来问：把结果搬过来，别再走一遍网络
+          if (lkey) {
+            if (!relayLyricCache[lkey]) relayLyricCacheCount++;
+            relayLyricCache[lkey] = { at: Date.now(), value: alias.value };
+          }
+          return Promise.resolve(alias.value);
+        }
+      }
+    }
+    var pr = relayLyricOnce(item);
+    var p = pr.then(function (v) { delete relayLyricPending[slot]; return v; },
+      function (e) { delete relayLyricPending[slot]; throw e; });
+    relayLyricPending[slot] = p;
+    return p;
+  }
+
   /** AM 曲目 → 同一条录音的歌词；找不到返回 null（咪咕没有可用的歌词接口） */
-  async function relayLyric(item) {
+  async function relayLyricOnce(item) {
     var id = keyOf(item);
     // 4.6.8：词缓存的键也得带曲目指纹。聚合模式下别的平台交进来的曲目也是数字 id，
     // 跟 Apple catalog id 撞上就是「A 歌显示 B 歌的歌词」——比没词严重得多。
@@ -12696,6 +13271,15 @@ module.exports.activate = function (coda) {
       }
       if (!relayLyricCache[lkey]) relayLyricCacheCount++;
       relayLyricCache[lkey] = { at: Date.now(), value: value };
+    }
+    var fpkSet = relayLyricFpKey(item);
+    if (fpkSet) {
+      relayLyricFpIdx[fpkSet] = lkey || ('#' + fpkSet);
+      var fpkCount = 0;
+      for (var fpkK in relayLyricFpIdx) {
+        if (!Object.prototype.hasOwnProperty.call(relayLyricFpIdx, fpkK)) continue;
+        if (++fpkCount > 400) { delete relayLyricFpIdx[fpkK]; }
+      }
     }
     return value;
   }
@@ -13546,28 +14130,87 @@ module.exports.activate = function (coda) {
       // 现在这里只回 no-stream，交回宿主继续问别的音源（映匣就负责匹配与取流）。
       'playback.audio@1': {
         namesOwnTiers: false,
+        // 4.8.3：这一条是关键。不声明 foreignSongs，宿主会把我们当成「AM 这一路」——
+        // 拿到别的平台的曲目（比如汽水的《老街》）先让我们在自己的曲库里找一遍，
+        // 找不到就直接判「没有找到同一首歌」，getAudioSource 压根没被调用（真机日志里
+        // 就是 applemusic failed at 0.0s、插件一行日志都没有）。声明之后宿主把别的平台的
+        // 曲目原样交进来（曲名/艺人/时长），我们才有机会去认同一条录音、给地址。
+        foreignSongs: true,
         // 3.5.0 起：内置源搜词/取流链路本来就长，默认时限不够，放到 30 秒
         timeoutMs: 30000,
         async getAudioSource(item, quality) {
           var tGS = Date.now();
+          // 4.8.3：外来曲目的形状是 {source, title, artists:[字符串], album, durationMs, songId}，
+          // 认歌这套要的是 {platform, title, artists:[{name}], durationMs, id}，先换成内部那份。
+          try {
+            if (item && item.source && !item.platform) {
+              var fIn = item.artists || [], fArtists = [];
+              for (var fa = 0; fa < fIn.length; fa++) {
+                var fOne = fIn[fa];
+                if (typeof fOne === 'string') fArtists.push({ name: fOne });
+                else if (fOne && fOne.name) fArtists.push(fOne);
+              }
+              item = {
+                id: (item.songId === undefined || item.songId === null) ? item.id : item.songId,
+                platform: String(item.source),
+                title: item.title || '',
+                artists: fArtists,
+                album: item.album || '',
+                durationMs: item.durationMs || 0
+              };
+            }
+          } catch (eForeign) { }
           // 4.7.4：真机上有两首在这一步整段抛出——日志里连「relay 用时」那行都没有，
           // 宿主只看到一句「没有找到同一首歌」，是候选 0 还是通道全挂完全看不出来。
           // 兜住：记一行原因，照常走「没找到」的流程，诊断信息不再丢。
+          // 4.8.0：再加上「跑不完也得说话」。真机日志里有一类失败是宿主只给这一路 1 秒，
+          // 到点就把调用收走——我们的搜索/取流都还没回来，于是整轮零日志，
+          // 事后只能看到「applemusic failed at 1.0s: 没有找到同一首歌」。
+          // 现在 900ms 先报一句「卡在哪一步」，被掐也能看出断点。
+          // 4.8.2：真机上《老街》整轮只看到宿主的「failed at 0.0s」，插件这边一行都没有——
+          // 到底是没被问到，还是被问到但秒回绝，事后完全分不出来。别人平台的曲目进门就留一句
+          // （同一首 60 秒一行），下次日志一眼能分开。
+          try {
+            var pfIn0 = String((item && item.platform) || '');
+            if (pfIn0 && pfIn0 !== 'applemusic') {
+              logOnce('ask:' + (relayItemKey(item) || pfIn0),
+                'relay: 宿主把这条交给插件了《' + String((item && item.title) || '') + '》（' + pfIn0 +
+                ' · ' + String(quality || '') + ' 档 · id ' + String((item && item.id) || '') + '）', 60 * 1000);
+            }
+          } catch (eAsk) { }
+          var __req0 = relayReqN;
+          var __wd = null;
+          try {
+            __wd = setTimeout(function () {
+              try {
+                logOnce('slow:' + (relayItemKey(item) || ''),
+                  'relay: 跑了 900ms 还没给地址（卡在' + (relayStage || '准备') + ' · 候选 ' + relayCandN +
+                  ' · 本轮请求 ' + (relayReqN - __req0) + ' 个）《' + String((item && item.title) || '') + '》',
+                  60 * 1000);
+              } catch (eWd) { }
+            }, 900);
+          } catch (eWd0) { }
           var hit = null;
           try {
             hit = await relayResolve(item, quality);
           } catch (eRS) {
             try { coda.log.warn('relay: 取流这段抛了异常（' + ((eRS && eRS.message) || eRS) + '），按没找到继续'); } catch (eRSL) { }
             hit = null;
+          } finally {
+            try { if (__wd) clearTimeout(__wd); } catch (eWdc) { }
           }
           relayRushMark(!!hit, Date.now() - tGS, tGS);   // 4.7.3：记这一首顺不顺，给降档判断用
           if (hit) return hit;
           var note = relayMissNote();
           // 3.4.6：候选 0 且全是「同名别人的版本」时，别再说得像是苹果那边锁了——
           // 这句会原样出现在宿主的失败提示里，说清楚才能让人知道该开「模糊」还是换源。
-          var why = relayExactMiss
-            ? ('内置源里只搜到 ' + relayExactMiss + ' 条同名录音，署名或时长对不上原唱（多半是别人的版本）')
-            : 'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音';
+          // 4.7.8：网络全崩和「确实没有这条」对着用户说成同一句话，只会让人反复重试同一个死局；
+          // 前者要明说是一时的，这句会原样出现在宿主提示里。
+          var why = relayLastNetDead
+            ? '这轮各家的搜索全都没连上（网络不稳），过一会儿再试'
+            : relayExactMiss
+              ? ('内置源里只搜到 ' + relayExactMiss + ' 条同名录音，署名或时长对不上原唱（多半是别人的版本）')
+              : 'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音';
           throw coda.sources.error('no-stream', why + (note ? ('（' + note + '）') : ''));
         },
         async qualityOptions(item) {
@@ -13611,13 +14254,20 @@ module.exports.activate = function (coda) {
           } catch (eSkip) { }
           // 3.3.0：先问 AMLL 的 am-lyrics（Apple 那份 TTML 的社区存档，免登录、带逐字）。
           // 库里没有这条，再去问 Apple 自己的接口（要登录，未登录必然 404）。
+          // 4.9.5：这一发原来是硬等（预算 2400ms），库里没这条时整首歌就卡在这儿；
+          // 现在只等 1.4 秒，等不到就先把另外两条路跑起来的结果交上去，
+          // 它要是晚一点带回了逐字，下面在交行级词之前还会再认一次。
+          var AMLL_GRACE_MS = 1400;
           var catForLyr = '';
           try {
             catForLyr = catalogIdOf(item) || (/^i\./.test(id) ? await libraryCatalogId(id) : id);
           } catch (eCat) { catForLyr = ''; }
+          var amllLate = null;
+          var pAmll = null;
           if (!skipAmLyr && catForLyr && /^\d+$/.test(String(catForLyr))) {
-            var amllHit = null;
-            try { amllHit = await amllTtml('am-lyrics', catForLyr, 2400); } catch (eAmll) { amllHit = null; }
+            pAmll = amllTtml('am-lyrics', catForLyr, 2400).catch(function () { return null; });
+            pAmll.then(function (v) { if (v) amllLate = v; }, function () { });
+            var amllHit = await raceMs(pAmll, AMLL_GRACE_MS, null);
             if (amllHit) {
               try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + (amllHit.yrc ? ' · 逐字' : ' · 行级') + '）'); } catch (eAL) { }
               return amllHit;
@@ -13627,6 +14277,14 @@ module.exports.activate = function (coda) {
           // 不能因为 Apple 登录了、给得出「行级」词就当场定案 —— 那样永远拿不到逐字。
           // 行级词先记着：Apple 那边要是有逐字（TTML 带词级时间）就换 Apple 的。
           var lineBest = null;
+          // 4.9.5：两条词源一起发。以前是「先问免费逐字源，再问本平台」串行，
+          // 真机《All I Want for Christmas Is You》第一遍 2079ms，其中 581ms 是免费源、
+          // 962+519ms 是本平台那两次 404——两段互不依赖，白等着排队。
+          // 优先级不变：免费逐字 > 本平台逐字 > 免费行级 > 本平台行级。
+          var pAmLrc = null;
+          if (!skipAmLyr) {
+            pAmLrc = amCatalogLyric(item, id).catch(function () { return null; });
+          }
           if (!skipAmLyr) {
             var freeLrc = null;
             try { freeLrc = await relayLyric(item); } catch (eFree) { freeLrc = null; }
@@ -13636,11 +14294,16 @@ module.exports.activate = function (coda) {
             }
             if (freeLrc) lineBest = freeLrc;
           }
-          if (!skipAmLyr) {
+          if (pAmLrc) {
             var amLrc = null;
-            try { amLrc = await amCatalogLyric(item, id); } catch (eAm) { amLrc = null; }
+            try { amLrc = await pAmLrc; } catch (eAm) { amLrc = null; }
             if (amLrc && amLrc.yrc) return amLrc;
             if (amLrc && !lineBest) lineBest = amLrc;
+          }
+          // 交行级词之前再看一眼：词库那条要是刚刚带回了逐字，换它（同 4.9.5 的宽限）
+          if (amllLate && amllLate.yrc && (!lineBest || !lineBest.yrc)) {
+            try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + ' · 逐字·晚到）'); } catch (eAL2) { }
+            return amllLate;
           }
           if (lineBest) return lineBest;
           return {};
@@ -14585,6 +15248,11 @@ module.exports.activate = function (coda) {
             out.data.albumCount = albumsRel.length;
           }
           // 热门歌曲：详情里的 songs 关系就是热度序，原版也是这么排的
+          // 4.9.5：顺手把「全部歌曲」第一页在后台取好——艺人页进得去的人九成会点进去，
+          // 等用户滑到那里时这一页已经在缓存里（并发发出，不占这一页的等待时间）。
+          if (tracks.length >= 10) {
+            try { artistSongs(id, 20, 0).catch(function () { return []; }); } catch (ePf) { }
+          }
           return { artist: out, songs: (await hydrateArtistIds(tracks.slice(0, 20).map(song))) };
         },
 
@@ -15925,13 +16593,16 @@ module.exports.activate = function (coda) {
 
   // 4.7.5：同一句日志在窗口内只打一次。宿主开屏会把「喜欢列表」「推荐位」各问两三次，
   // 内容一样却刷两三遍，日志里看着像插件在重复干活。
+  // 4.7.7：判重不能拿整句比——「索引 3ms」「索引 2ms」数字一差就当成新内容照打（真机日志
+  // 里那两行就是这么漏出去的）。现在数字一律折成 #，比的是「说的是同一件事」。
   var logOnceAt = {};
   function logOnce(key, msg, windowMs) {
     try {
       var now = Date.now();
+      var norm = String(msg == null ? '' : msg).replace(/\d+/g, '#');
       var last = logOnceAt[key];
-      if (last && last.m === msg && now - last.at < (windowMs || 60000)) return;
-      logOnceAt[key] = { at: now, m: msg };
+      if (last && last.n === norm && now - last.at < (windowMs || 60000)) return;
+      logOnceAt[key] = { at: now, m: msg, n: norm };
       coda.log.warn(msg);
     } catch (eLO) { }
   }
