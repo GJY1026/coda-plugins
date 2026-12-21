@@ -74,7 +74,7 @@ while ((m = entryRe.exec(bundleBlock))) {
     : zlib.inflateSync(Buffer.from(m[4], 'base64')).toString('utf8');
   sources.push({ id: m[1], label: m[2], src });
 }
-const WANT_BUNDLE = 8;
+const WANT_BUNDLE = 7;
 if (sources.length !== WANT_BUNDLE) bad('LX_BUNDLE 有 ' + sources.length + ' 档（应该是 ' + WANT_BUNDLE + '）');
 else ok(WANT_BUNDLE + ' 档内置：' + sources.map(s => s.label).join(' / '));
 const ids = new Set();
