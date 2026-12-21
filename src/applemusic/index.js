@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.6.7';
+var PLUGIN_VERSION = '4.7.5';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -5192,6 +5192,10 @@ module.exports.activate = function (coda) {
   var recCache = null;     // { at, sf, items }
   var recPending = null;
   var REC_TTL_MS = 5 * 60 * 1000;
+  // 4.7.5：空结果原来一律不写缓存，于是「推荐位本次为空」这种状态每次刷新都要重跑一遍
+  // 索引 + 榜单 + 最多 8 条场景词搜索（真机日志里那三行重复两三次就是这么来的）。
+  // 现在空结果也记一笔，只是寿命短：一分钟后再重试，既不空转也不至于长时间空着。
+  var REC_EMPTY_TTL_MS = 60 * 1000;
 
   /** 2.2.8：账号推荐流（/v1/me/recommendations）是「账号所在区」的编辑内容，
    *  接口没法按 storefront 换语言——换区后仍会端出账号区的歌单（国区账号在港区看到
@@ -5209,16 +5213,17 @@ module.exports.activate = function (coda) {
     if (!hasSession()) return [];   // 没登录就别去撞 401，省一次请求和一条 warn
     var sfKey = '';
     try { sfKey = String(sfNowSync() || ''); } catch (eSfk) { sfKey = ''; }
-    if (recCache && recCache.sf === sfKey && Date.now() - recCache.at < REC_TTL_MS) return recCache.items;
+    if (recCache && recCache.sf === sfKey &&
+      Date.now() - recCache.at < (recCache.empty ? REC_EMPTY_TTL_MS : REC_TTL_MS)) return recCache.items;
     if (!(await recsMatchRegion())) {
       try {
         coda.log.warn('AM 推荐：账号区与内容区（' + String(REGION_OVERRIDE) + '）不一致，跳过账号推荐，改由本区榜单补位');
       } catch (eRg) { }
-      recCache = { at: Date.now(), sf: sfKey, items: [] };
+      recCache = { at: Date.now(), sf: sfKey, items: [], empty: true };
       return [];
     }
     if (recPending) return recPending;   // 并发调用共用同一次请求
-    recPending = fetchRecommendationItems();
+    recPending = fetchRecommendationItems(sfKey);
     try {
       return await recPending;
     } finally {
@@ -5568,19 +5573,23 @@ module.exports.activate = function (coda) {
     }
     else { tKw = Date.now() - (tKw0 || Date.now()); }
     if (out.length) {
-      try { coda.log.warn('AM 推荐兜底：索引 ' + tUsed + 'ms · 榜单 ' + tChart + 'ms · 场景词 ' + tKw + 'ms · 总计 ' + (Date.now() - tAll) + 'ms'); } catch (e9) { }
-      coda.log.warn('AM 推荐兜底：用「' + sf + '」出 ' + out.length + ' 张（榜单 ' + chartN + ' · 场景词 ' + kwN +
+      try { logOnce('recT', 'AM 推荐兜底：索引 ' + tUsed + 'ms · 榜单 ' + tChart + 'ms · 场景词 ' + tKw + 'ms · 总计 ' + (Date.now() - tAll) + 'ms', 120000); } catch (e9) { }
+      logOnce('recN', 'AM 推荐兜底：用「' + sf + '」出 ' + out.length + ' 张（榜单 ' + chartN + ' · 场景词 ' + kwN +
         ' · 榜单候选 ' + candN + ' 张里 ' + hitN + ' 张与下方货架重样，货架共 ' +
-        (Object.keys(used.ids || {}).length + Object.keys(used.titles || {}).length) + ' 条索引）');
+        (Object.keys(used.ids || {}).length + Object.keys(used.titles || {}).length) + ' 条索引）', 120000);
     } else {
-      coda.log.warn(chartErr
+      logOnce('recE', chartErr
         ? 'AM 推荐兜底：榜单取不到（' + chartErr + '），推荐位本次为空'
-        : 'AM 推荐兜底：本区没有可用的独立歌单（下方货架已占满）');
+        : 'AM 推荐兜底：本区没有可用的独立歌单（下方货架已占满）', 120000);
     }
     return out;
   }
 
-  async function fetchRecommendationItems() {
+  async function fetchRecommendationItems(sfGiven) {
+    // 4.7.5：店面只在这一处定一次。以前两次写缓存各自现取 sfNowSync()——启动阶段
+    // 第一次取到空串、写进去的是 'cn'，下一次算出来是 'cn' 就对不上，整段又跑一遍。
+    var sfPick = String(sfGiven || '');
+    if (!sfPick) { try { sfPick = String(sfNowSync() || ''); } catch (eSfP) { sfPick = ''; } }
     // 国区特供：内容以国区为主，但账号推荐流不能整段丢——
     // 「音乐新发现」是账号维度的 Apple 编辑推荐组，只换成榜单它就没了。
     if (FORCE_STOREFRONT) {
@@ -5634,7 +5643,7 @@ module.exports.activate = function (coda) {
         coda.log.warn('AM cn charts failed:', e && e.code, e && e.message);
       }
       if (picks.length) {
-        recCache = { at: Date.now(), sf: String(sfNowSync() || ''), items: picks };
+        recCache = { at: Date.now(), sf: sfPick, items: picks };
         return picks;
       }
       coda.log.warn('AM cn: no picks at all, falling back to account recommendations');
@@ -5655,7 +5664,10 @@ module.exports.activate = function (coda) {
         }
       }
     }
-    recCache = { at: Date.now(), sf: String(sfNowSync() || ''), items: out };
+    recCache = out.length
+      ? { at: Date.now(), sf: sfPick, items: out }
+      : { at: Date.now(), sf: sfPick, items: out, empty: true };
+
     return out;
   }
 
@@ -7382,7 +7394,9 @@ module.exports.activate = function (coda) {
   // 曲目|档位存进 storage，重启后第一首也能直接命中。只存有地址的（没搜到的不存，
   // 那种结论活 5 分钟就没意义）；超过 RELAY_OK_MS 的一律不落、读了也不用。
   var RELAY_DISK_KEY = 'relay_url_disk';
-  var RELAY_DISK_CAP = 120;
+  // 4.6.8：120 → 300。内存里本来就留 400 条，落盘只留 120 条等于「重启后大半命中不了」，
+  // 而一条记录就一个 key + 一条地址，300 条 JSON 也就 40KB 上下。
+  var RELAY_DISK_CAP = 300;
   var relayDiskLoaded = false;
   var relayDiskDirty = false;
   var relayDiskTimer = null;
@@ -7400,7 +7414,13 @@ module.exports.activate = function (coda) {
   var LX_NET_ERR = /超时|连不上|timeout|network|ECONN|ENOTFOUND|EAI_AGAIN|socket|连接/i;
   var LX_COOL_FAILS = 3;
   var LX_COOL_MS = 10 * 60 * 1000;
-  var lxHealth = {};         // 源名 → { fail: 连续网络失败次数, until: 冷却截止时间, why: 最后一次原因 }
+  // 4.7.2：健康度和「通道账本」合成同一张表，键都是「平台:通道」。
+  // 以前两张表各记一套：冷却只看通道名、到期就重问；账本却还记着它「从没成功过」，
+  // 结果冷却一到期又被账本挡在门外——死路永远没机会翻身。现在一张表：
+  //   { ok, fail, ms }   出地址的次数 / 失败笔数 / 实测耗时（排序与死路判断看这三个）
+  //   { nf, until, why } 连续网络失败次数 / 冷却截止时间 / 最后一次原因
+  //   { at }             最后一次尝试时间（死路也留一条 30 分钟后重试的口子）
+  var lxHealth = {};
   var relayPicked = {};      // AM id → 本次接力命中的候选，歌词接力复用同一条录音
   var relayPickedCount = 0;
 
@@ -7437,6 +7457,7 @@ module.exports.activate = function (coda) {
     if (o.redirect) init.redirect = o.redirect;
     if (o.body) init.body = o.body;
     var budget = init.timeout;
+    relayReqN++;
     var resp;
     try {
       var request = coda.net.fetch(url, init);
@@ -8036,6 +8057,53 @@ module.exports.activate = function (coda) {
     if (bare && queries.indexOf(bare) < 0) queries.push(bare);
     if (!queries.length) queries.push(want.title);
     return { queries: queries, bare: bare, primary: primary };
+  }
+
+  // 4.6.8：连续切歌保护。一首歌的请求量是「搜索 4~5 家 × 1~2 条查询 + 4 条候选 ×
+  // 5~6 条通道」，连着切三首就是百来个请求，最容易被源限速——真机表现是「突然连着
+  // 几首都取不到地址」。10 秒内第 3 首起自动降档：候选 2 条、每家只问 2 条通道。
+  var relayRecentAsk = [];     // 4.7.3：{ t, bad, ms }——不只是「问了几次」，还记这一首顺不顺
+  var altFast = false;
+  // 4.6.8：请求账本。一首歌到底打出去多少个请求，以前只能靠数日志猜；现在每次
+  // relayFetch 和每条通道各记一笔，「relay 用时」那行末尾直接写出来，调参有依据。
+  var relayReqN = 0;
+  // 4.7.4：一首歌的请求硬预算。真机日志里有一首打出去 116 个请求——4 条候选 × 6 家通道
+  // × 最多 3 轮档位，再加上每条地址 HEAD/GET 各叩一遍。现在先看额度再决定问几家。
+  var RELAY_REQ_BUDGET = 64;      // 一首歌最多打出去多少个请求
+  var RELAY_REQ_LEG_MIN = 14;     // 剩余额度低于这个数，就不再开第二轮/第三轮档位
+  var relayReqB0 = 0;             // 这一首开始时的请求计数（relayResolve 开头记一笔）
+  function relayLeftReq() { return RELAY_REQ_BUDGET - (relayReqN - relayReqB0); }
+  /** 额度 → 这一轮最多问几家通道（0 表示这轮别再问了） */
+  function relayJobCap(left, n) {
+    if (left <= 0) return 0;
+    var cap = left >= 40 ? n : left >= 20 ? 3 : left >= 10 ? 2 : 1;
+    return Math.min(n, cap);
+  }
+  function relayRushNow() {
+    var t = Date.now();
+    relayRecentAsk.push({ t: t, bad: false, ms: 0 });
+    while (relayRecentAsk.length > 8) relayRecentAsk.shift();
+    var trouble = 0;
+    for (var i = 0; i < relayRecentAsk.length - 1; i++) {
+      var r = relayRecentAsk[i];
+      if (t - r.t > 10000) continue;
+      if (r.bad || r.ms >= 2500) trouble++;
+    }
+    // 4.7.3：光切得快不算「不顺」。连着切歌、但每一首都在几百毫秒里出了地址，说明通道
+    // 一点都不紧张，这时候还砍候选纯属白降命中率——真机上「一直听前奏挑歌」就老落进这一档。
+    // 只有最近 10 秒里出过失败、或有哪一首慢到 2.5 秒以上，才算真被限速，才降档。
+    if (!trouble) { altFast = false; return false; }
+    altFast = true;
+    return altFast;
+  }
+
+  /** 一首歌收尾时补一笔：出没出地址、花了多久。降档判断只看这一笔，不看切歌次数。 */
+  function relayRushMark(ok, ms, since) {
+    for (var i = relayRecentAsk.length - 1; i >= 0; i--) {
+      var r = relayRecentAsk[i];
+      if (!r || r.t < (since || 0)) break;
+      if (!r.ms && !r.bad) { r.bad = !ok; r.ms = Math.max(0, Number(ms) || 0); return; }
+    }
   }
 
   /** 候选打分：标题键相等是门票，艺人必须对上；版本不一致只在原版取不到流时降级用 */
@@ -9479,7 +9547,24 @@ module.exports.activate = function (coda) {
     var aliasTask = aliasName
       ? neteaseSearch(bare + ' ' + relayToSimplified(aliasName), Math.min(timeoutMs || 2600, 2200)).catch(function () { return []; })
       : null;
-    var poolTask = relayQueryPool(queries, Math.min(timeoutMs || 2600, 2600), providers, want, 900);
+    // 4.6.8：先只发「歌名 + 署名」这一条。裸歌名那条是救「署名写法不一样」的，
+    // 而它每次都要按平台数再发一遍（4~5 家），等于一半请求都花在重复召回上。
+    // 现在给第一条 300ms：已经拿到强候选（≥300 分）就不发裸名；给了 0 条或者
+    // 全是弱候选才立刻补上。日志里那句「一轮 relay 25 个请求」就是这么省下来的。
+    var poolTask = relayQueryPool([queries[0]], Math.min(timeoutMs || 2600, 2600), providers, want, 700);
+    var tailTask = null;
+    var startTail = function () {
+      if (tailTask || queries.length < 2) return null;
+      tailTask = relayQueryPool(queries.slice(1), Math.min(timeoutMs || 2600, 2200), providers, want, 600)
+        .catch(function () { return []; });
+      return tailTask;
+    };
+    var poolStrong = function (rows) {
+      for (var i = 0; i < (rows || []).length; i++) {
+        try { if (relayScore(want, rows[i]) >= 300) return true; } catch (e) { }
+      }
+      return false;
+    };
     // 2.4.10：不再只在「标题不是汉字」时才换名字。除国区/港区外，任何区服都先按
     // 国区/港区的写法再比一遍——台区给繁体（誰稀罕）、美区给英文（Who Cares）、
     // 日韩区给罗马字，落到网易/酷狗/咪咕/酷我上都该按国区/港区那套名字去找。
@@ -9515,7 +9600,24 @@ module.exports.activate = function (coda) {
         }
       }
     }
-    var pool = await poolTask;
+    var poolEarly = await Promise.race([poolTask, relaySleep(300).then(function () { return null; })]);
+    var pool = [];
+    if (poolEarly && poolEarly.length && poolStrong(poolEarly)) {
+      pool = poolEarly;                                  // 强候选到手，裸歌名那条不发了
+    } else {
+      startTail();
+      var poolA = await poolTask;
+      var poolB = tailTask ? await tailTask : [];
+      pool = poolA || [];
+      var seenP0 = {};
+      for (var sp0 = 0; sp0 < pool.length; sp0++) seenP0[pool[sp0].provider + ':' + pool[sp0].id] = 1;
+      for (var tp0 = 0; tp0 < (poolB || []).length; tp0++) {
+        var kp0 = poolB[tp0].provider + ':' + poolB[tp0].id;
+        if (seenP0[kp0]) continue;
+        seenP0[kp0] = 1;
+        pool.push(poolB[tp0]);
+      }
+    }
     if (crossQueries.length) {
       try {
         var poolX = await relayQueryPool(crossQueries, Math.min(1800, Math.max(900, (timeoutMs || 2600))),
@@ -9722,6 +9824,118 @@ module.exports.activate = function (coda) {
     // 宇宙只给 128k，HYW 那边 qs 通道没启用、非常刀全失败，所以按实测成功率排序。
     ['qs', 'xinghai'], ['qs', 'yuzhou'], ['qs', 'hyw'], ['qs', 'feichangdao'],
   ];
+  // 4.6.9：通道动态排序。上面那张表是手写的，只反映写表那天的实测；真网里谁快谁慢
+  // 是浮动的（限速、调度、区域、时段）。这里记每家的即时成绩：出过地址就记一次耗时
+  // 的滑动平均、失败记一笔（成功一次抵一笔失败，别让一次抖动压死一家）。排序时
+  // 只在**同一个平台内部**调换——跨平台先问谁本来就没意义，通道是按平台过滤的。
+  var lxPerf = lxHealth;        // 4.7.2：与健康度同一张表（键都是「平台:通道」）
+  var LX_STATIC_STEP = 400;     // 静态表里相邻两名的差距：实测比它快多少才越过前一名
+  var LX_PERF_PENALTY = 900;    // 一次失败的折算（约等于「比静态表慢两名」）
+  // 4.7.0：这本账要跨重启。不然每次开插件都从零学，头几首还是按手写表乱撞。
+  // 每条只有三个小整数，最多 20 条，JSON 不到 1KB。
+  var LX_PERF_DISK_KEY = 'lx_chan_perf';
+  var LX_PERF_DROP_FAILS = 4;   // 一次都没成功过、还失败了 4 次：这轮干脆别问它，省一条超时
+  var LX_DEAD_RETRY_MS = 30 * 60 * 1000;   // 判成死路也只冷处理半小时，到点给它一次翻身机会
+  var lxPerfLoaded = false;
+  var lxPerfDirty = false;
+  var lxPerfTimer = null;
+
+  /** 4.7.1：账本按「平台 + 通道」分开记。同一家通道在网易和咪咕本来就不是一条路
+   *  （搜的是不同库、拉的是不同签名），合并记会把一头的快和另一头的慢搅在一起。
+   * 平台上不给（老数据、认不出的名字）就退回按通道名记。 */
+  function lxPerfKey(pf, ch) {
+    return (pf ? (String(pf) + ':') : '') + String(ch || '');
+  }
+
+  /** 这家通道在这个平台上是不是「已知的死路」——从来没出过地址、失败累计到阈值。
+   *  4.7.2：加半小时的重试窗口，免得「账本说死路」和「冷却已到期该重试」互相顶着，
+   *  让一家其实已经恢复的通道永远排不上队。 */
+  function lxHopeless(pf, ch) {
+    var p = lxPerf[lxPerfKey(pf, ch)];
+    if (!p || p.ok || p.fail < LX_PERF_DROP_FAILS) return false;
+    if (p.at && (Date.now() - p.at) >= LX_DEAD_RETRY_MS) return false;   // 到点了，再给它一次机会
+    return true;
+  }
+
+  function lxPerfSave() {
+    lxPerfDirty = true;
+    if (lxPerfTimer) return;
+    try {
+      lxPerfTimer = setTimeout(function () {
+        lxPerfTimer = null;
+        if (!lxPerfDirty) return;
+        lxPerfDirty = false;
+        try {
+          var out = {}, n = 0;
+          for (var ch in lxPerf) {
+            if (!Object.prototype.hasOwnProperty.call(lxPerf, ch)) continue;
+            var p = lxPerf[ch];
+            if (!p) continue;
+            // 时间戳是 13 位毫秒，不能用 |0 收（会溢出成负数），老老实实 Math.round
+            out[ch] = {
+              ok: p.ok | 0, fail: p.fail | 0, ms: Math.round(Number(p.ms) || 0),
+              nf: p.nf | 0, until: Math.round(Number(p.until) || 0), at: Math.round(Number(p.at) || 0),
+            };
+            if (p.why) out[ch].why = String(p.why).slice(0, 24);
+            if (++n >= 40) break;
+          }
+          coda.storage.set(LX_PERF_DISK_KEY, JSON.stringify(out));
+        } catch (eW) { }
+      }, 1500);
+    } catch (eT) { lxPerfTimer = null; }
+  }
+
+  function lxPerfLoad() {
+    if (lxPerfLoaded) return;
+    lxPerfLoaded = true;
+    try {
+      var raw = coda.storage.get(LX_PERF_DISK_KEY, '');
+      if (!raw) return;
+      var o = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      for (var ch in o) {
+        if (!Object.prototype.hasOwnProperty.call(o, ch)) continue;
+        var p = o[ch];
+        if (!p || typeof p !== 'object') continue;
+        // 认不出的键一律不信：'平台:通道' 两段都要对得上，或者干脆是老的裸通道名
+        var parts = String(ch).split(':');
+        var okCh = LX_LABEL[parts[parts.length - 1]];
+        var okPf = parts.length < 2 || parts[0] === 'qs' || !!LX_NAME[parts[0]];
+        if (!okCh || !okPf) continue;
+        lxPerf[ch] = {
+          ok: Math.max(0, Number(p.ok) || 0),
+          fail: Math.max(0, Math.min(6, Number(p.fail) || 0)),
+          ms: Math.max(0, Number(p.ms) || 0),
+          nf: Math.max(0, Math.min(9, Number(p.nf) || 0)),
+          until: Math.max(0, Number(p.until) || 0),      // 冷却截止时间按绝对时间存，重启后照样有效
+          at: Math.max(0, Number(p.at) || 0),
+          why: p.why ? String(p.why).slice(0, 24) : '',
+        };
+      }
+    } catch (eR) { }
+  }
+  function lxPerfMark(pf, ch, ok, ms) {
+    if (!ch) return;
+    var pk = lxPerfKey(pf, ch);
+    var p = lxPerf[pk] || (lxPerf[pk] = { ok: 0, fail: 0, ms: 0 });
+    if (ok) {
+      var v = Math.max(30, Number(ms) || 0);
+      p.ms = p.ms ? Math.round(p.ms * 0.6 + v * 0.4) : v;
+      p.ok++;
+      if (p.fail) p.fail--;
+    } else {
+      p.fail = Math.min(6, (p.fail || 0) + 1);
+    }
+    p.at = Date.now();
+    lxPerfSave();
+  }
+  /** 同一平台内的排序分：静态位置打底，实测快的往前挪、失败过的往后压。 */
+  function lxPerfScore(pf, ch, staticIdx) {
+    var p = lxPerf[lxPerfKey(pf, ch)];
+    var base = staticIdx * LX_STATIC_STEP;
+    if (!p) return base;
+    var speed = p.ok ? (Math.max(0, p.ms) - 600) : 0;   // 600ms 视作「跟静态表一样快」
+    return base + speed + p.fail * LX_PERF_PENALTY;
+  }
   var LX_LABEL = { xinghai: '星海', hyw: 'HYW', anny: '安妮', yuzhou: '宇宙', shiguang: '拾光', xingchen: '星尘', feichangdao: '非常刀' };
   var LX_NAME = { netease: 'wy', qq: 'tx', kg: 'kg', kuwo: 'kw', migu: 'mg', qs: 'qs' };
   var LX_TIMEOUT_MS = 5600;      // 单通道预算：酷我无损要 3 秒，别再卡在 4.2s
@@ -9816,6 +10030,183 @@ module.exports.activate = function (coda) {
     });
   }
 
+  // ---- 4.7.4：补上 lx 运行时的 crypto -------------------------------------
+  // 内置脚本里有两条（一条走网关签名、一条走 eapi 加密）直接调 utils.crypto.md5 /
+  // aesEncrypt，而我们这个最小运行时只实现了 buffer —— 于是它们在真机上必挂：
+  // 「失败 1ms · undefined is not an object (evaluating 'utils.crypto.md5')」。
+  // 宿主的 utils.crypto 不可依赖（不同版本给的东西不一样），干脆自带纯 JS 实现：
+  // md5 用于各家签名，AES（128/192/256，ECB/CBC）用于要 eapi 加密的那一套。
+  var AES_SBOX = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+  ];
+  var AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+  function aesXtime(b) { return ((b << 1) ^ ((b & 0x80) ? 0x1b : 0)) & 0xff; }
+  function aesMul(a, b) {
+    var out = 0;
+    while (b) { if (b & 1) out ^= a; a = aesXtime(a); b >>= 1; }
+    return out & 0xff;
+  }
+  function aesExpandKey(key, nk, nr) {
+    var w = [], i, t0, t1, t2, t3, tmp;
+    for (i = 0; i < nk; i++) w[i] = [(key[4 * i] || 0), (key[4 * i + 1] || 0), (key[4 * i + 2] || 0), (key[4 * i + 3] || 0)];
+    for (i = nk; i < 4 * (nr + 1); i++) {
+      t0 = w[i - 1][0]; t1 = w[i - 1][1]; t2 = w[i - 1][2]; t3 = w[i - 1][3];
+      if (i % nk === 0) {
+        tmp = t0;
+        t0 = AES_SBOX[t1] ^ AES_RCON[(i / nk) - 1];
+        t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[tmp];
+      } else if (nk > 6 && i % nk === 4) {
+        t0 = AES_SBOX[t0]; t1 = AES_SBOX[t1]; t2 = AES_SBOX[t2]; t3 = AES_SBOX[t3];
+      }
+      w[i] = [w[i - nk][0] ^ t0, w[i - nk][1] ^ t1, w[i - nk][2] ^ t2, w[i - nk][3] ^ t3];
+    }
+    return w;
+  }
+  function aesEncBlock(inb, w, nr) {
+    var s = inb.slice(0), i, r, t, a0, a1, a2, a3;
+    function addRound(k) {
+      for (var c = 0; c < 4; c++) {
+        s[4 * c] ^= w[k + c][0]; s[4 * c + 1] ^= w[k + c][1];
+        s[4 * c + 2] ^= w[k + c][2]; s[4 * c + 3] ^= w[k + c][3];
+      }
+    }
+    addRound(0);
+    for (r = 1; r <= nr; r++) {
+      for (i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];                       // SubBytes
+      t = s.slice(0);                                                        // ShiftRows（列主序）
+      s[0] = t[0]; s[1] = t[5]; s[2] = t[10]; s[3] = t[15];
+      s[4] = t[4]; s[5] = t[9]; s[6] = t[14]; s[7] = t[3];
+      s[8] = t[8]; s[9] = t[13]; s[10] = t[2]; s[11] = t[7];
+      s[12] = t[12]; s[13] = t[1]; s[14] = t[6]; s[15] = t[11];
+      if (r !== nr) {                                                        // MixColumns
+        for (var c2 = 0; c2 < 4; c2++) {
+          a0 = s[4 * c2]; a1 = s[4 * c2 + 1]; a2 = s[4 * c2 + 2]; a3 = s[4 * c2 + 3];
+          s[4 * c2] = aesMul(a0, 2) ^ aesMul(a1, 3) ^ a2 ^ a3;
+          s[4 * c2 + 1] = a0 ^ aesMul(a1, 2) ^ aesMul(a2, 3) ^ a3;
+          s[4 * c2 + 2] = a0 ^ a1 ^ aesMul(a2, 2) ^ aesMul(a3, 3);
+          s[4 * c2 + 3] = aesMul(a0, 3) ^ a1 ^ a2 ^ aesMul(a3, 2);
+        }
+      }
+      addRound(4 * r);
+    }
+    return s;
+  }
+  function lxToBytes(v) {
+    if (v == null) return [];
+    if (typeof v === 'string') {
+      var str = v, out = [];
+      try { str = unescape(encodeURIComponent(v)); } catch (eU) { str = v; }
+      for (var i = 0; i < str.length; i++) out.push(str.charCodeAt(i) & 0xff);
+      return out;
+    }
+    if (typeof v.length === 'number') {
+      var arr = [];
+      for (var j = 0; j < v.length; j++) arr.push((v[j] == null ? 0 : v[j]) & 0xff);
+      return arr;
+    }
+    if (typeof v.byteLength === 'number') {
+      var u8 = new Uint8Array(v), b = [];
+      for (var k = 0; k < u8.length; k++) b.push(u8[k]);
+      return b;
+    }
+    return [];
+  }
+  function lxBytesToBuf(bytes) {
+    try {
+      var out = new Uint8Array(bytes.length);
+      for (var i = 0; i < bytes.length; i++) out[i] = bytes[i] & 0xff;
+      return out.buffer;
+    } catch (eB) { return bytes; }
+  }
+  /** lx 的 utils.crypto.aesEncrypt(data, mode, key, iv)：mode 形如 'aes-128-ecb' / 'cbc' */
+  function lxAesEncrypt(data, mode, key, iv) {
+    var m = String(mode || 'aes-128-cbc').toLowerCase();
+    var useCbc = m.indexOf('cbc') >= 0;
+    var keyB = lxToBytes(key);
+    var nk = keyB.length === 16 ? 4 : keyB.length === 24 ? 6 : keyB.length === 32 ? 8 : 4;
+    if (keyB.length !== nk * 4) { while (keyB.length < nk * 4) keyB.push(0); keyB = keyB.slice(0, nk * 4); }
+    var nr = nk + 6;
+    var w = aesExpandKey(keyB, nk, nr);
+    var buf = lxToBytes(data);
+    // PKCS7 补位（和 crypto-js 默认一致）
+    var pad = 16 - (buf.length % 16);
+    for (var p = 0; p < pad; p++) buf.push(pad);
+    var prev = useCbc ? lxToBytes(iv) : null;
+    if (useCbc && (!prev || prev.length !== 16)) prev = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var out = [];
+    for (var o = 0; o < buf.length; o += 16) {
+      var blk = buf.slice(o, o + 16);
+      if (useCbc) for (var x = 0; x < 16; x++) blk[x] ^= prev[x];
+      var enc = aesEncBlock(blk, w, nr);
+      if (useCbc) prev = enc.slice(0);
+      for (var y = 0; y < 16; y++) out.push(enc[y]);
+    }
+    return lxBytesToBuf(out);
+  }
+  function lxMd5(input) {
+    var bytes = lxToBytes(input);
+    var n = bytes.length;
+    var words = [];
+    for (var i = 0; i < n; i++) words[i >> 2] = (words[i >> 2] || 0) | (bytes[i] << ((i % 4) * 8));
+    words[n >> 2] = (words[n >> 2] || 0) | (0x80 << ((n % 4) * 8));
+    var lenWords = (((n + 8) >> 6) + 1) * 16;
+    for (var k = 0; k < lenWords; k++) if (words[k] == null) words[k] = 0;
+    words[lenWords - 2] = (n * 8) | 0;
+    words[lenWords - 1] = Math.floor(n / 536870912) | 0;
+    var a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
+    var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    var K = [], j2;
+    for (j2 = 0; j2 < 64; j2++) K[j2] = Math.floor(Math.abs(Math.sin(j2 + 1)) * 4294967296) | 0;
+    function rl(x, cnt) { return (x << cnt) | (x >>> (32 - cnt)); }
+    for (var off = 0; off < lenWords; off += 16) {
+      var oa = a, ob = b, oc = c, od = d;
+      for (var g = 0; g < 64; g++) {
+        var f, gg;
+        if (g < 16) { f = (b & c) | (~b & d); gg = g; }
+        else if (g < 32) { f = (d & b) | (~d & c); gg = (5 * g + 1) % 16; }
+        else if (g < 48) { f = b ^ c ^ d; gg = (3 * g + 5) % 16; }
+        else { f = c ^ (b | ~d); gg = (7 * g) % 16; }
+        var tmp = d;
+        d = c; c = b;
+        b = (b + rl((a + f + K[g] + words[off + gg]) | 0, S[g])) | 0;
+        a = tmp;
+      }
+      a = (a + oa) | 0; b = (b + ob) | 0; c = (c + oc) | 0; d = (d + od) | 0;
+    }
+    var hex = '';
+    [a, b, c, d].forEach(function (v) {
+      for (var x = 0; x < 4; x++) {
+        var by = (v >>> (x * 8)) & 0xff;
+        hex += (by < 16 ? '0' : '') + by.toString(16);
+      }
+    });
+    return hex;
+  }
+  function lxRandomBytes(n) {
+    var out = new Uint8Array(Math.max(1, Number(n) || 1));
+    for (var i = 0; i < out.length; i++) out[i] = Math.floor(Math.random() * 256);
+    return out;
+  }
+
   function lxB64Enc(s) {
     try {
       if (typeof btoa === 'function') return btoa(unescape(encodeURIComponent(String(s))));
@@ -9853,6 +10244,13 @@ module.exports.activate = function (coda) {
           b64Decode: function (s) {
             try { return decodeURIComponent(escape((typeof atob === 'function' ? atob(String(s)) : String(s)))); } catch (e) { return String(s); }
           },
+        },
+        // 4.7.4：脚本真正要的两样——md5（各家签名）和 aesEncrypt（eapi 加密）。
+        // 以前这里只有 buffer，脚本一调就抛「undefined is not an object」，整条通道白问。
+        crypto: {
+          md5: lxMd5,
+          aesEncrypt: lxAesEncrypt,
+          randomBytes: lxRandomBytes,
         },
       },
       on: function (ev, fn) {
@@ -10079,54 +10477,66 @@ module.exports.activate = function (coda) {
   var altLastBy = '';   // 本次命中的通道
 
   /** 4.6.3：记一次通道的健康账。ok=true 清零（能出地址就是活的）。 */
-  function lxHealthMark(ch, reason, ok) {
+  function lxHealthMark(pf, ch, reason, ok) {
     if (!ch) return;
-    var h = lxHealth[ch] || (lxHealth[ch] = { fail: 0, until: 0, why: '' });
+    var h = lxHealth[lxPerfKey(pf, ch)] || (lxHealth[lxPerfKey(pf, ch)] = { ok: 0, fail: 0, ms: 0, nf: 0, until: 0, why: '' });
     if (ok) {
       if (h.until) {
         try { coda.log.info('内置源：' + (LX_LABEL[ch] || ch) + ' 恢复（冷却结束，重新入列）'); } catch (eR) { }
       }
-      h.fail = 0; h.until = 0; h.why = '';
+      h.nf = 0; h.until = 0; h.why = '';
+      lxPerfSave();
       return;
     }
     var msg = String(reason || '');
-    if (!LX_NET_ERR.test(msg)) { h.fail = 0; return; }   // 曲目问题，不算这个源的账
-    h.fail++;
+    if (!LX_NET_ERR.test(msg)) { h.nf = 0; return; }   // 曲目问题，不算这个源的账
+    h.nf = (h.nf || 0) + 1;
     h.why = msg.slice(0, 24);
-    if (h.fail >= LX_COOL_FAILS && !(h.until > Date.now())) {
+    h.at = Date.now();
+    if (h.nf >= LX_COOL_FAILS && !(h.until > Date.now())) {
       h.until = Date.now() + LX_COOL_MS;
-      h.fail = 0;
+      h.nf = 0;
       try {
         coda.log.warn('内置源：' + (LX_LABEL[ch] || ch) + ' 连续 ' + LX_COOL_FAILS + ' 次没连上（' +
           h.why + '），先冷却 ' + Math.round(LX_COOL_MS / 60000) + ' 分钟');
       } catch (eW) { }
     }
+    lxPerfSave();
   }
 
-  /** 这个通道是不是正在冷却期 */
-  function lxCooling(ch) {
-    var h = lxHealth[ch];
+  /** 这个通道在这个平台上是不是正在冷却期 */
+  function lxCooling(pf, ch) {
+    var h = lxHealth[lxPerfKey(pf, ch)];
     return !!(h && h.until && h.until > Date.now());
   }
 
   function altOrder() {
+    lxPerfLoad();     // 4.7.0：上次运行的账先捞回来，第一首就按它排
     var qqOff = false;
     try { qqOff = !qqCookie(); } catch (eQ) { }
     // 4.6.3：没登 QQ 就没有 QQ 候选，链路表里那 5 条纯属摆设，直接不进这一轮
-    var src = LX_ORDER;
-    if (qqOff || altDemote) {
-      // 3.4.4：上一条死链是谁给的，谁就排到最后——同一家再给一次多半还是同一批死签名
-      var out = [], tail = [];
-      for (var i = 0; i < LX_ORDER.length; i++) {
-        var ent = LX_ORDER[i];
-        if (!ent) continue;
-        if (qqOff && ent[0] === 'qq') continue;
-        if (altDemote && ent[1] === altDemote) tail.push(ent);
-        else out.push(ent);
-      }
-      src = out.concat(tail);
+    // 3.4.4：上一条死链是谁给的，谁就在本平台内排最后——同一家再给一次多半还是同一批死签名
+    var groups = {}, seq = [];
+    for (var i = 0; i < LX_ORDER.length; i++) {
+      var ent = LX_ORDER[i];
+      if (!ent) continue;
+      if (qqOff && ent[0] === 'qq') continue;
+      if (!groups[ent[0]]) { groups[ent[0]] = []; seq.push(ent[0]); }
+      groups[ent[0]].push(ent);
     }
-    return src;
+    var out = [];
+    for (var g = 0; g < seq.length; g++) {
+      var list = [];
+      for (var j = 0; j < groups[seq[g]].length; j++) {
+        var e2 = groups[seq[g]][j];
+        var demoted = !!(altDemote && e2[1] === altDemote);
+        list.push({ ent: e2, i: j, s: (demoted ? 1e9 : 0) + lxPerfScore(seq[g], e2[1], j) });
+      }
+      // 同分保持静态顺序（sort 稳定，但显式比一次 i 更稳）
+      list.sort(function (a, b) { return (a.s - b.s) || (a.i - b.i); });
+      for (var k = 0; k < list.length; k++) out.push(list[k].ent);
+    }
+    return out;
   }
 
   /** 通道回的地址一律升 https：iOS 播放器不吃 http */
@@ -10188,10 +10598,27 @@ module.exports.activate = function (coda) {
       var ch = ent[1];
       if (!altChannels[ch] || all.indexOf(ch) >= 0) continue;
       all.push(ch);
-      if (!lxCooling(ch)) jobs.push(ch);     // 4.6.3：正在冷却的源这一轮不问
+      if (!lxCooling(platform, ch)) jobs.push(ch);   // 4.6.3：正在冷却的来源这一轮不问（按平台分开记）
     }
     if (!jobs.length) jobs = all;            // 全军冷却（或本来就只有一个）→ 照旧问，不能一条都没有
     if (!jobs.length) return null;
+    // 4.7.0：账本里「从来没出过地址、还失败过 4 次」的通道这一轮就不问了——问它只是白等
+    // 一条超时（最多 5.6 秒），而别的通道早就把地址给出去了。留一条兜底，不会一条都不问。
+    if (jobs.length > 1) {
+      var keptJobs = [];
+      for (var kj = 0; kj < jobs.length; kj++) {
+        if (lxHopeless(platform, jobs[kj])) continue;
+        keptJobs.push(jobs[kj]);
+      }
+      if (keptJobs.length) jobs = keptJobs;
+    }
+    // 4.6.8：连着切歌时每家只问排在最前的那 2 条通道（altOrder 已按实测出地址的先后来排）
+    if (altFast && jobs.length > 2) jobs = jobs.slice(0, 2);
+    // 4.7.4：按剩余额度收紧这一轮问几家。额度还宽就问满，紧了只问最靠前的几家——
+    // 少了这几家也不会没有地址，真正出地址的往往就是排在前面的那两条。
+    var reqCap = relayJobCap(relayLeftReq(), jobs.length);
+    if (!reqCap) return null;
+    if (jobs.length > reqCap) jobs = jobs.slice(0, reqCap);
     var durSec = Math.max(30, Math.round(Number((cand && cand.ms) || 0) / 1000) || 240);
     var best = null, pending = 0, done = false, phase2 = false, phase3 = false;
     var lowTimer = null, lowTimer2 = null, tick = null, goodSince = 0;
@@ -10214,6 +10641,8 @@ module.exports.activate = function (coda) {
       };
       var fire = function (ch, type) {
         pending++;
+        relayReqN++;
+        var tFire = Date.now();     // 4.6.9：这家从发问到给地址用了多久，记进排序账本
         var left = Math.max(900, Math.min(LX_TIMEOUT_MS, deadline - Date.now()));
         try {
           altChannels[ch](cand, type, left, durSec).then(function (hit) {
@@ -10221,13 +10650,19 @@ module.exports.activate = function (coda) {
             // 24-bit 那条腿出来的流按用户选的档回标（Hi-Res / 母带），
             // 否则宿主会把 ✓ 打在「无损」那行上，母带永远选不中。
             if (hit && type === 'flac24bit' && hit.tier === 'lossless') hit.tier = wantTier || 'jymaster';
-            if (hit && hit.url) lxHealthMark(ch, '', true);      // 4.6.3：能出地址就是活的
+            if (hit && hit.url) {
+              lxHealthMark(platform, ch, '', true);      // 4.6.3：能出地址就是活的
+              lxPerfMark(platform, ch, true, Date.now() - tFire);
+            } else {
+              lxPerfMark(platform, ch, false, 0);   // 连上了但没给地址，算半笔失败
+            }
             take(hit);
             if (!done && pending <= 0) finish();
           }, function (errA) {
             pending--;
             altWhy[ALT_LABEL[ch] || ch] = altFailReason(errA);
-            lxHealthMark(ch, (errA && errA.message) || '', false);   // 4.6.3：网络层的失败才记账
+            lxHealthMark(platform, ch, (errA && errA.message) || '', false);   // 4.6.3：网络层的失败才记账
+            lxPerfMark(platform, ch, false, 0);
             if (!done && pending <= 0) finish();
           });
         } catch (eF) {
@@ -10245,14 +10680,18 @@ module.exports.activate = function (coda) {
         lowTimer = setTimeout(function () {
           if (done || phase2) return;
           phase2 = true;
-          jobs.forEach(function (ch) { if (!done) fire(ch, '320k'); });
+          // 4.7.4：后两轮只补排在最前的两家。以前是全部 jobs 再来一遍，
+          // 等于把前三轮的问询量乘了三倍——真机上那 116 个请求多半就是这么来的。
+          var leg2 = jobs.slice(0, relayLeftReq() >= 16 ? 2 : 1);
+          leg2.forEach(function (ch) { if (!done) fire(ch, '320k'); });
           // 3.8.5：第三腿 128k。港区冷门曲这几家经常只在中低档给地址
           //（真机：咪咕《皇后大道东》暗夜 · flac 三家全拒，320k 也空手），
           // 128k 几乎是它们最后还肯给的档位——听感差一点总比「无法播放」强。
           lowTimer2 = setTimeout(function () {
             if (done || phase3) return;
             phase3 = true;
-            jobs.forEach(function (ch) { if (!done) fire(ch, '128k'); });
+            if (relayLeftReq() < RELAY_REQ_LEG_MIN) return;   // 4.7.4：额度见底就别开第三轮
+            jobs.slice(0, 1).forEach(function (ch) { if (!done) fire(ch, '128k'); });
           }, LX_QUALITY_STEP_MS);
         }, LX_QUALITY_STEP_MS);
       }
@@ -11170,6 +11609,8 @@ module.exports.activate = function (coda) {
 
   async function relayResolve(item, quality) {
     var id = relayItemKey(item);   // 4.6.7：id|指纹，聚合模式下各平台曲目共用缓存也不会互相顶掉
+    var tReq0 = relayReqN;         // 4.6.8：这一首打出去多少请求，末尾那行日志要报
+    relayReqB0 = tReq0;            // 4.7.4：预算也从这里算起
     var title = String((item && item.title) || '');
     if (!title) return null;
     relayDiskLoad();     // 4.6.6：先把上次落盘的地址捞回来，命中就不必再搜
@@ -11268,6 +11709,13 @@ module.exports.activate = function (coda) {
     // 现在每家最多占 2 个名额，铺不满再从被挡下的按分数补。
     var picked = relayPickStreamCands(ranked);
     var originals = picked.originals, covers = picked.covers;
+    // 4.6.8：10 秒内已经在取第 3 首了，说明用户在连着切。这个节奏下把 4 条候选全问一遍
+    // 只会把通道打到限速，反而连着几首都放不出来；留 2 条最强的，命中率差不多、请求少一半。
+    var rushNow = relayRushNow();
+    if (rushNow) {
+      originals = originals.slice(0, 2);
+      coda.log.info('relay: 连着几首都不顺（切歌太快或取流超时），这一轮只试 2 条候选《' + title + '》');
+    }
     var value = null;
     var tStream = Date.now();
     // 3.2.0：映匣不再等所有人挂掉才上场——它跟自家地址、七个内置源**同时**去认录音、抢地址。
@@ -11425,7 +11873,7 @@ module.exports.activate = function (coda) {
         zeroNote = ' · 通道 ' + relayAltNote();
       }
       coda.log.warn('relay 用时：搜索 ' + rankMs + 'ms · 取流 ' + streamMs + 'ms（候选 ' + ranked.length +
-        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）');
+        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）· 请求 ' + (relayReqN - tReq0) + ' 个（上限 ' + RELAY_REQ_BUDGET + '）');
     } catch (e0) { }
     // 4.6.6：把这些零碎的单源情况压成最多两行——哪几家「给了地址但没验过」、
     // 跳过了几条只给片段的候选。以前是一家里一行，一首歌能刷掉四五行日志。
@@ -12076,7 +12524,10 @@ module.exports.activate = function (coda) {
   /** AM 曲目 → 同一条录音的歌词；找不到返回 null（咪咕没有可用的歌词接口） */
   async function relayLyric(item) {
     var id = keyOf(item);
-    var cached = id ? relayLyricCache[id] : null;
+    // 4.6.8：词缓存的键也得带曲目指纹。聚合模式下别的平台交进来的曲目也是数字 id，
+    // 跟 Apple catalog id 撞上就是「A 歌显示 B 歌的歌词」——比没词严重得多。
+    var lkey = relayItemKey(item);
+    var cached = lkey ? relayLyricCache[lkey] : null;
     if (cached && Date.now() - cached.at < (cached.value ? RELAY_LYR_OK_MS : RELAY_LYR_MISS_MS)) {
       return cached.value;
     }
@@ -12238,13 +12689,13 @@ module.exports.activate = function (coda) {
           : ('没找到（' + tried + ' 次尝试' + (why ? ' · ' + why : '') + '）')) +
         ' · 用时 ' + (Date.now() - started) + 'ms');
     } catch (e0) { }
-    if (id) {
-      if (relayLyricCacheCount > 300 && !relayLyricCache[id]) {
+    if (lkey) {
+      if (relayLyricCacheCount > 300 && !relayLyricCache[lkey]) {
         relayLyricCache = {};
         relayLyricCacheCount = 0;
       }
-      if (!relayLyricCache[id]) relayLyricCacheCount++;
-      relayLyricCache[id] = { at: Date.now(), value: value };
+      if (!relayLyricCache[lkey]) relayLyricCacheCount++;
+      relayLyricCache[lkey] = { at: Date.now(), value: value };
     }
     return value;
   }
@@ -13098,7 +13549,18 @@ module.exports.activate = function (coda) {
         // 3.5.0 起：内置源搜词/取流链路本来就长，默认时限不够，放到 30 秒
         timeoutMs: 30000,
         async getAudioSource(item, quality) {
-          var hit = await relayResolve(item, quality);
+          var tGS = Date.now();
+          // 4.7.4：真机上有两首在这一步整段抛出——日志里连「relay 用时」那行都没有，
+          // 宿主只看到一句「没有找到同一首歌」，是候选 0 还是通道全挂完全看不出来。
+          // 兜住：记一行原因，照常走「没找到」的流程，诊断信息不再丢。
+          var hit = null;
+          try {
+            hit = await relayResolve(item, quality);
+          } catch (eRS) {
+            try { coda.log.warn('relay: 取流这段抛了异常（' + ((eRS && eRS.message) || eRS) + '），按没找到继续'); } catch (eRSL) { }
+            hit = null;
+          }
+          relayRushMark(!!hit, Date.now() - tGS, tGS);   // 4.7.3：记这一首顺不顺，给降档判断用
           if (hit) return hit;
           var note = relayMissNote();
           // 3.4.6：候选 0 且全是「同名别人的版本」时，别再说得像是苹果那边锁了——
@@ -15461,6 +15923,19 @@ module.exports.activate = function (coda) {
     }
   };
 
+  // 4.7.5：同一句日志在窗口内只打一次。宿主开屏会把「喜欢列表」「推荐位」各问两三次，
+  // 内容一样却刷两三遍，日志里看着像插件在重复干活。
+  var logOnceAt = {};
+  function logOnce(key, msg, windowMs) {
+    try {
+      var now = Date.now();
+      var last = logOnceAt[key];
+      if (last && last.m === msg && now - last.at < (windowMs || 60000)) return;
+      logOnceAt[key] = { at: now, m: msg };
+      coda.log.warn(msg);
+    } catch (eLO) { }
+  }
+
   var __getLikedSongs = __lib.getLikedSongs;
   __lib.getLikedSongs = async function () {
     var remote = null, err = null;
@@ -15519,10 +15994,12 @@ module.exports.activate = function (coda) {
         var alN = String((out[ln] && out[ln].album) || '');
         if (alN.indexOf(LOCAL_ONLY_MARK) >= 0) loNames.push(String((out[ln] && out[ln].title) || ''));
       }
-      coda.log.warn('AM 喜欢列表：本地收藏补 ' + added + ' 首（共 ' + out.length + '）· 本机收藏 ' +
+      // 4.7.5：宿主开屏会连调两次，同一句以前就刷两遍。同一份内容 2 分钟内只打一次。
+      var likesNote = 'AM 喜欢列表：本地收藏补 ' + added + ' 首（共 ' + out.length + '）· 本机收藏 ' +
         pendingLocalCount() + '(补偿表)/' + localOnlyStored() + '(本地库)' +
         (loNames.length ? '· 本机曲目 ' + loNames.join('／') : '') +
-        (err ? '· Apple 侧读取失败已忽略' : ''));
+        (err ? '· Apple 侧读取失败已忽略' : '');
+      logOnce('likes', likesNote, 120000);
     } catch (e) { }
     return out;
   };
