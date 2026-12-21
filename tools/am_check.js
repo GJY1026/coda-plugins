@@ -7,7 +7,7 @@
  *
  * 查什么：
  *   1. 版本号三段一位、plugin.json 与 index.js 里的 PLUGIN_VERSION 一致；
- *   2. 七个内置音源表（LX_BUNDLE）完整、id 不重复、每条 label/src 都在；
+ *   2. 八个内置音源表（LX_BUNDLE）完整、id 不重复、每条 label/src 都在；
  *   3. 每个音源脚本能被 new Function 解析（语法坏了这里就炸，不用等真机）；
  *   4. 每个音源在假 lx 运行时里能 init 成功（send inited + sources 里有 musicUrl）—— 不联网；
  *   5. 平台链路（LX_ORDER）只引用存在的 id，LX_LABEL 覆盖全部 id；
@@ -70,8 +70,9 @@ let m;
 while ((m = entryRe.exec(bundleBlock))) {
   sources.push({ id: m[1], label: m[2], src: JSON.parse('"' + m[3] + '"') });
 }
-if (sources.length !== 7) bad('LX_BUNDLE 只有 ' + sources.length + ' 档（应该是 7）');
-else ok('7 档内置：' + sources.map(s => s.label).join(' / '));
+const WANT_BUNDLE = 8;
+if (sources.length !== WANT_BUNDLE) bad('LX_BUNDLE 有 ' + sources.length + ' 档（应该是 ' + WANT_BUNDLE + '）');
+else ok(WANT_BUNDLE + ' 档内置：' + sources.map(s => s.label).join(' / '));
 const ids = new Set();
 sources.forEach(s => {
   if (ids.has(s.id)) bad('id 重复：' + s.id);
