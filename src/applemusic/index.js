@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.0.1';
+var PLUGIN_VERSION = '5.0.2';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -5842,9 +5842,88 @@ module.exports.activate = function (coda) {
   // 榜单预览缓存：来回点榜单时不用每次都重新拉 50 条
   var previewCache = {};
   var PREVIEW_TTL_MS = 10 * 60 * 1000;
+  // 5.0.2：榜单预览也落盘。以前只在内存里留 10 分钟，于是每次冷启动进探索页，
+  // 「排行榜」第一张卡都要现拉一次带 tracks 的歌单详情（蜂窝网 2~5 秒），
+  // 用户看到的就是一直转圈的「正在加载榜单」。
+  var PREVIEW_PERSIST_MS = 12 * 60 * 60 * 1000;
+  function previewPersistKey(id) { return 'am-tpv:' + SESSION_SLOT + ':' + String(id || ''); }
+  function previewSavedLoad(id) {
+    try {
+      var raw = coda.storage.get(previewPersistKey(id), 'null');
+      var saved = raw ? JSON.parse(raw) : null;
+      if (!saved || !saved.rows || !saved.rows.length) return null;
+      if (Date.now() - (saved.at || 0) > PREVIEW_PERSIST_MS) return null;
+      return saved;
+    } catch (e) { return null; }
+  }
   function cachePreview(id, rows) {
     previewCache[id] = { at: Date.now(), rows: rows };
     return rows;
+  }
+  function cachePreviewSaved(id, rows) {
+    cachePreview(id, rows);
+    try {
+      if (rows && rows.length) coda.storage.set(previewPersistKey(id), JSON.stringify({ at: Date.now(), rows: rows }));
+    } catch (e) { }
+    return rows;
+  }
+  /** 榜单卡预览：同一条 id 只跑一次网络，前台等、后台预热共用一个在途表 */
+  var previewInflight = {};
+  async function fetchPreviewRows(id, asBack) {
+    if (previewInflight[id]) return previewInflight[id];
+    var sf = await storefront();
+    var p = (async function () {
+      if (id.indexOf('chart:') === 0) {
+        var parts = id.split(':');
+        var kind = 'songs';
+        if (parts.length >= 3) {
+          if (REGION_CODES[parts[1]]) sf = parts[1];
+          kind = parts[2] || 'songs';
+        } else {
+          kind = parts[1] || 'songs';
+        }
+        var json = await api('/v1/catalog/' + sf + '/charts', {
+          query: { types: kind, limit: '20' },
+        });
+        var group = ((json.results || {})[kind] || [])[0];
+        var rows = (group && group.data) || [];
+        return cachePreviewSaved(id, rows.slice(0, 20).map(function (x) { return { song: song(x) }; }));
+      }
+      // limit[tracks]=12：只要第一屏，127KB 的整张歌单没必要拉（实测 241ms → 232ms 但少 9 倍流量，
+      // 蜂窝网上省的是真金白银的等）
+      var detail = await api('/v1/catalog/' + sf + '/playlists/' + id, {
+        query: { include: 'tracks', 'limit[tracks]': '12' },
+        back: asBack ? true : undefined,      // 预热带走后台车道，别挤用户正在等的请求
+      });
+      var rel = detail.data && detail.data[0] && detail.data[0].relationships;
+      var tracks = (rel && rel.tracks && rel.tracks.data) || [];
+      return cachePreviewSaved(id, tracks.slice(0, 12).map(function (x) { return { song: song(x) }; }));
+    })();
+    previewInflight[id] = p;
+    try { return await p; } finally { try { delete previewInflight[id]; } catch (e) { } }
+  }
+  /** 榜单拿到就把前 4 张卡的预览在后台先拉好，用户点进探索页不用等转圈 */
+  var previewWarmPending = null;
+  function warmToplistPreviews(rows) {
+    if (previewWarmPending) return;
+    var list = (rows || []).slice(0, 4).map(function (r) { return r && r.id; }).filter(Boolean);
+    if (!list.length) return;
+    var miss = list.filter(function (id) {
+      var c = previewCache[id];
+      if (c && Date.now() - c.at < PREVIEW_TTL_MS) return false;
+      // 5.0.2：内存没有但落盘有的，直接灌回内存，别为了预热再打一次网络
+      var sv = previewSavedLoad(id);
+      if (sv && sv.rows && sv.rows.length) { previewCache[id] = { at: sv.at || 0, rows: sv.rows }; return false; }
+      return true;
+    });
+    if (!miss.length) return;
+    previewWarmPending = (async function () {
+      for (var i = 0; i < miss.length; i++) {
+        try { await fetchPreviewRows(miss[i], true); } catch (e) { }
+      }
+    })();
+    previewWarmPending.then(function () { previewWarmPending = null; },
+      function () { previewWarmPending = null; });
   }
 
   // 首页、探索页、货架列表会同时来要编辑货架，每次都是抓一遍 music.apple.com 的
@@ -6178,7 +6257,7 @@ module.exports.activate = function (coda) {
     if (kwPending) return kwPending;          // 首页/探索页同时来要，共用一次
     var one = function (kw) {
       return api('/v1/catalog/' + sf + '/search', {
-        quiet: true, timeout: 5000, back: true,     // 3.0.0：后台车道，别挡住用户正在等的搜索
+        quiet: true, timeout: 3200, back: true,     // 3.0.0：后台车道；5.0.2：5s→3.2s，慢的那个词不再拖住整排货架
         query: { types: 'playlists', term: isHantSf(sf) ? hantWord(kw) : kw, limit: '10' },
       }).then(function (j) {
         var rows = ((((j || {}).results || {}).playlists) || {}).data || [];
@@ -8239,6 +8318,12 @@ module.exports.activate = function (coda) {
   }
 
   /** 缓存 / 接力候选 / 歌词共用的曲目键：有 id 就 id+指纹，没 id 就用指纹顶上 */
+  // 5.0.2：取流在途合并 / 短记忆（同一首歌宿主会并行问两路，别跑两遍）
+  var RELAY_ASK_INFLIGHT = Object.create(null);
+  var RELAY_ASK_MEMO = Object.create(null);
+  var RELAY_ASK_OK_MS = 20 * 1000;
+  var RELAY_ASK_ERR_MS = 15 * 1000;
+
   function relayItemKey(item) {
     var k = keyOf(item);
     var fp = relayItemFp(item);
@@ -14479,7 +14564,44 @@ module.exports.activate = function (coda) {
         foreignSongs: true,
         // 3.5.0 起：内置源搜词/取流链路本来就长，默认时限不够，放到 30 秒
         timeoutMs: 30000,
+        // 5.0.2：同一首歌宿主会并行问两路——「平台官方取流」那路和「音源候选」那路，
+        // 对插件自己的曲目它们都落回这里，于是整条内置源链路被跑两遍：请求翻倍、
+        // 两路还能搜出不同的候选数（真机日志里 462 / 477 条并存），失败提示就成了
+        // 两条内容几乎相同的行。这里按「曲目 + 音质」合并：只跑一次，两路共用同一份结果
+        // （失败也共用同一个错误对象，提示里两行字一模一样）。
         async getAudioSource(item, quality) {
+          var askKey = '';
+          try { askKey = relayItemKey(item) + '#' + String(quality || ''); } catch (eAK) { askKey = ''; }
+          if (!askKey) return this.getAudioSourceRaw(item, quality);
+          var memo = RELAY_ASK_MEMO[askKey];
+          if (memo && Date.now() - memo.at < (memo.err ? RELAY_ASK_ERR_MS : RELAY_ASK_OK_MS)) {
+            // 宿主对同一首歌会问两路，两路的失败原因会被拼成两条提示。
+            // 第二路直接说「刚查过」，用户看到的就不再是同一句话重复两遍。
+            if (memo.err) throw coda.sources.error('no-stream', '同一条录音刚查过，结论同上');
+            return cloneJson(memo.hit);
+          }
+          if (RELAY_ASK_INFLIGHT[askKey]) {
+            // 第二路（宿主对同一首歌会并行问「官方取流」和「音源候选」两路）搭第一路的车。
+            // 失败时给一句短话，免得提示里同一句长文重复两遍。
+            return RELAY_ASK_INFLIGHT[askKey].catch(function () {
+              throw coda.sources.error('no-stream', '同一首歌只查了一次，结论见下一行');
+            });
+          }
+          var self = this;
+          var p = Promise.resolve().then(function () { return self.getAudioSourceRaw(item, quality); }).then(function (hit) {
+            delete RELAY_ASK_INFLIGHT[askKey];
+            try { RELAY_ASK_MEMO[askKey] = { at: Date.now(), hit: hit }; } catch (eM1) { }
+            return cloneJson(hit);
+          }, function (err) {
+            delete RELAY_ASK_INFLIGHT[askKey];
+            try { RELAY_ASK_MEMO[askKey] = { at: Date.now(), err: err }; } catch (eM2) { }
+            throw err;
+          });
+          RELAY_ASK_INFLIGHT[askKey] = p;
+          return p;
+        },
+
+        async getAudioSourceRaw(item, quality) {
           var tGS = Date.now();
           // 4.8.3：外来曲目的形状是 {source, title, artists:[字符串], album, durationMs, songId}，
           // 认歌这套要的是 {platform, title, artists:[{name}], durationMs, id}，先换成内部那份。
@@ -14550,7 +14672,9 @@ module.exports.activate = function (coda) {
           var why = relayLastNetDead
             ? '这轮各家的搜索全都没连上（网络不稳），过一会儿再试'
             : relayExactMiss
-              ? ('内置源里只搜到 ' + relayExactMiss + ' 条同名录音，署名或时长对不上原唱（多半是别人的版本）')
+              // 5.0.2：这句会原样出现在宿主失败提示里。以前带「462 条 / 477 条」这种
+              // 每次都不一样的数字，宿主没法把两路并成一行，看着就是重复提示。
+              ? ('内置源里只搜到同名录音，署名或时长都对不上原唱（多半是别人的版本）')
               : 'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音';
           throw coda.sources.error('no-stream', why + (note ? ('（' + note + '）') : ''));
         },
@@ -14694,12 +14818,17 @@ module.exports.activate = function (coda) {
           var ck = 'am-charts-top:' + SESSION_SLOT;
           var ckey = ck + ':' + sf;
           try {
-            if (chartTopCache.key === ckey && Date.now() - chartTopCache.at < 10 * 60 * 1000) return chartTopCache.rows;
+            if (chartTopCache.key === ckey && Date.now() - chartTopCache.at < 10 * 60 * 1000) {
+              // 5.0.2：榜单直接命中也要把前几张卡的预览补上（不挡返回）
+              try { warmToplistPreviews(chartTopCache.rows); } catch (eW0) { }
+              return chartTopCache.rows;
+            }
             if (!chartTopCache.key) {
               var savedTop = JSON.parse(coda.storage.get(ckey, 'null'));
               if (savedTop && savedTop.rows && savedTop.rows.length && Date.now() - (savedTop.at || 0) < 6 * 60 * 60 * 1000) {
                 chartTopCache = { key: ckey, at: savedTop.at || 0, rows: savedTop.rows };
                 chartTopRefresh(sf);
+                try { warmToplistPreviews(savedTop.rows); } catch (eW1) { }
                 return savedTop.rows;
               }
             }
@@ -14750,6 +14879,7 @@ module.exports.activate = function (coda) {
           if (out.length) {
             chartTopCache = { key: ckey, at: Date.now(), rows: out };
             try { coda.storage.set(ckey, JSON.stringify({ at: Date.now(), rows: out })); } catch (eS) { }
+            try { warmToplistPreviews(out); } catch (eW2) { }
           }
           return out;
         },
@@ -14759,30 +14889,14 @@ module.exports.activate = function (coda) {
           if (!id) return [];
           var cached = previewCache[id];
           if (cached && Date.now() - cached.at < PREVIEW_TTL_MS) return cached.rows;
-          var sf = await storefront();
+          // 5.0.2：先把上次落盘的那份端出来（毫秒级），后台预热带去换新
+          var savedPv = previewSavedLoad(id);
+          if (savedPv) {
+            previewCache[id] = { at: savedPv.at || 0, rows: savedPv.rows };
+            return savedPv.rows;
+          }
           try {
-            if (id.indexOf('chart:') === 0) {
-              var parts = id.split(':');
-              var kind = 'songs';
-              if (parts.length >= 3) {
-                if (REGION_CODES[parts[1]]) sf = parts[1];
-                kind = parts[2] || 'songs';
-              } else {
-                kind = parts[1] || 'songs';
-              }
-              var json = await api('/v1/catalog/' + sf + '/charts', {
-                query: { types: kind, limit: '50' },
-              });
-              var group = ((json.results || {})[kind] || [])[0];
-              var rows = (group && group.data) || [];
-              return cachePreview(id, rows.slice(0, 50).map(function (x) { return { song: song(x) }; }));
-            }
-            var detail = await api('/v1/catalog/' + sf + '/playlists/' + id, {
-              query: { include: 'tracks' },
-            });
-            var rel = detail.data && detail.data[0] && detail.data[0].relationships;
-            var tracks = (rel && rel.tracks && rel.tracks.data) || [];
-            return cachePreview(id, tracks.slice(0, 10).map(function (x) { return { song: song(x) }; }));
+            return await fetchPreviewRows(id);
           } catch (e) {
             return [];
           }
@@ -18216,6 +18330,23 @@ module.exports.activate = function (coda) {
       try { storefront().catch(function () { return ''; }); } catch (e) { /* 预热失败无所谓 */ }
     }, 300);
   }
+  // 5.0.2：探索页排行榜「转圈」的一半在用户点进去之前就做掉。启动 2.2 秒后（避开首屏抢带宽）
+  // 把落盘的榜单读回来，并把前 4 张卡的预览在后台车道先拉好，第一次进探索基本是现成的。
+  if (typeof setTimeout === 'function' && hasSession()) {
+    setTimeout(function () {
+      (async function () {
+        try {
+          var bsf = await storefront();
+          var bkey = 'am-charts-top:' + SESSION_SLOT + ':' + bsf;
+          var bsaved = JSON.parse(coda.storage.get(bkey, 'null'));
+          if (bsaved && bsaved.rows && bsaved.rows.length && Date.now() - (bsaved.at || 0) < 6 * 60 * 60 * 1000) {
+            warmToplistPreviews(bsaved.rows);
+          }
+        } catch (eBW) { /* 预热失败无所谓，真正进探索时会自己取 */ }
+      })();
+    }, 2200);
+  }
+
   // 1.2.0：本地账里还是 0 首的歌单，启动后就先补一遍，免得每次冷启动第一屏都是「0 首」
   if (typeof setTimeout === 'function') {
     setTimeout(function () {
