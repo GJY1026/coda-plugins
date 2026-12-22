@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.9.7';
+var PLUGIN_VERSION = '4.9.9';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7654,61 +7654,68 @@ module.exports.activate = function (coda) {
       try { if (relayLeftReq() <= 2) return { status: 0, ok: false, json: null, text: '', location: '', error: new Error('aux skipped') }; } catch (eA) { }
     }
     relayReqN++;
-    var resp;
+    // 4.9.8：跨 resolve 全局在途信号量。aux 满了直接跳过；核心请求排队等 slot（最多等到本请求超时）。
+    var gotSlot = await relaySlotAcquire(!!o.aux, Math.min(2000, budget));
+    if (!gotSlot) return { status: 0, ok: false, json: null, text: '', location: '', error: new Error('aux skipped') };
     try {
-      var request = coda.net.fetch(url, init);
-      // 宿主不一定认 init.timeout，风控挂起时能一直不返回；自己兜一层
-      if (typeof setTimeout === 'function') {
-        resp = await Promise.race([
-          request,
-          new Promise(function (_, reject) {
-            setTimeout(function () { reject(new Error('relay timeout ' + budget + 'ms')); }, budget);
-          }),
-        ]);
-      } else {
-        resp = await request;
-      }
-    } catch (e) {
-      return { status: 0, ok: false, json: null, text: '', location: '', error: e };
-    }
-    // 3.4.9：音频整轨要按字节拿（B站音轨要本地重封装成 ADTS），这条路不能走 text()
-    if (o.binary) {
-      var bin = new Uint8Array(0);
+      var resp;
       try {
-        var got = await resp.bytes();
-        if (got) bin = (got instanceof Uint8Array) ? got : new Uint8Array(got);
-      } catch (eB1) {
-        try {
-          var ab = await resp.arrayBuffer();
-          if (ab) bin = new Uint8Array(ab);
-        } catch (eB2) { }
+        var request = coda.net.fetch(url, init);
+        // 宿主不一定认 init.timeout，风控挂起时能一直不返回；自己兜一层
+        if (typeof setTimeout === 'function') {
+          resp = await Promise.race([
+            request,
+            new Promise(function (_, reject) {
+              setTimeout(function () { reject(new Error('relay timeout ' + budget + 'ms')); }, budget);
+            }),
+          ]);
+        } else {
+          resp = await request;
+        }
+      } catch (e) {
+        return { status: 0, ok: false, json: null, text: '', location: '', error: e };
       }
+      // 3.4.9：音频整轨要按字节拿（B站音轨要本地重封装成 ADTS），这条路不能走 text()
+      if (o.binary) {
+        var bin = new Uint8Array(0);
+        try {
+          var got = await resp.bytes();
+          if (got) bin = (got instanceof Uint8Array) ? got : new Uint8Array(got);
+        } catch (eB1) {
+          try {
+            var ab = await resp.arrayBuffer();
+            if (ab) bin = new Uint8Array(ab);
+          } catch (eB2) { }
+        }
+        return {
+          status: (resp && resp.status) || 0,
+          ok: !!(resp && resp.ok),
+          json: null,
+          text: '',
+          bytes: bin,
+          location: relayHeader(resp, 'location'),
+          length: relayHeader(resp, 'content-length'),
+          range: relayHeader(resp, 'content-range'),
+        };
+      }
+      var text = '';
+      try { text = (await resp.text()) || ''; } catch (e) {}
+      var json = null;
+      try { json = text ? JSON.parse(text) : null; } catch (e) {}
       return {
         status: (resp && resp.status) || 0,
         ok: !!(resp && resp.ok),
-        json: null,
-        text: '',
-        bytes: bin,
+        json: json,
+        text: text,
         location: relayHeader(resp, 'location'),
         length: relayHeader(resp, 'content-length'),
+        // 3.4.7：分段请求要拿"整条多长"（content-range: bytes 0-1023/6713375），
+        // 光有 content-length 只是这一段的 1024，反算不出码率。
         range: relayHeader(resp, 'content-range'),
       };
+    } finally {
+      relaySlotRelease();
     }
-    var text = '';
-    try { text = (await resp.text()) || ''; } catch (e) {}
-    var json = null;
-    try { json = text ? JSON.parse(text) : null; } catch (e) {}
-    return {
-      status: (resp && resp.status) || 0,
-      ok: !!(resp && resp.ok),
-      json: json,
-      text: text,
-      location: relayHeader(resp, 'location'),
-      length: relayHeader(resp, 'content-length'),
-      // 3.4.7：分段请求要拿"整条多长"（content-range: bytes 0-1023/6713375），
-      // 光有 content-length 只是这一段的 1024，反算不出码率。
-      range: relayHeader(resp, 'content-range'),
-    };
   }
 
   // 比较用的标题键：全角转半角、去括号内容、去版本词、去标点空白、小写。
@@ -8231,6 +8238,11 @@ module.exports.activate = function (coda) {
     if (!item) return false;
     if (catalogIdOf(item)) return true;
     if (String(item.isrc || (item.data && item.data.isrc) || '').trim()) return true;
+    // 4.9.9：明确标注了别的平台来源（qishui/kuwo/migu/netease/qq…）的条目，其 id 是
+    // 该平台自己的 id（汽水是 19 位长数字），当成 Apple catalog id 去查只会各区全 404、
+    // 白白发一轮请求。这类条目只有在带 ISRC 或 data.catalogId 时才查得到（上面已拦截）。
+    var pfOwned = String(item.platform || (item.data && item.data.platform) || '').toLowerCase();
+    if (pfOwned && pfOwned !== 'applemusic') return false;
     var raw = String(item.id || (item.data && (item.data.id || item.data.libraryId)) || '').trim();
     // 宿主的 id 有 a.123 / i.123 / t123 / 纯数字几种写法；剥掉前缀后必须是「一串数字」
     // 才算 Apple 的曲目 id。uuid、netease_song_abc 这种一律不当（它们本来也查不出来）。
@@ -8268,6 +8280,51 @@ module.exports.activate = function (coda) {
   // 4.6.8：请求账本。一首歌到底打出去多少个请求，以前只能靠数日志猜；现在每次
   // relayFetch 和每条通道各记一笔，「relay 用时」那行末尾直接写出来，调参有依据。
   var relayReqN = 0;
+  // 4.9.8：全局在途信号量。relayReqN 是「单 resolve 软预算」，但快速切歌时多个 resolve 并发，
+  // 各自满额会让真实在途请求叠加失控（真机日志疯狂切歌达 500+）。这里加一道跨 resolve 的硬上限：
+  // 在途满了，新请求短暂排队等 slot（aux 探活直接跳过），把瞬时并发压平，不影响单首取流。
+  var relayInFlight = 0;
+  var RELAY_INFLIGHT_MAX = 40;
+  var relayWaiters = [];
+  function relaySlotBump() {
+    relayInFlight++;
+  }
+  function relaySlotRelease() {
+    relayInFlight--;
+    var w = relayWaiters.shift();
+    if (w) w();
+  }
+  function relaySlotAcquire(isAux, maxWaitMs) {
+    if (relayInFlight < RELAY_INFLIGHT_MAX) { relaySlotBump(); return Promise.resolve(true); }
+    if (isAux) return Promise.resolve(false);   // 探活不排队，直接跳过走 unverified 降级
+    return new Promise(function (resolve) {
+      var done = false, t = null;
+      var finish = function () {
+        if (done) return; done = true;
+        if (t) clearTimeout(t);
+        var i = relayWaiters.indexOf(go);
+        if (i >= 0) relayWaiters.splice(i, 1);
+        relaySlotBump();   // 放行即计数（含超时硬闯），与 finally 的 release 严格配对，避免计数失真
+        resolve(true);   // 等不到也放行，避免死锁丢歌（极端情况，信号量此时只起削峰作用）
+      };
+      var go = function () { finish(); };
+      relayWaiters.push(go);
+      t = setTimeout(finish, maxWaitMs || 2000);
+    });
+  }
+  // 活跃 resolve 注册表：疯狂切歌（同时 >2 个 resolve）时把最老的标记为陈旧，
+  // 让它主动收紧通道、跳过兜底腿和探活，减少被放弃 resolve 的请求；正常 1-2 个不触发。
+  var relayActive = [];
+  function relayEnter() {
+    var token = { stale: false };
+    relayActive.push(token);
+    for (var i = 0; i + 2 < relayActive.length; i++) relayActive[i].stale = true;
+    return token;
+  }
+  function relayLeave(token) {
+    var i = relayActive.indexOf(token);
+    if (i >= 0) relayActive.splice(i, 1);
+  }
   // 4.7.4：一首歌的请求硬预算。真机日志里有一首打出去 116 个请求——4 条候选 × 6 家通道
   // × 最多 3 轮档位，再加上每条地址 HEAD/GET 各叩一遍。现在先看额度再决定问几家。
   var RELAY_REQ_BUDGET = 64;      // 一首歌最多打出去多少个请求
@@ -11208,7 +11265,9 @@ module.exports.activate = function (coda) {
   }
 
   function yxNorm(s) {
-    var out = String(s || '').toLowerCase();
+    // 4.9.9：外区条目是繁体（關於鄭州的記憶），各源回来的候选是简体，不做繁→简归一
+    // 会把同一首歌误判成标题不符，外区在这套认歌逻辑里彻底失效。统一先转简体再比对。
+    var out = relayToSimplified(String(s || '')).toLowerCase();
     out = out.replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】|\{[^}]*\}/g, ' ');
     out = out.replace(/[\s\-_·・.,，。:：;；!！?？'"“”‘’~～`^&/\\|+=*%#@()\[\]{}<>]+/g, ' ');
     return out.replace(/\s+/g, ' ').trim();
@@ -11217,7 +11276,7 @@ module.exports.activate = function (coda) {
 
   /** 不剥括号的原名：给「歌手对不上」的严格档用 */
   function yxRawTitle(s) {
-    return String(s || '').toLowerCase().replace(/[\s\-_·・.,，。:：;；!！?？'"“”‘’~～^&\/\\|+=*%#@]+/g, '');
+    return relayToSimplified(String(s || '')).toLowerCase().replace(/[\s\-_·・.,，。:：;；!！?？'"“”‘’~～^&\/\\|+=*%#@]+/g, '');
   }
 
   function yxSameTitle(a, b) {
@@ -11459,6 +11518,8 @@ module.exports.activate = function (coda) {
             quality: isFlac ? 'lossless' : 'exhigh',
             format: isFlac ? 'flac' : 'mp3',
             bitrate: isFlac ? 900000 : 320000,
+            // 4.9.9：与网易云直连同理，艺人不匹配即替代录音，交给 yxWrap 标「替代版」。
+            lenient: !yxArtistHit(cand.artists || [], want.artists || []),
           };
         }
         why.push((YX_LABEL[ch] || ch) + ' ' + ((res && res.error) || 'noResource'));
@@ -11487,7 +11548,7 @@ module.exports.activate = function (coda) {
       cand: {
         provider: h.platform, id: h.cand.id, title: h.cand.title,
         artists: h.cand.artists || [], ms: h.cand.ms || 0,
-        lenient: false, coverOnly: false,
+        lenient: !!h.lenient, coverOnly: false,
       },
       stream: { url: h.url, quality: h.quality, format: h.format, bitrate: h.bitrate },
       viaAlt: '映匣·' + (YX_LABEL[h.channel] || h.channel),
@@ -11557,6 +11618,9 @@ module.exports.activate = function (coda) {
             url: got.url, cand: picks[p], channel: 'wy',
             quality: got.br >= 300000 ? 'exhigh' : 'standard',
             format: 'mp3', bitrate: got.br,
+            // 4.9.9：艺人对不上（标题一字不差、时长接近才会走到这），是替代录音，
+            // 标 lenient 让播放条显示「替代版」，不把别人的歌当本尊静默播放。
+            lenient: !yxArtistHit(picks[p].artists || [], want.artists || []),
           };
         }
       }
@@ -11582,7 +11646,7 @@ module.exports.activate = function (coda) {
       cand: {
         provider: 'netease', id: h.cand.id, title: h.cand.title,
         artists: h.cand.artists || [], ms: h.cand.ms || 0,
-        lenient: false, coverOnly: false,
+        lenient: !!h.lenient, coverOnly: false,
       },
       stream: { url: h.url, quality: h.quality, format: h.format, bitrate: h.bitrate },
       viaAlt: '直连',
@@ -12043,6 +12107,7 @@ module.exports.activate = function (coda) {
       logOnce('notitle:' + id, 'relay: 宿主给的这条没有歌名，认不了（id ' + (id || '空') + '）', 60 * 1000);
       return null;
     }
+    var relayToken = relayEnter();   // 4.9.8：注册活跃 resolve，并发 >2 时本 resolve 可能被标记陈旧
     relayDiskLoad();     // 4.6.6：先把上次落盘的地址捞回来，命中就不必再搜
     trimSmallCaches();   // 4.9.4：顺手把几个没有上限的小缓存收一收（30 秒最多一次）
     relayMissBy = {};
@@ -12099,6 +12164,7 @@ module.exports.activate = function (coda) {
       if (hi && hiWins && Date.now() - hi.at < RELAY_OK_MS && hi.value && (!hi.value.cover || relayCoverOn())) {
         if (await relayCachedAlive(hi)) {
           coda.log.info('relay: 命中缓存（同曲 24bit 复用' + (cached && cached.value ? '，优先于手里那条低档' : '') + '）', title);
+          relayLeave(relayToken);
           return hi.value;
         }
         coda.log.warn('relay: 同曲 24bit 地址已失效（' + relayDeadNote() + '），换通道重取', title);
@@ -12111,6 +12177,7 @@ module.exports.activate = function (coda) {
       if (cached.value && (!cached.value.cover || relayCoverOn())) {
         if (await relayCachedAlive(cached)) {
           coda.log.info('relay: 命中缓存', title);
+          relayLeave(relayToken);
           return cached.value;
         }
         // 3.4.4：缓存里的地址是一具死尸（酷我/QQ 的签名会自己烂掉），
@@ -12131,6 +12198,7 @@ module.exports.activate = function (coda) {
           coda.log.warn('relay: 上次没找到，直接按缓存回绝（' + Math.max(0, Math.round((cachedTtl - (Date.now() - cached.at)) / 1000)) +
             ' 秒后再试）· ' + title + (cached.soft ? ' · 当时是通道没给地址' : ' · 当时各源都没这条'));
         } catch (eCm) { }
+        relayLeave(relayToken);
         return null;
       }
       // 缓存里是翻唱、开关已经关了 → 当没命中，重新按当前开关算
@@ -12141,6 +12209,7 @@ module.exports.activate = function (coda) {
       // 4.8.0：认不了就回 null 以前也是静默的。歌名在、但艺人/时长组合被判成「认不了」时，
       // 真机日志里同样是「0.0 秒失败、零日志」。
       logOnce('nowant:' + id, 'relay: 这条的歌名/艺人凑不出可用的认歌条件《' + title + '》', 60 * 1000);
+      relayLeave(relayToken);
       return null;
     }
     var tRank = Date.now();
@@ -12164,12 +12233,15 @@ module.exports.activate = function (coda) {
     // 一风控，酷我/咪咕/汽水的候选一次都没上过赛道，然后整首报「取流超预算」。
     // 现在每家最多占 2 个名额，铺不满再从被挡下的按分数补。
     var picked = relayPickStreamCands(ranked);
-    var originals = picked.originals, covers = picked.covers;
+    // 4.9.9：完整候选单独留一份。降档只把主竞速用的 originals 砍到 2 条，
+    // 若这 2 条全挂，末尾还能回头补试被砍掉的候选，不至于因降档彻底取不到流。
+    var fullOriginals = picked.originals, covers = picked.covers;
+    var originals = fullOriginals;
     // 4.6.8：10 秒内已经在取第 3 首了，说明用户在连着切。这个节奏下把 4 条候选全问一遍
     // 只会把通道打到限速，反而连着几首都放不出来；留 2 条最强的，命中率差不多、请求少一半。
-    var rushNow = relayRushNow();
+    var rushNow = relayRushNow() || relayToken.stale;
     if (rushNow) {
-      originals = originals.slice(0, 2);
+      originals = fullOriginals.slice(0, 2);
       coda.log.info('relay: 连着几首都不顺（切歌太快或取流超时），这一轮只试 2 条候选《' + title + '》');
     }
     var value = null;
@@ -12289,6 +12361,16 @@ module.exports.activate = function (coda) {
         var wyLate = await wyP;
         if (wyLate) { hits = wyLate; coda.log.info('取流: 《' + title + '》最后由网易云直连给出地址'); }
       } catch (eWyF) { }
+    }
+    // 4.9.9：降档（rushNow/stale）把主竞速砍到 2 条，这 2 条连同常规兜底全挂时，
+    // 出声优先——回头补试被砍掉的候选（仍走信号量，给一个有限 deadline 不无限等）。
+    // 正常情况下 2 条就能命中，不会走到这，降档省请求的收益不变。
+    if (!hits && fullOriginals.length > originals.length) {
+      var lateRest = fullOriginals.slice(originals.length);
+      try {
+        coda.log.info('取流: 降档 2 条全挂，补试剩余 ' + lateRest.length + ' 条候选《' + title + '》');
+        hits = await relayAltPass(lateRest, Date.now() + 2600, quality, quickServe);
+      } catch (eLate) { hits = null; }
     }
     var streamMs = Date.now() - tStream;
     if (hits && hits.stream && hits.stream.url) {
@@ -12456,6 +12538,7 @@ module.exports.activate = function (coda) {
           (relayLastClose ? ('；标题沾边被拒：' + relayLastClose) : ''));
       logOnce('miss:' + (id || title), missLine + ' · 用时 ' + tookMs + 'ms《' + title + '》', 90 * 1000);
     }
+    relayLeave(relayToken);
     return value;
   }
 
@@ -12997,7 +13080,7 @@ module.exports.activate = function (coda) {
     if (lrcRedMiss[isrc] && Date.now() - lrcRedMiss[isrc] < LRCRED_MISS_MS) return '';
     var r = await relayFetch(LRCRED_BASE + '/s/' + encodeURIComponent(isrc) + '.ttml', {
       timeout: Math.min(2200, left),
-      headers: { 'Accept': 'application/xml,text/xml,*/*', 'User-Agent': 'CodaAM/4.9.7' },
+      headers: { 'Accept': 'application/xml,text/xml,*/*', 'User-Agent': 'CodaAM/4.9.9' },
     });
     if (r.status === 200 && r.text && r.text.indexOf('<tt') >= 0) return r.text;
     if (r.status === 404) lrcRedMiss[isrc] = Date.now();
@@ -13016,7 +13099,7 @@ module.exports.activate = function (coda) {
       if (wantMs) q.push('duration=' + Math.round(wantMs / 1000));
       var m = await relayFetch(LRCRED_BASE + '/match.json?' + q.join('&'), {
         timeout: Math.min(2000, deadline - Date.now()),
-        headers: { 'User-Agent': 'CodaAM/4.9.7' },
+        headers: { 'User-Agent': 'CodaAM/4.9.9' },
       });
       var hits = (m && m.json && m.json.hits) || [];
       // 只追前 5 个候选，且每跳都受同一 deadline 约束，绝不拖穿整首歌词预算
@@ -13042,7 +13125,7 @@ module.exports.activate = function (coda) {
     if (!qp) return null;
     var r = await relayFetch(AMLL_API_BASE + '/v1/lyrics/get?' + qp, {
       timeout: Math.min(2200, left),
-      headers: { 'Accept': 'application/json', 'User-Agent': 'CodaAM/4.9.7' },
+      headers: { 'Accept': 'application/json', 'User-Agent': 'CodaAM/4.9.9' },
     });
     var ly = r && r.json && r.json.data && r.json.data.lyrics;
     if (r.status === 200 && ly) {
