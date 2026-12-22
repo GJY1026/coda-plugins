@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.0.2';
+var PLUGIN_VERSION = '5.0.6';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2026,15 +2026,19 @@ module.exports.activate = function (coda) {
       // 1.7.0：评分表和「喜爱歌曲」互不依赖，并行发；以前串着等，一次标星要多花 0.6 秒
       // 3.1.0：这个账号的评分读入口同样是被关掉的（写不让写，读也常回同样的 400），
       // 已经判定为关就只问「喜爱歌曲」，一页标星少一整跳。
+      // 5.0.3：调用方没给「喜爱歌曲」时自己取，但只等 450ms——标星状态晚一步不算错，
+      // 让整页为它等症状不对。
       if (ratingsClosed()) {
-        fav = await favoriteIds().catch(function () { return null; });
+        fav = await raceMs(favoriteIds().catch(function () { return null; }), 450, null);
       } else {
-        var both = await Promise.all([
+        var both = await raceMs(Promise.all([
           ratingsFor(songs).catch(function () { return {}; }),
           favoriteIds().catch(function () { return null; }),
-        ]);
-        map = both[0] || {};
-        fav = both[1] || null;
+        ]), 450, null);
+        if (both) {
+          map = both[0] || {};
+          fav = both[1] || null;
+        }
       }
     }   // 1.5.7：调用方已经取到「喜爱歌曲」时直接用，省掉一次 1.0 秒的评分表往返
     var pend = pendingMap();
@@ -3232,17 +3236,21 @@ module.exports.activate = function (coda) {
   // the artwork's own cropStyle, e.g. sr) and {f} extension. Substituting the
   // wrong crop (bb) makes mzstatic return a thin 150px banner instead of a
   // square; the SC recipe segment must be preserved, not stripped.
-  function resolveArtwork(aw) {
+  function resolveArtwork(aw, px) {
     if (!aw) return undefined;
     var dict = aw.dictionary || aw;
     var url = dict && dict.url;
     if (!url) return undefined;
     var u = url.split('?')[0];
     var crop = aw.cropStyle || 'bb';
+    // 5.0.3：尺寸按用途给。宿主给 mzstatic 的图只会在后面拼 ?param=N，Apple 不认这个参数，
+    // 所以这里写多少就真下载多少。以前一律 600x600——一个 100 首的歌单光封面就是 9.7MB，
+    // 蜂窝网上「进歌单非常非常慢」一大半是这批图。
+    var sz = String(px || 600) + 'x' + String(px || 600);
     if (/SC\.[A-Za-z0-9_]+/.test(u)) {
-      u = u.replace(/\{w\}x\{h\}/, '600x600').replace(/\{f\}/g, 'jpg');
+      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{f\}/g, 'jpg');
     } else {
-      u = u.replace(/\{w\}x\{h\}/, '600x600').replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
+      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
     }
     return u;
   }
@@ -3275,6 +3283,31 @@ module.exports.activate = function (coda) {
   // 歌手只问一次。
   var artistIdByName = {};
   var artMissLogged = {};
+  // 5.0.3：艺人名认不出来不再一条一行刷屏。同一轮里的未命中攒 1.5 秒合成一行汇报
+  // （真机一个推荐页能连着 14 条，日志直接被它刷满）。
+  var artMissQ = [];
+  var artMissTimer = 0;
+  function artMissNote(name, sf) {
+    try {
+      artMissLogged[name] = 1;
+      if (artMissQ.length < 60) artMissQ.push(String(name));
+      if (artMissTimer) return;
+      artMissTimer = setTimeout(function () {
+        artMissTimer = 0;
+        var q = artMissQ; artMissQ = [];
+        if (!q.length) return;
+        var head = q.slice(0, 4).join('、');
+        try { lgWarn('AM 艺人：' + q.length + ' 个名字在目录里没找到（当前 ' + sf + '）：' + head + (q.length > 4 ? ' 等' : '')); } catch (e) { }
+      }, 1500);
+    } catch (e) { }
+  }
+  // 拉丁店面（us/gb 这些）的目录里中国歌手用的是拉丁写法，拿汉字名去搜必然空手，
+  // 白白多发一次请求还拖慢页面——直接判未命中。
+  var CJK_SF = { cn: 1, hk: 1, tw: 1, mo: 1, sg: 1 };
+  function hanNameOnLatinSf(name, sf) {
+    if (!sf || CJK_SF[String(sf).toLowerCase()]) return false;
+    return /[\u3400-\u9fff]/.test(String(name || ''));
+  }
   // 1.6.1：名字→艺人 id 落盘 30 天。以前只在内存记，重启后一进歌单就要重新搜一遍，
   // 而这一步是有上限的（见 hydrateArtistIds），限流之下后面的歌手就永远补不上、
   // 点了没反应——「有些艺人不能跳转」的一大半来源在这里。
@@ -3308,6 +3341,10 @@ module.exports.activate = function (coda) {
     if (artistIdByName[key]) return artistIdByName[key];
     try {
       var sf = await storefront();
+      if (hanNameOnLatinSf(key, sf)) {
+        if (!artMissLogged[key]) artMissNote(key, sf);
+        return '';
+      }
       var json = await api('/v1/catalog/' + sf + '/search', {
         quiet: true,
         query: { term: key, types: 'artists', limit: '8' },
@@ -3333,10 +3370,7 @@ module.exports.activate = function (coda) {
       }
       if (hit) artistIdByName[key] = hit;
       // 3.4.2：查不到不再静默——「点了没反应」时日志里得能看出是名字没认出来
-      else if (!artMissLogged[key]) {
-        artMissLogged[key] = 1;
-        try { lgWarn('AM 艺人：按名字「' + key + '」没在目录里找到（当前 ' + sf + '）'); } catch (eL2) { }
-      }
+      else if (!artMissLogged[key]) artMissNote(key, sf);
       artNameSave();
       return hit;
     } catch (e) {
@@ -3451,6 +3485,9 @@ module.exports.activate = function (coda) {
     return true;
   }
 
+  // 5.0.3：艺人补全的软预算。补全是「锦上添花」，不能让它把整页卡住。
+  var HYDRATE_BUDGET_MS = 420;
+
   async function hydrateArtistIds(songs) {
     var list = songs || [];
     var need = [];
@@ -3466,32 +3503,32 @@ module.exports.activate = function (coda) {
       }
       if (cid) need.push({ song: s, cid: cid });
     }
-    if (need.length) {
-      try { await artistIdsByCid(need, list); } catch (eCid) { /* 补不上不影响下面按名字补 */ }
-    }
-    // 目录没补上的，按歌手名反查；一次最多 8 个名字，避免拖慢列表
-    // 1.6.1：以前一次只补 8 个名字，长歌单里排在后面的歌手永远补不上，点了没反应。
-    // 现在提到 16 个、每批 8 个并发；而且名字→id 有 30 天落盘，补过一次就再也不发请求。
-    var names = [];
-    for (var m = 0; m < list.length; m++) {
-      var s2 = list[m];
-      if (!s2) continue;
-      var has2 = s2.artists && s2.artists.length && s2.artists[0] && catalogArtistId(s2.artists[0].id);
-      if (has2) continue;
-      var nm0 = s2.artists && s2.artists[0] && s2.artists[0].name;
-      if (!nm0) continue;
-      if (names.indexOf(nm0) < 0) names.push(nm0);
-      if (names.length >= 16) break;
-    }
-    if (names.length) {
+    // 5.0.3：整段补全给一个软预算（620ms）。超时先把页面交出去，补全自己在后台跑完，
+    // 结果落进 30 天名字缓存 / artMemo，下次打开就是命中。以前这里是「无限等网络」，
+    // 真机上打开一个 49 首的外区歌单，光补艺人 id 就可能在蜂窝网上再拖 3~5 秒。
+    var fill = (async function () {
+      if (need.length) {
+        try { await artistIdsByCid(need, list); } catch (eCid) { /* 补不上不影响下面按名字补 */ }
+      }
+      var names = [];
+      for (var m = 0; m < list.length; m++) {
+        var s2 = list[m];
+        if (!s2) continue;
+        var has2 = s2.artists && s2.artists.length && s2.artists[0] && catalogArtistId(s2.artists[0].id);
+        if (has2) continue;
+        var nm0 = s2.artists && s2.artists[0] && s2.artists[0].name;
+        if (!nm0) continue;
+        if (names.indexOf(nm0) < 0) names.push(nm0);
+        if (names.length >= 16) break;
+      }
       for (var n = 0; n < names.length; n += 8) {
         var group = names.slice(n, n + 8);
         var found = await Promise.all(group.map(function (nm) { return resolveArtistIdByName(nm); }));
         for (var g = 0; g < group.length; g++) {
           var aid = found[g];
           if (!aid) continue;
-          for (var p = 0; p < list.length; p++) {
-            var s3 = list[p];
+          for (var p2 = 0; p2 < list.length; p2++) {
+            var s3 = list[p2];
             if (!s3 || !s3.artists || !s3.artists.length) continue;
             if (s3.artists[0] && catalogArtistId(s3.artists[0].id)) continue;
             if (s3.artists[0] && s3.artists[0].name === group[g]) {
@@ -3500,19 +3537,21 @@ module.exports.activate = function (coda) {
           }
         }
       }
-    }
-    // 3.4.2：首屏只等 16 个名字，剩下的（长歌单里排在后面的歌手、上一轮被限流打断的）
-    // 放到后台慢慢认。认到就先落进 30 天的名字缓存，再让宿主重取一次列表——
-    // 表现上就是「刚点没反应，过几秒再点能跳了」，而不是永远点不动。
-    var left = [];
-    for (var q0 = 0; q0 < list.length; q0++) {
-      var s4 = list[q0];
-      if (!s4 || !s4.artists || !s4.artists.length) continue;
-      if (s4.artists[0] && catalogArtistId(s4.artists[0].id)) continue;
-      var nm4 = s4.artists[0] && s4.artists[0].name;
-      if (nm4 && left.indexOf(nm4) < 0) left.push(nm4);
-    }
-    if (left.length) { try { artistBackfill(left); } catch (eBf) { } }
+    })();
+    await raceMs(fill, HYDRATE_BUDGET_MS, null);
+    // 3.4.2 / 5.0.3：不管有没有超时，剩下的名字都在后台慢慢认——认到就落进 30 天缓存，
+    // 再让宿主重取一次列表。表现上是「刚点没反应，过几秒再点能跳了」，不再让整页干等。
+    fill.then(function () {
+      var left = [];
+      for (var q0 = 0; q0 < list.length; q0++) {
+        var s4 = list[q0];
+        if (!s4 || !s4.artists || !s4.artists.length) continue;
+        if (s4.artists[0] && catalogArtistId(s4.artists[0].id)) continue;
+        var nm4 = s4.artists[0] && s4.artists[0].name;
+        if (nm4 && left.indexOf(nm4) < 0) left.push(nm4);
+      }
+      if (left.length) { try { artistBackfill(left); } catch (eBf) { } }
+    }, function () { });
     return list;
   }
 
@@ -3657,8 +3696,9 @@ module.exports.activate = function (coda) {
   async function isrcCatResolveBatch(list, sf) {
     sf = String(sf || '');
     if (!sf) return 0;
+    // 5.0.4：filter[isrc] 上限 25（第 26 个起 400），以前这里攒 40 个，超了整批作废
     var miss = [], seen = {};
-    for (var i = 0; i < (list || []).length && miss.length < 40; i++) {
+    for (var i = 0; i < (list || []).length && miss.length < 25; i++) {
       var v = realIsrc(list[i]);
       if (!v || seen[v] || isrcCatFor(v, sf)) continue;
       seen[v] = 1;
@@ -3721,6 +3761,26 @@ module.exports.activate = function (coda) {
     var v = e && e[sf];
     return (v && /^\d+$/.test(String(v))) ? String(v) : '';
   }
+  /** 5.0.4：反着查——「这个区服的这个目录 id 对应哪条 isrc」。
+   *  宿主的播放条目不一定带 isrc（真机日志里《Yes! Tokyo》就是只有 id），
+   *  而跨区换名只有 isrc 走得通（外区独有曲目的 id 换区全 404）。 */
+  var isrcRev = null, isrcRevAt = 0;
+  function isrcByCatId(sf, id) {
+    sf = String(sf || '');
+    id = String(id || '');
+    if (!sf || !/^\d+$/.test(id)) return '';
+    if (!isrcRev || Date.now() - isrcRevAt > 10 * 60 * 1000) {
+      var m = isrcCatMap();
+      isrcRev = {};
+      for (var k in m) {
+        var e = m[k];
+        if (!e || !e[sf]) continue;
+        isrcRev[String(e[sf])] = k;
+      }
+      isrcRevAt = Date.now();
+    }
+    return isrcRev[id] || '';
+  }
 
   // ---- 2.4.11/2.4.12：外区把曲名/艺名显示成国区/港区的写法 -----------------
   // 宿主放一首 AM 歌时，会把歌名和艺名拿去找网易/QQ/酷狗/酷我/咪咕/汽水那一圈
@@ -3746,6 +3806,14 @@ module.exports.activate = function (coda) {
     try {
       var saved = JSON.parse(coda.storage.get(ZH_KEY, 'null'));
       if (saved && saved.m && Date.now() - (saved.at || 0) < ZH_TTL_MS) zhName = saved.m;
+      // 5.0.4 迁移：m:1 是旧版「40 条一发、被 400 整批顶掉」时写下的假负缓存（很多歌国区其实有名字），
+      // 一律丢掉，让它们重新问一次；新版负缓存写 m:2。
+      var dropped = 0, ks0 = Object.keys(zhName || {});
+      for (var z = 0; z < ks0.length; z++) {
+        var v0 = zhName[ks0[z]];
+        if (v0 && !v0.n && v0.m === 1) { delete zhName[ks0[z]]; dropped++; }
+      }
+      if (dropped) { try { lgWarn('AM 国区名：清掉 ' + dropped + ' 条旧版假负缓存，重新认一次'); } catch (eD) { } }
     } catch (e) { zhName = {}; }
     return zhName;
   }
@@ -3874,7 +3942,9 @@ module.exports.activate = function (coda) {
       album: relAlbum(item),
       durationMs: a.durationInMillis || undefined,
       isrc: sIsrc,
-      coverUrl: resolveArtwork(a.artwork),
+      // 列表行/封面流：400 比 600 少一半流量（97KB→48KB 一张），100 行 9.7MB→4.8MB；
+      // 播放页大图走的是专辑封面（album.picUrl），仍是 600，不受影响。
+      coverUrl: resolveArtwork(a.artwork, 400),
       data: data,
     }, songId, sIsrc);
   }
@@ -4440,6 +4510,215 @@ module.exports.activate = function (coda) {
    *  做法：按 isrc 在国区目录认一遍（一次最多 40 个，1~2 个请求），认到的把
    *  国区/港区那条的歌名、艺人名写回行里；国区没有这条录音的再问港区。
    *  内容区本来就是国区/港区时整段跳过（名字已经是中文）。 */
+  /** 5.0.4：把「已经学到的国区名字」套到这批行上（同步、零请求）。
+   *  歌单详情、榜单、资料库三处共用；只有真正发请求的部分才放在 libTracksLock 里。 */
+  function zhApplyRowNames(rows) {
+    if (!rows || !rows.length) return 0;
+    var sf0 = sfNowSync();
+    if (!sf0 || sf0 === CN_SF) return 0;
+    zhStore();
+    var hit0 = 0;
+    for (var ri = 0; ri < rows.length; ri++) {
+      var row0 = rows[ri] || {};
+      var at0 = row0.attributes || row0;
+      var is0 = realIsrc(at0.isrc || row0.isrc || '');
+      var k0 = zhKeyFor(is0, row0.id);
+      var e0 = k0 ? zhName[k0] : null;
+      if (!e0 || !e0.n) continue;
+      if (at0.name !== e0.n) { at0.name = e0.n; hit0++; }
+      if (e0.a) {
+        at0.artistName = e0.a;
+        var relA0 = row0.relationships && row0.relationships.artists && row0.relationships.artists.data;
+        if (relA0 && relA0.length) {
+          for (var ra0 = 0; ra0 < relA0.length; ra0++) {
+            if (relA0[ra0] && relA0[ra0].attributes) relA0[ra0].attributes.name = e0.a;
+          }
+        }
+        row0.artists = [{ id: ((row0.artists && row0.artists[0] && row0.artists[0].id) ||
+          (relA0 && relA0[0] && relA0[0].id) || ''), name: e0.a }];
+      }
+      if (e0.l) {
+        at0.albumName = e0.l;
+        var relAl0 = row0.relationships && row0.relationships.albums && row0.relationships.albums.data;
+        if (relAl0 && relAl0[0] && relAl0[0].attributes) relAl0[0].attributes.name = e0.l;
+      }
+    }
+    return hit0;
+  }
+  /** 5.0.4：一批 isrc 里还没学到国区名字的，后台按 isrc 去国区批量问一遍。
+   *  这是「外区歌单曲名对不上中文音源」的正解：外区一条录音的 isrc 是同一个，
+   *  国区目录按 filter[isrc] 一次能换回 40 条（实测 us《The Day It Rained》→
+   *  国区《那天下雨了》，Jay Chou → 周杰伦）。学到的名字既当显示名，也当宿主
+   *  拿去跨源匹配的查询词。一批 40 个、一次最多 120 个、一分钟只跑一轮。 */
+  var zhFillAt = 0, zhFillBusy = false;
+  /** 5.0.4：按 isrc 在一个区服批量取名字（一次 ≤40 条）。返回 { ok, learned }：
+   *  ok 表示这一批真的问到了（网络/限流失败一律 false，不写负缓存）。 */
+  async function zhBatchNames(sf, isrcs, dry) {
+    var out = { ok: false, learned: 0, asked: {}, names: {} };
+    if (!sf || !isrcs || !isrcs.length) return out;
+    // 5.0.4 实测两条硬约束：
+    //   ① filter[isrc] 一次最多 25 条，第 26 条起 Apple 直接 400（以前攒 40 条 → 整批作废）；
+    //   ② 单发 25 条要 0.2~1.1 秒（抖动大），但 4 发并发打完 100 首只要 ~230ms。
+    // 所以按 25 切块、4 路并发。
+    var uniq = [], seen = {};
+    for (var i = 0; i < isrcs.length; i++) {
+      var is0 = realIsrc(isrcs[i]);
+      if (!is0 || seen[is0]) continue;
+      seen[is0] = 1; uniq.push(is0);
+    }
+    var chunks = [];
+    for (var o = 0; o < uniq.length; o += 25) chunks.push(uniq.slice(o, o + 25));
+    var okAll = true, learned = 0, asked = {}, idx = 0;
+    var runOne = async function () {
+      while (idx < chunks.length) {
+        var my = chunks[idx++];
+        try {
+          var j = await api('/v1/catalog/' + sf + '/songs', {
+            quiet: true, timeout: 4000,
+            query: { 'filter[isrc]': my.join(','), limit: '50' },
+          });
+          var rr = dataList(j);
+          for (var m = 0; m < my.length; m++) asked[my[m]] = 1;
+          for (var x = 0; x < rr.length; x++) {
+            var a = rr[x].attributes || {};
+            var is = realIsrc(a.isrc);
+            if (!is || uniq.indexOf(is) < 0) continue;
+            if (!zhHasHan(a.name)) continue;   // 外区名也是外文就别覆盖
+            if (dry) out.names[is] = { id: String(rr[x].id || ''), n: a.name, a: a.artistName, l: a.albumName };
+            else zhLearn(is, String(rr[x].id || ''), a.name, a.artistName, a.albumName);
+            learned++;
+          }
+        } catch (e) { okAll = false; }
+      }
+    };
+    var wings = [], nw = Math.min(4, chunks.length);
+    for (var w = 0; w < nw; w++) wings.push(runOne());
+    try { await Promise.all(wings); } catch (e2) { }
+    out.ok = okAll; out.learned = learned; out.asked = asked;
+    return out;
+  }
+  /** 5.0.4：国区没有这条录音（或国区给的名字还是外文）时，用港区兜底。
+   *  港区曲库对华人歌手最全，给的是繁体中文名——比外区的英文/罗马字强得多，
+   *  搜索时还会再转简体。 */
+  function zhStillMiss(isrcs) {
+    var left = [];
+    zhStore();
+    for (var i = 0; i < (isrcs || []).length; i++) {
+      var is = realIsrc(isrcs[i]);
+      if (!is) continue;
+      var k = zhKeyFor(is, '');
+      var e = k ? zhName[k] : null;
+      if (e && e.n) continue;
+      if (e && e.m === 1) continue;   // 旧版假负缓存，视为没问过
+      left.push(is);
+    }
+    return left;
+  }
+  /** 5.0.4：页面返回前当场补名（带预算）。只为「马上要显示的这批行」发请求：
+   *  最多 40 条，国区一发、港区兜底一发；学到的名字立刻能套到行上。
+   *  和 zhFillBackfill 的分工是「首屏要不要等」——这里等，那边不等。 */
+  async function zhFillNow(list, budget) {
+    var sf0 = sfNowSync();
+    if (!sf0 || sf0 === CN_SF) return 0;
+    if (!list || !list.length) return 0;
+    var work = (async function () {
+      var got = 0, t0 = Date.now();
+      var miss = zhStillMiss(list).slice(0, 100);
+      if (!miss.length) return 0;
+      // 5.0.6 提速：港区查询和国区查询【同时发】，只等慢的那一个，
+      // 不再「国区整轮跑完 → 才排队问港区」。落名顺序仍然是国区优先：
+      // 国区有汉字名就直接用，港区那批只在国区没名字的 isrc 上落盘（dry 先不写）。
+      // 用户定的显示顺序：国区 → 港区 → 这个歌单所属的原本区服（原名）。
+      var pHk = zhBatchNames('hk', miss, true).catch(function () { return { learned: 0, names: {}, asked: {} }; });
+      var a = await zhBatchNames(LIB_SF, miss);
+      got += a.learned;
+      var left = zhStillMiss(miss);
+      if (left.length && (budget || 500) - (Date.now() - t0) > 90) {
+        var b = await pHk, bn = b.names || {};
+        for (var q = 0; q < left.length; q++) {
+          var isH = left[q], hitH = bn[isH];
+          if (!hitH || !hitH.n) continue;
+          zhLearn(isH, hitH.id, hitH.n, hitH.a, hitH.l);
+          got++;
+        }
+      }
+      if (got) { try { zhSave(); } catch (e) { } }
+      return got;
+    })();
+    try { await raceMs(work, budget || 500, null); } catch (e0) { }
+    try { zhApplyRowNames(list); } catch (e1) { }
+    return 1;
+  }
+
+  function zhFillBackfill(list) {
+    if (!list || !list.length) return;
+    var now0 = Date.now();
+    if (zhFillBusy || now0 - zhFillAt < 60 * 1000) return;
+    zhFillAt = now0;
+    zhFillBusy = true;
+    var queue = list.slice(0, 120);
+    (async function () {
+      var miss = [], seenB = {};
+      zhStore();
+      for (var i = 0; i < queue.length; i++) {
+        var is = realIsrc(queue[i]);
+        if (!is || seenB[is]) continue;
+        seenB[is] = 1;
+        var kb = zhKeyFor(is, '');
+        var eb = kb ? zhName[kb] : null;
+        if (eb && (eb.n || eb.m)) continue;      // 学到了，或者已经问过「国区没有」
+        miss.push(is);
+      }
+      var got = 0, allOk = true;
+      for (var o = 0; o < miss.length; o += 25) {
+        var one = await zhBatchNames(LIB_SF, miss.slice(o, o + 25));
+        got += one.learned;
+        if (!one.ok) allOk = false;
+        if (o + 25 < miss.length) await new Promise(function (r) { setTimeout(r, 120); });
+      }
+      // 5.0.4：国区给不出的（国区没上、或国区名字也是外文）用港区兜底
+      var leftHk = zhStillMiss(miss);
+      var hkOk = true;
+      for (var o2 = 0; o2 < leftHk.length; o2 += 25) {
+        var two = await zhBatchNames('hk', leftHk.slice(o2, o2 + 25));
+        got += two.learned;
+        if (!two.ok) hkOk = false;
+        if (o2 + 25 < leftHk.length) await new Promise(function (r) { setTimeout(r, 120); });
+      }
+      // 两个区都真的问过、还是没名字，才记「这歌就是没有中文名」，下次不再问
+      if (allOk && hkOk) {
+        var still = zhStillMiss(miss);
+        for (var c = 0; c < still.length; c++) {
+          var kc = zhKeyFor(still[c], '');
+          if (kc && !zhName[kc]) zhName[kc] = { n: '', m: 2 };
+        }
+      }
+      try { zhSave(); } catch (eS) { }
+      zhFillBusy = false;
+      if (got && pluginHandle && pluginHandle.changed) {
+        try { lgWarn('AM 国区名：后台补齐 ' + got + ' 首的外区标题'); } catch (eL) { }
+        try { pluginHandle.changed(); } catch (eCh) { }
+      }
+    })();
+  }
+  /** 这批行里所有还没学到国区名的 isrc（给 zhFillBackfill 排队用） */
+  function zhMissIsrcs(rows) {
+    var out = [], seenM = {};
+    zhStore();
+    for (var i = 0; i < (rows || []).length; i++) {
+      var one = rows[i] || {};
+      var at = one.attributes || one;
+      var is = realIsrc(at.isrc || one.isrc || '');
+      if (!is || seenM[is]) continue;
+      seenM[is] = 1;
+      var k = zhKeyFor(is, '');
+      var e = k ? zhName[k] : null;
+      if (e && (e.n || e.m)) continue;
+      out.push(is);
+    }
+    return out;
+  }
+
   async function libTracksLock(rows) {
     if (!rows || !rows.length) return rows;
     var sfNow = sfNowSync();
@@ -4454,36 +4733,15 @@ module.exports.activate = function (coda) {
       list.push(is);
     }
     if (list.length) {
-      try { await libNameResolve(list); } catch (e) { }
+      // 5.0.3：锁国区名字要按 isrc 去国区查（冷启动可能好几跳）。给 500ms 软预算，
+      // 超时就先按现有名字把页面交出去，认到的名字会落进 zhName 缓存，下次打开直接命中。
+      // 5.0.6：并发批量实测 100 首国区命名 ~230ms，620ms 的软预算等于白等；收到 420 仍留一倍抖动余量。
+      try { await raceMs(libNameResolve(list), 420, null); } catch (e) { }
     }
-    zhStore();
-    var hit = 0;
-    for (var r = 0; r < rows.length; r++) {
-      var row = rows[r] || {};
-      var a = row.attributes || row;
-      var is2 = realIsrc(a.isrc || row.isrc || '');
-      var k = zhKeyFor(is2, row.id);
-      var e = k ? zhName[k] : null;
-      if (!e || !e.n) continue;
-      if (a.name !== e.n) { a.name = e.n; hit++; }
-      if (e.a) {
-        a.artistName = e.a;
-        // 关系里的艺人（include=artists 带回来的那套）也要改名，否则 song() 会优先用英文
-        var relA = row.relationships && row.relationships.artists && row.relationships.artists.data;
-        if (relA && relA.length) {
-          for (var ra = 0; ra < relA.length; ra++) {
-            if (relA[ra] && relA[ra].attributes) relA[ra].attributes.name = e.a;
-          }
-        }
-        row.artists = [{ id: ((row.artists && row.artists[0] && row.artists[0].id) ||
-          (relA && relA[0] && relA[0].id) || ''), name: e.a }];
-      }
-      if (e.l) {
-        a.albumName = e.l;
-        var relAl = row.relationships && row.relationships.albums && row.relationships.albums.data;
-        if (relAl && relAl[0] && relAl[0].attributes) relAl[0].attributes.name = e.l;
-      }
-    }
+    var hit = zhApplyRowNames(rows);
+    // 5.0.4：预算内没认完的（100 首的外区歌单基本都会超），后台按 isrc 批量补；
+    // 补完让宿主重取一次，从此这张歌单显示国区写法、拿去跨源匹配的也是国区写法。
+    try { zhFillBackfill(zhMissIsrcs(rows)); } catch (eZf) { }
     if (hit) {
       try { lgWarn('AM 资料库：曲目锁国区 ' + hit + '/' + rows.length + ' 首改成国区写法'); } catch (eL) { }
     }
@@ -4507,7 +4765,7 @@ module.exports.activate = function (coda) {
         if (!seenId[cid]) { seenId[cid] = 1; ids.push(cid); idOwner[cid] = is; }
       } else byIsrc.push(is);
     }
-    var learned = 0;
+    var learned = 0, askedId = {};
     // A. 国区 id 已知 → 按 ids 批量要名字
     for (var o = 0; o < ids.length; o += 40) {
       var chunk = ids.slice(o, o + 40);
@@ -4525,6 +4783,7 @@ module.exports.activate = function (coda) {
           var own = idOwner[cat];
           if (!own) continue;
           zhLearn(own, cat, a.name, a.artistName, a.albumName);
+          askedId[own] = 1;
           learned++;
           var relAx = rr[x].relationships && rr[x].relationships.artists && rr[x].relationships.artists.data;
           if (relAx && relAx.length) {
@@ -4535,18 +4794,42 @@ module.exports.activate = function (coda) {
         }
       } catch (e) { }
     }
-    // B. 国区 id 还不知道的 → 按 isrc 认（认的同时记名）
+    // B. 国区 id 还不知道的 → 按 isrc 批量要国区名字（一发拿名字 + 国区 id，比先认 id 再取名少一跳）
+    var asked = askedId;
     if (byIsrc.length) {
-      try { await isrcCatResolveBatch(byIsrc, LIB_SF); } catch (e2) { }
+      // 5.0.6：国区/港区两批同时发（港区 dry 先不写），国区回来后再把港区补给它缺的那些。
+      var pHk2 = zhBatchNames('hk', byIsrc, true).catch(function () { return { learned: 0, names: {}, asked: {} }; });
+      try {
+        var zb = await zhBatchNames(LIB_SF, byIsrc);
+        learned += zb.learned;
+        var a1 = zb.asked || {};
+        for (var k1 in a1) if (a1[k1]) asked[k1] = 1;
+      } catch (e2) { }
+      var leftB = zhStillMiss(byIsrc);
+      if (leftB.length) {
+        try {
+          var zb2 = await pHk2, bn2 = zb2.names || {};
+          var a2 = zb2.asked || {};
+          for (var kk in a2) if (a2[kk]) asked[kk] = 1;
+          for (var qb = 0; qb < leftB.length; qb++) {
+            var isB = leftB[qb], hitB = bn2[isB];
+            if (!hitB || !hitB.n) continue;
+            zhLearn(isB, hitB.id, hitB.n, hitB.a, hitB.l);
+            learned++;
+          }
+        } catch (e2b) { }
+      }
     }
-    // 国区真没有这条（或国区名字本来就是英文）→ 记个负缓存，下次不再问
+    // 只给「这一趟真的问过、且国区/港区都没有汉字名」的写负缓存。
+    // 5.0.4 的坑：以前不管成败一律写 m:1，一发超时就把整张歌单永久标成「国区没有」。
     zhStore();
     for (var n = 0; n < (list || []).length; n++) {
       var is3 = realIsrc(list[n]);
       if (!is3) continue;
       var k3 = zhKeyFor(is3, '');
       if (k3 && zhName[k3]) continue;
-      zhName[k3] = { n: '', m: 1 };
+      if (!asked[is3]) continue;
+      zhName[k3] = { n: '', m: 2 };
       learned++;
     }
     if (learned) { try { zhSave(); } catch (e3) { } }
@@ -4560,7 +4843,9 @@ module.exports.activate = function (coda) {
       if (!t || zhHasHan(t)) return out;
       var id = String(out.id || '');
       if (!id) return out;
-      var nm = await plNameFetch(LIB_SF, id, { id: id, title: t, coverUrl: out.coverUrl });
+      // 5.0.3：认标题要按封面去国区搜一次，给它 450ms 软预算——认不出来就先用原标题，
+      // 认到的名字会进 plName 缓存，下次打开直接命中。
+      var nm = await raceMs(plNameFetch(LIB_SF, id, { id: id, title: t, coverUrl: out.coverUrl }), 450, null);
       if (nm && nm !== t) {
         out.title = nm;
         try { lgWarn('AM 资料库：详情标题锁国区「' + t + '」→「' + nm + '」'); } catch (e) { }
@@ -5897,7 +6182,12 @@ module.exports.activate = function (coda) {
       });
       var rel = detail.data && detail.data[0] && detail.data[0].relationships;
       var tracks = (rel && rel.tracks && rel.tracks.data) || [];
-      return cachePreviewSaved(id, tracks.slice(0, 12).map(function (x) { return { song: song(x) }; }));
+      // 5.0.6：榜单/歌单卡的预览行以前完全没套国区名（探索页第一屏那些卡就是繁体/外区写法）。
+      // 先把已学到的名字同步套上（零请求），没学到的丢后台补，下次进来卡面就是国区写法。
+      try { zhApplyRowNames(tracks); } catch (eZp) { }
+      var mapped = tracks.slice(0, 12).map(function (x) { return { song: song(x) }; });
+      try { zhFillBackfill(zhMissIsrcs(tracks)); } catch (eZb) { }
+      return cachePreviewSaved(id, mapped);
     })();
     previewInflight[id] = p;
     try { return await p; } finally { try { delete previewInflight[id]; } catch (e) { } }
@@ -5917,11 +6207,10 @@ module.exports.activate = function (coda) {
       return true;
     });
     if (!miss.length) return;
-    previewWarmPending = (async function () {
-      for (var i = 0; i < miss.length; i++) {
-        try { await fetchPreviewRows(miss[i], true); } catch (e) { }
-      }
-    })();
+    // 5.0.6：以前 4 张卡串行预热，冷启动进探索页要排在后面等 4 跳；现在一并发出去。
+    previewWarmPending = Promise.all(miss.map(function (pid) {
+      return fetchPreviewRows(pid, true).catch(function () { return null; });
+    }));
     previewWarmPending.then(function () { previewWarmPending = null; },
       function () { previewWarmPending = null; });
   }
@@ -9406,6 +9695,36 @@ module.exports.activate = function (coda) {
   // 录音的中文名/中文艺人也算「同一首歌的凭证」，既当查询词，也当艺人命中依据。
   async function relayCrossMeta(item, budgetMs) {
     var isrc = String((item && (item.isrc || (item.data && item.data.isrc))) || '').trim();
+    var rawIdB = String((item && (item.id || item.catalogId || (item.data && item.data.catalogId))) || '').trim();
+    var dgB = /(\d{6,})/.exec(rawIdB);
+    // 5.0.4：播放时「顺手学过」的国区名就是最准的查询词，有就零请求直接用。
+    // 宿主回传的条目不一定带 isrc，所以两种键都试（zhLearn 两种键都写）。
+    try {
+      zhStore();
+      var zp = zhName[zhKeyFor(isrc, dgB ? dgB[1] : '')];
+      if (zp && zp.n) return { titles: [zp.n], artists: zp.a ? [zp.a] : [] };
+    } catch (eZp) { }
+    // 5.0.4：没有 isrc 但有目录 id 时，先在本区把 isrc 认回来再跨区。
+    // 以前直接拿 id 去别的区查，而「本区独有」的曲目复制品换区一律 404
+    // （实测《Yes! Tokyo》us 200 / cn hk jp kr tw 全 404），等于换名一次都没成功。
+    if (!isrc && dgB) {
+      try {
+        var sfR = sfNowSync() || '';
+        var byRev = sfR ? isrcByCatId(sfR, dgB[1]) : '';
+        if (byRev) isrc = byRev;
+        else if (sfR) {
+          var rj = await api('/v1/catalog/' + sfR + '/songs/' + dgB[1], {
+            quiet: true, timeout: 1500, query: { fields: 'isrc' },
+          });
+          var rRow = dataList(rj)[0];
+          var rIs = realIsrc(rRow && rRow.attributes && rRow.attributes.isrc);
+          if (rIs) {
+            isrc = rIs;
+            try { isrcCatLearn(rIs, sfR, dgB[1]); isrcCatSave(); } catch (eIL) { }
+          }
+        }
+      } catch (eIR) { }
+    }
     // 没有 ISRC 就退回曲目 id：AM 的 catalog id 是全球共用的，同一 id 在各区
     // 拿到的就是「这条录音在那个区叫什么名字」，这正是跨区换名要的东西。
     // id 可能被宿主包成 a.123 / i.123 / t123 之类，取其中的数字段即可。
@@ -9484,6 +9803,74 @@ module.exports.activate = function (coda) {
     // 2.4.10：汉字标题（国区/港区写法）排前面，拉丁/假名/谚文靠后；
     // 简体化后重复的只留一个——各区给「誰稀罕/谁稀罕/Who Cares」时，
     // 第一个就是中文平台最可能命中的那个查询词。
+    // 5.0.4：到这一步还是一句汉字都没有（外区独有的曲目复制品换区全 404、或者这条
+    // 压根没 isrc），就再问一次国区搜索：拿「本地标题 + 本地艺人」去国区目录搜，
+    // 取 isrc 相同（强）或「艺人命中 + 时长差 ≤5 秒」的那条，它的名字就是国区写法。
+    // 中文平台的曲名就是这一套，没有它去搜等于用罗马字/英文瞎猜。
+    var hasHanNow = false;
+    for (var hh = 0; hh < hit.length + rest.length; hh++) {
+      var hTxt = hh < hit.length ? hit[hh] : rest[hh - hit.length];
+      if (relayScriptClass(relayToSimplified(hTxt)) === 'han') { hasHanNow = true; break; }
+    }
+    if (!hasHanNow && String(nowSf || '') !== 'cn') {
+      try {
+        var sTitle = relayStripVersion(String((item && item.title) || '')).replace(/\s+/g, ' ').trim();
+        var sArt = '';
+        var sArs = (item && item.artists) || [];
+        for (var sa0 = 0; sa0 < sArs.length; sa0++) {
+          var sA0 = sArs[sa0];
+          var sNm = (sA0 && sA0.name) || (typeof sA0 === 'string' ? sA0 : '');
+          if (sNm) { sArt = String(sNm); break; }
+        }
+        if (sTitle) {
+          var term0 = (sTitle + (sArt ? ' ' + sArt : '')).trim();
+          // 国区先搜；国区搜不到（没上架 / 名字仍是外文）再用港区兜底，港区给繁体
+          var sRows = [];
+          var srchSfs = ['cn', 'hk'];
+          for (var ss0 = 0; ss0 < srchSfs.length && !sRows.length; ss0++) {
+            try {
+              var sj0 = await api('/v1/catalog/' + srchSfs[ss0] + '/search', {
+                quiet: true, timeout: 1200,
+                query: { term: term0, types: 'songs', limit: '8' },
+              });
+              var rowsTry = (((sj0 || {}).results || {}).songs || {}).data || [];
+              for (var rt0 = 0; rt0 < rowsTry.length; rt0++) {
+                var rAt0 = rowsTry[rt0].attributes || {};
+                var rIs0 = realIsrc(rAt0.isrc);
+                var same0 = !!(isrc && rIs0 && rIs0 === String(isrc).toUpperCase());
+                var ar0 = relayArtistHit(wantArtists, relayArtistKeys([String(rAt0.artistName || '')]));
+                var ms0 = Number((item && (item.durationMs || (item.data && item.data.durationMs))) || 0);
+                var dt1 = (ms0 > 0 && rAt0.durationInMillis) ? Math.abs(ms0 - rAt0.durationInMillis) : 0;
+                var near1 = ms0 > 0 ? dt1 <= 5000 : true;
+                if ((same0 || (ar0 && near1 && !!wantArtists.length)) &&
+                  relayScriptClass(relayToSimplified(rAt0.name)) === 'han') { sRows = rowsTry; break; }
+              }
+            } catch (eSf0) { }
+          }
+          var wantMs0 = Number((item && (item.durationMs || (item.data && item.data.durationMs))) || 0);
+          for (var sr0 = 0; sr0 < sRows.length; sr0++) {
+            var sAt = sRows[sr0].attributes || {};
+            var sIs = realIsrc(sAt.isrc);
+            var sameI = !!(isrc && sIs && sIs === String(isrc).toUpperCase());
+            var arHit0 = relayArtistHit(wantArtists, relayArtistKeys([String(sAt.artistName || '')]));
+            var dt0 = (wantMs0 > 0 && sAt.durationInMillis) ? Math.abs(wantMs0 - sAt.durationInMillis) : 0;
+            var near = wantMs0 > 0 ? dt0 <= 5000 : true;
+            var ok0 = sameI || (arHit0 && near && !!wantArtists.length);
+            if (!ok0) continue;
+            var nm0 = String(sAt.name || '').trim();
+            if (!nm0) continue;
+            if (relayScriptClass(relayToSimplified(nm0)) !== 'han') continue;  // 只收汉字写法
+            if (!seen[nm0]) { seen[nm0] = 1; hit.unshift(nm0); }
+            keepArt(sAt.artistName);
+            try {
+              zhLearn(sIs || isrc, String(sRows[sr0].id || ''), nm0, sAt.artistName, sAt.albumName);
+            } catch (eZc) { }
+            try { lgWarn('AM 国区名：按名搜到「' + nm0 + '」（本地叫「' + sTitle + '」）'); } catch (eZc2) { }
+            break;
+          }
+        }
+      } catch (eCs) { }
+    }
     var want2 = hit.concat(rest);
     var hanList = [], otherList = [], seenSimp = {};
     for (var wi = 0; wi < want2.length; wi++) {
@@ -14311,7 +14698,16 @@ module.exports.activate = function (coda) {
           offset = numOr(offset, 0);
           prewarmLibraryIndexes();
           var rows = (await catalogSearchAll(keyword, limit, offset)).songs;
+          // 5.0.4：外区搜索结果同样是当地写法（美区把《那天下雨了》写成 The Day It
+          // Rained）。能套上已学国区名的先套（零请求），学不到的丢后台批量补。
+          // 5.0.4：搜索结果是最常看到「英文名」的地方（us 搜 Jay Chou 一半是
+          // Blue and White Porcelain 这种），而宿主不会为搜索页重跑一次，所以这里
+          // 当场按 isrc 补一次国区名（最多 40 条、软预算 520ms，命中缓存就是 0 请求），
+          // 补完再把行映射出去。
+          try { await zhFillNow(rows, 420); } catch (eZN) { }
+          try { zhApplyRowNames(rows); } catch (eZS) { }
           var items = rows.map(song);
+          try { zhFillBackfill(zhMissIsrcs(rows)); } catch (eZSB) { }
           // 搜索接口的 songs 不带 relationships（带 include 也不给），专辑和艺人 id 是空的。
           // 用一次 ids 批量补全，跨源匹配（尤其中文平台）能多拿专辑名和真实艺人 id。
           // 4.9.6：先翻艺人记忆（内存 30 分 + 落盘 7 天），命中的直接补、零请求；
@@ -15351,6 +15747,7 @@ module.exports.activate = function (coda) {
           // 资料库歌单去取，注定 404 → 宿主整页「加载失败 / 暂不支持」。这里直接按榜单
           // 现拼一个只读歌单，点开就能看榜、能播。
           if (id.indexOf('chart:') === 0) {
+            var tChart0 = Date.now();
             var partsC = id.split(':');
             var sfC = REGION_CODES[partsC[1]] ? partsC[1] : await storefront();
             var kindC = partsC[2] || 'songs';
@@ -15384,8 +15781,20 @@ module.exports.activate = function (coda) {
             pvC.isSubscribed = false;
             pvC.isOwned = false;
             pvC.data._liked = false;
+            // 5.0.4：榜单（chart:xx:songs）以前完全没走「曲目锁国区」——外区榜单
+            // 里中文歌/日文歌全是当地写法，进页面看到英文名，拿去中文音源也搜不到。
+            // 这里先套上已经学到的国区名（零请求），再把没学到的丢后台按 isrc 批量补。
+            // 5.0.6 提速：先把已学到的国区名同步套上 → 立刻映射歌曲并开始补艺人 id，
+            // 名字的联网补齐和艺人补全并发跑，不再一段等完再等下一段。
+            try { zhApplyRowNames(rowsC); } catch (eZC0) { }
             var songsC = rowsC.slice(0, 100).map(song);
-            try { await Promise.all([markLiked(songsC, null), hydrateArtistIds(songsC)]); } catch (eC) { }
+            var hydC = hydrateArtistIds(songsC).catch(function () { return null; });
+            try { await Promise.all([zhFillNow(rowsC, 360), hydC]); } catch (eZCN) { }
+            try { zhFillBackfill(zhMissIsrcs(rowsC)); } catch (eZB) { }
+            songsC = rowsC.slice(0, 100).map(song);          // 名字以补完后的行为准（100 条 <1ms）
+            try { await hydrateArtistIds(songsC); } catch (eHyC) { }
+            try { await markLiked(songsC, null); } catch (eC) { }
+            try { lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' + (savedC ? '（落盘兜底可用）' : '')); } catch (eCt) { }
             return { playlist: pvC, songs: songsC, isLiked: false, isSubscribed: false, isOwned: false };
           }
           if (id.indexOf('pl.') === 0) {
@@ -15451,16 +15860,27 @@ module.exports.activate = function (coda) {
             } catch (e) { }
             // 3.0.0：曲目名锁国区、歌单名锁国区这两件事互不依赖，以前串成两跳（外区歌单各多等一整轮）。
             // 详情分支里已经锁过一次的曲目不再重复锁。
-            try {
-              await Promise.all([
-                catLocked ? null : libTracksLock(tracksCat),
-                libTitleLock(plOut, itemCat),
-              ]);
-            } catch (eLk) { }
+            // 5.0.6 提速：以前「曲目锁国区 / 歌单名锁国区」等完，才串行去补最爱状态和艺人 id，
+            // 三段预算叠起来最多 1.2 秒干等。现在：
+            //   ① 先把已经学到的国区名同步套上（零请求）→ 直接映射歌曲，页面要的东西立刻齐；
+            //   ② 锁名、锁标题、最爱列表、艺人补全四件事并发；
+            //   ③ 锁完若真学到新名字，再重建一次歌曲（100 条 <1ms，艺人 id 走 artMemo 记忆，不再请求）。
+            try { zhApplyRowNames(tracksCat); } catch (eZn0) { }
             var songsCat = tracksCat.map(song);
+            var hydP = hydrateArtistIds(songsCat).catch(function () { return null; });
+            var favP = favNow ? Promise.resolve(favNow) : raceMs(favoriteIds(), 300, null).catch(function () { return null; });
+            var lockP = Promise.all([
+              catLocked ? null : libTracksLock(tracksCat).catch(function () { return null; }),
+              libTitleLock(plOut, itemCat).catch(function () { return null; }),
+            ]).catch(function () { return null; });
+            try { await Promise.all([lockP, hydP]); } catch (eLk) { }
+            if (!catLocked) {
+              songsCat = tracksCat.map(song);
+              try { await hydrateArtistIds(songsCat); } catch (eHy2) { }
+            }
             var favCat = null;
-            try { favCat = favNow || await raceMs(favoriteIds(), 300, null); } catch (e) { favCat = null; }
-            await Promise.all([markLiked(songsCat, favCat), hydrateArtistIds(songsCat)]);
+            try { favCat = await favP; } catch (e) { favCat = null; }
+            await markLiked(songsCat, favCat);
             // 1.6.7：宿主的歌单详情星标读的是**结果顶层**的 isLiked（网易云 / QQ / 汽水 / 酷狗
             // 都是这么返回的）。以前只写 playlist.isLiked，宿主拿到 nil 就把那颗星画成灰色不可点，
             // 点了也不发 subscribePlaylist —— 真机上「按钮都是灰的、点了没反应」就是这么来的。
@@ -15656,6 +16076,7 @@ module.exports.activate = function (coda) {
         },
 
         async getArtistDetail(ar) {
+          var tArt0 = Date.now();
           var id = keyOf(ar);
           var arName = String((ar && (ar.name || (ar.data && (ar.data.name || ar.data.artistName)))) || '').trim();
           // 1.6.1：r.xxx 这类资料库 id 在目录里查不到，先按名字换回目录 id，
@@ -15698,7 +16119,10 @@ module.exports.activate = function (coda) {
             lgWarn('AM 艺人页：' + id + (arName ? '（' + arName + '）' : '') + ' 在当前地区与美区都不可用');
             throw coda.sources.error('unsupported', '这个艺人在当前地区不可用');
           }
-          try { lgWarn('AM 艺人页：' + id + ' ' + ((item.attributes && item.attributes.name) || arName) + ' 打开正常'); } catch (eL) { }
+          try {
+            lgWarn('AM 艺人页：' + id + ' ' + ((item.attributes && item.attributes.name) || arName) + ' 打开正常 · ' + (Date.now() - tArt0) + 'ms' +
+              (item.relationships && item.relationships.songs ? '（含歌曲关系）' : '（无歌曲关系）'));
+          } catch (eL) { }
           var tracks = item.relationships && item.relationships.songs && item.relationships.songs.data || [];
           if (!tracks.length) {
             // 老接口忽略 include 的情况，退一步单独问一次歌曲列表
@@ -15751,7 +16175,13 @@ module.exports.activate = function (coda) {
           var start = numOr(offset, 0);
           try {
             var rows = await artistSongs(id, limit, start);
-            return { items: await hydrateArtistIds(rows.map(song)), hasMore: rows.length >= limit };
+            // 5.0.4：外区艺人页同样是当地写法（us 的周杰伦页一首中文歌都没有），
+            // 先套已学国区名、再后台批量补，顺序和多首列举一致。
+            try { await zhFillNow(rows, 360); } catch (eZAN) { }
+            try { zhApplyRowNames(rows); } catch (eZA) { }
+            var itemsA = await hydrateArtistIds(rows.map(song));
+            try { zhFillBackfill(zhMissIsrcs(rows)); } catch (eZAB) { }
+            return { items: itemsA, hasMore: rows.length >= limit };
           } catch (e) {
             return { items: [], hasMore: false };
           }
