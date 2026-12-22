@@ -22,11 +22,12 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
-// 音源卡：群里每发一条新音源，卡片末尾自己多一个按钮，按钮标题就是文件名（不再编号）。
-// 这两个写死的只是 KV 还没收到过东西时的兜底，正常轮不到它们出场。
+// 音源卡：一条音源一个按钮，按钮标题就是文件名，卡片末尾自己接新的（不再编号）。
+// 这两个写死的只是 KV 还没收到过东西时的兜底，正常轮不到它们出场；
+// 它们比自动收录早上线，抓不到原始文件名，按群里叫法起个同款名字顶上。
 const AUDIO_SOURCES = [
-  { label: '最新上传', url: 'https://t.me/c/5717500651/28430', msgId: 28430 },
-  { label: '早前合集', url: 'https://t.me/c/5717500651/26612', msgId: 26612 },
+  { label: '最新上传', name: 'coda音源更新-最新上传（包）.zip', url: 'https://t.me/c/5717500651/28430', msgId: 28430 },
+  { label: '早前合集', name: 'coda音源更新-早前合集（包）.zip', url: 'https://t.me/c/5717500651/26612', msgId: 26612 },
 ];
 
 // 群内消息直达：统一用 t.me/c/ 链接（tg://openmessage 实测在手机上打不开，别再用）。
@@ -205,7 +206,10 @@ async function audioListKeyboard(env) {
     // KV 还是空的（刚装、或被人清过）：退回写死的那两条
     const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
     for (let i = 0; i < fixed.length; i += 2) {
-      rows.push(fixed.slice(i, i + 2).map((item) => ({ text: item.label || '音源', url: item.url })));
+      rows.push(fixed.slice(i, i + 2).map((item) => ({
+        text: String(item.name || item.label || '音源').slice(0, 40),
+        url: item.url,
+      })));
     }
   }
   rows.push(BACK_ROW);
