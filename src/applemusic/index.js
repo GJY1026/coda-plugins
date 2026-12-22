@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.9.9';
+var PLUGIN_VERSION = '5.0.1';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -172,6 +172,22 @@ module.exports.activate = function (coda) {
   session = null;
   // 2.3.6：清掉老版本「没带账号」的资料库落盘，它们说不清属于哪个账号
   try { dropLegacyAcctKeys(); } catch (eLegacy) { }
+
+  // 5.0.1：日志去重闸门。宿主给插件的 coda.log 是只读对象，5.0.0 里直接赋值
+  // coda.log.warn 静默失效——实测同一句「内置源…· 1.5s」在 100ms 内照样落盘两遍。
+  // 现在所有警告统一走 lgWarn：同文 2 秒内只留第一条，表到 500 条就清空防止长胖。
+  var __warnSeenAt = Object.create(null);
+  var __warnSeenN = 0;
+  function lgWarn(m) {
+    var k;
+    try { k = typeof m === 'string' ? m : String(m); } catch (eK) { k = '?'; }
+    var now = Date.now();
+    var at = __warnSeenAt[k];
+    if (at && now - at < 2000) return;
+    if (++__warnSeenN > 500) { __warnSeenN = 0; __warnSeenAt = Object.create(null); }
+    __warnSeenAt[k] = now;
+    try { coda.log.warn(m); } catch (eW) { }
+  }
 
   // ---- session state -------------------------------------------------------
 
@@ -458,7 +474,7 @@ module.exports.activate = function (coda) {
       }
     }
     if (healed) {
-      try { coda.log.warn('AM 收藏：本机收藏自愈 ' + healed + ' 条（补偿表还在，本地库那一行丢了或掉了标记）'); } catch (e4) { }
+      try { lgWarn('AM 收藏：本机收藏自愈 ' + healed + ' 条（补偿表还在，本地库那一行丢了或掉了标记）'); } catch (e4) { }
     }
     return healed;
   }
@@ -495,7 +511,7 @@ module.exports.activate = function (coda) {
         if (p.local) {
           // 3.7.6：本机收藏突然被服务端收录，说明 Apple 那边补上了这只录音（下架又上架）。
           // 记录留着没意义，但要在日志里留痕，否则以后看「本机收藏少了」没法判断是丢了还是转正了。
-          try { coda.log.warn('AM 收藏：本机收藏 ' + (p.cat || p.id || '') + ' 已出现在服务端列表，转正'); } catch (ePL) { }
+          try { lgWarn('AM 收藏：本机收藏 ' + (p.cat || p.id || '') + ' 已出现在服务端列表，转正'); } catch (ePL) { }
         }
         delete m[k]; dropped = true; continue;
       }
@@ -740,7 +756,7 @@ module.exports.activate = function (coda) {
       if (st === false) {
         delete m[k]; changed = true;
         pendingForget(p.id, p.cat);   // 连之前挽救留下的补偿一起撤掉，星立刻熄
-        coda.log.warn('AM 收藏：' + p.cat + ' 评分已清（官方 App 取消），跟着取消');
+        lgWarn('AM 收藏：' + p.cat + ' 评分已清（官方 App 取消），跟着取消');
         continue;
       }
       p.last = now; p.tries = (p.tries || 0) + 1; changed = true;
@@ -761,10 +777,10 @@ module.exports.activate = function (coda) {
           }, true, { keepForever: true });
         } catch (eLSW) { }
         fixed++;
-        coda.log.warn('AM 收藏：' + (st === true
+        lgWarn('AM 收藏：' + (st === true
           ? 'Apple 把 ' + p.cat + ' 从喜爱歌曲掉了（评分仍在），已补回'
           : 'Apple 把 ' + p.cat + ' 的喜欢一起清了，已补回一次') + '（第 ' + p.tries + ' 次）');
-        if (p.tries >= WATCH_TRIES) coda.log.warn('AM 收藏：' + p.cat + ' 补了 ' + p.tries + ' 次仍掉，停止自动补');
+        if (p.tries >= WATCH_TRIES) lgWarn('AM 收藏：' + p.cat + ' 补了 ' + p.tries + ' 次仍掉，停止自动补');
       } catch (e) { /* 补写失败就等下一次刷新 */ }
     }
     if (changed) watchSave();
@@ -1245,7 +1261,7 @@ module.exports.activate = function (coda) {
           target = dataList(made)[0] || null;
           if (target) coda.log.info('AM 收藏：新建「喜爱歌曲」歌单 ' + target.id);
         } catch (e) {
-          coda.log.warn('AM 收藏：新建歌单失败', e && e.code, e && e.message);
+          lgWarn('AM 收藏：新建歌单失败', e && e.code, e && e.message);
         }
       }
       if (!target) {
@@ -1293,7 +1309,7 @@ module.exports.activate = function (coda) {
     } catch (e) {
       if (Date.now() - favWarnAt > 60 * 1000) {
         favWarnAt = Date.now();
-        coda.log.warn('AM 收藏：读 / 建收藏歌单失败 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
+        lgWarn('AM 收藏：读 / 建收藏歌单失败 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
       } else {
         coda.log.info('AM 收藏：仍读不到 ' + (e && e.message));
       }
@@ -1353,7 +1369,7 @@ module.exports.activate = function (coda) {
       if (looseLib) return looseLib;
       if (rows[0]) return String(rows[0].id);
     } catch (e) {
-      coda.log.warn('AM 收藏：资料库搜索失败 ' + (e && e.message));
+      lgWarn('AM 收藏：资料库搜索失败 ' + (e && e.message));
     }
     return '';
   }
@@ -1464,7 +1480,7 @@ module.exports.activate = function (coda) {
         if (nm && nm === want) { found = String(rows[i].id); break; }
       }
     } catch (e) {
-      coda.log.warn('AM 歌单收藏：按歌单名认目录 id 失败 ' + t + ' ' + (e && e.message));
+      lgWarn('AM 歌单收藏：按歌单名认目录 id 失败 ' + t + ' ' + (e && e.message));
       return '';   // 网络失败不写缓存，下次还能再试
     }
     if (found) plTitleLookup[t] = found;   // 1.8.1：没认出来就别写缓存，否则整会话都不再重试
@@ -1504,7 +1520,7 @@ module.exports.activate = function (coda) {
           return;
         } catch (e) {
           lastErr = e;
-          coda.log.warn('AM 收藏：评分 body#' + (b + 1) + ' 被拒 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
+          lgWarn('AM 收藏：评分 body#' + (b + 1) + ' 被拒 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
         }
       }
       throw lastErr || coda.sources.error('network', '评分失败');
@@ -1682,7 +1698,7 @@ module.exports.activate = function (coda) {
     // 资料库详情也没带目录 id：按歌名+歌手回目录认一条，认不到的才交给上层报错
     var bySearch = await catalogIdBySearch(s);
     if (bySearch) {
-      coda.log.warn('AM 收藏：按歌名认回目录 id ' + bySearch);
+      lgWarn('AM 收藏：按歌名认回目录 id ' + bySearch);
       return bySearch;
     }
     return '';
@@ -1807,7 +1823,7 @@ module.exports.activate = function (coda) {
             ' · 评分已确认（「喜爱歌曲」歌单还没跟上，星标保持不动）');
           return 0;
         }
-        coda.log.warn('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · ' +
+        lgWarn('AM 收藏：' + (liked ? 'like ' : 'unlike ') + cat + ' · ' +
           Math.round((budget || 1600) / 100) / 10 + ' 秒内没回读到，先保住本地星标，等集合刷新对齐');
         favoritesWrite(cat, liked, { tolerant: true }).then(function () {
           if (stale()) return null;
@@ -1840,7 +1856,7 @@ module.exports.activate = function (coda) {
     if (ratingClosedMemo === true) return;
     ratingClosedMemo = true;
     try { coda.storage.set(ratingModeKey(), 'closed'); } catch (e) { }
-    coda.log.warn('AM 收藏：这个账号的评分入口被关着，之后点星和标星都直接走 favorites（每次省一跳）');
+    lgWarn('AM 收藏：这个账号的评分入口被关着，之后点星和标星都直接走 favorites（每次省一跳）');
   }
   /** 这次失败是「这条路彻底关了」还是「这次不行」 */
   function ratingsVerdict(e) {
@@ -1883,7 +1899,7 @@ module.exports.activate = function (coda) {
       for (var i = 0; i < keys.length - 100; i++) delete m[keys[i]];
     }
     favDeferSave();
-    coda.log.warn('AM 收藏：这次写入没成（限流/网络），已记下意图 ' + (on ? '加 ' : '取消 ') + k + '，恢复后自动补写');
+    lgWarn('AM 收藏：这次写入没成（限流/网络），已记下意图 ' + (on ? '加 ' : '取消 ') + k + '，恢复后自动补写');
     favDeferSchedule(1500);
   }
   function favDeferSchedule(ms) {
@@ -1918,7 +1934,7 @@ module.exports.activate = function (coda) {
         } catch (e) {
           if (likeTransient(e)) { favDeferSchedule(10000); break; }
           delete m[k];
-          coda.log.warn('AM 收藏：补写放弃 ' + k + ' ' + (e && e.message));
+          lgWarn('AM 收藏：补写放弃 ' + k + ' ' + (e && e.message));
         }
       }
       favDeferSave();
@@ -1966,7 +1982,7 @@ module.exports.activate = function (coda) {
           return;
         } catch (e) {
           lastErr = e;
-          coda.log.warn('AM 收藏：' + refs[i].type + ':' + refs[i].id + ' 写入失败 ' + (e && e.message));
+          lgWarn('AM 收藏：' + refs[i].type + ':' + refs[i].id + ' 写入失败 ' + (e && e.message));
         }
       }
       throw lastErr || coda.sources.error('network', '收藏写入失败');
@@ -2510,7 +2526,7 @@ module.exports.activate = function (coda) {
       }
       if (hasSession() && Date.now() - authToldAt > 60 * 1000) {
         authToldAt = Date.now();
-        coda.log.warn('AM auth', res.status, path);   // 没凭证时的 401 不是过期
+        lgWarn('AM auth', res.status, path);   // 没凭证时的 401 不是过期
       }
       throw coda.sources.error('auth-required', 'Apple Music 登录已过期，请重新登录');
     }
@@ -2542,7 +2558,7 @@ module.exports.activate = function (coda) {
         libDenyMark(opts);
         if (!cloudLibraryDenied) {
           cloudLibraryDenied = true;
-          coda.log.warn('AM 资料库：当前账号没有 CloudLibrary 权限（未订阅 Apple Music 或地区不支持），资料库相关入口本次为空；换成有订阅的账号重新登录才会恢复');
+          lgWarn('AM 资料库：当前账号没有 CloudLibrary 权限（未订阅 Apple Music 或地区不支持），资料库相关入口本次为空；换成有订阅的账号重新登录才会恢复');
           // 弹窗按「账号 + 当天」去重：宿主每次启动都会重建插件实例，内存标记挡不住，
           // 一个没订阅的号天天开机被弹一次太吵；日志还是每次留一条，方便排查
           try {
@@ -2586,7 +2602,7 @@ module.exports.activate = function (coda) {
         throttleUntil = Date.now() + waitSec * 1000;
         if (!throttleTold) {
           throttleTold = true;
-          coda.log.warn('AM 限流 429：Apple 返回请求过多，' + waitSec + ' 秒内只读缓存，不再打网络' +
+          lgWarn('AM 限流 429：Apple 返回请求过多，' + waitSec + ' 秒内只读缓存，不再打网络' +
             (throttleHits > 1 ? '（这段时间第 ' + throttleHits + ' 次，已自动加长冷却）' : ''));
           try { coda.ui.toast('Apple 限流了，稍等一会儿再操作'); } catch (e) { /* 没有 toast 就算了 */ }
         }
@@ -2600,11 +2616,11 @@ module.exports.activate = function (coda) {
             // 3.1.0：冷却是按「账号」的，冷却期间点下的星都记在补写队列里，先补写再谈刷新
             try { favDeferSchedule(1200); } catch (eDf) { }
             if (throttleHits >= 3) {
-              try { coda.log.warn('AM 限流已连续 ' + throttleHits + ' 次，这次不再自动重取；稍后手动下拉刷新即可'); } catch (eL2) { }
+              try { lgWarn('AM 限流已连续 ' + throttleHits + ' 次，这次不再自动重取；稍后手动下拉刷新即可'); } catch (eL2) { }
               return;
             }
             setTimeout(function () {
-              try { coda.log.warn('AM 限流冷却结束，请宿主重新取一遍内容'); } catch (eLog) { }
+              try { lgWarn('AM 限流冷却结束，请宿主重新取一遍内容'); } catch (eLog) { }
               try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eCh) { }
             }, 2500);
           }, waitSec * 1000 + 1000);
@@ -2620,7 +2636,7 @@ module.exports.activate = function (coda) {
           if (failSeenCount > 200) { failSeen = {}; failSeenCount = 0; }   // 长会话别让去重表无限涨
           failSeen[sig] = 1;
           failSeenCount++;
-          coda.log.warn('AM request failed', res.status, path, body);
+          lgWarn('AM request failed', res.status, path, body);
         } else {
           coda.log.info('AM request failed again', res.status, path);
         }
@@ -2846,7 +2862,7 @@ module.exports.activate = function (coda) {
           lastCatalogStorefront = order[i];
           // 2.4.26：锁国区时国区排第一，落到别人身上就说明国区没有这条，留一行给日志
           if (detailLockOn() && order[i] !== CN_SF) {
-            try { coda.log.warn('AM 详情锁国区：' + kindSegment + (id ? (' ' + id) : '') + ' 国区没有，用 ' + order[i]); } catch (eLk6) { }
+            try { lgWarn('AM 详情锁国区：' + kindSegment + (id ? (' ' + id) : '') + ' 国区没有，用 ' + order[i]); } catch (eLk6) { }
           }
           var text = '';
           try { text = await res.text(); } catch (e) { text = ''; }
@@ -3104,7 +3120,7 @@ module.exports.activate = function (coda) {
     var before = REGION_OVERRIDE;
     var after = regionSet(p.sf);
     var label = after ? regionLabel(after) : (FORCE_STOREFRONT ? regionLabel(FORCE_STOREFRONT) : '跟随账号地区');
-    try { coda.log.warn('[区服] 内容区=' + (after || '跟随账号') + '（搜索前缀）'); } catch (e) { }
+    try { lgWarn('[区服] 内容区=' + (after || '跟随账号') + '（搜索前缀）'); } catch (e) { }
     try {
       // 一次搜索宿主会连调几次搜索入口，同一句提示只弹一次，别刷屏
       if (!after) {
@@ -3319,7 +3335,7 @@ module.exports.activate = function (coda) {
       // 3.4.2：查不到不再静默——「点了没反应」时日志里得能看出是名字没认出来
       else if (!artMissLogged[key]) {
         artMissLogged[key] = 1;
-        try { coda.log.warn('AM 艺人：按名字「' + key + '」没在目录里找到（当前 ' + sf + '）'); } catch (eL2) { }
+        try { lgWarn('AM 艺人：按名字「' + key + '」没在目录里找到（当前 ' + sf + '）'); } catch (eL2) { }
       }
       artNameSave();
       return hit;
@@ -3525,7 +3541,7 @@ module.exports.activate = function (coda) {
       }
       artBackfillBusy = false;
       if (got && pluginHandle && pluginHandle.changed) {
-        try { coda.log.warn('AM 艺人：后台补上 ' + got + ' 个歌手 id'); } catch (eLg) { }
+        try { lgWarn('AM 艺人：后台补上 ' + got + ' 个歌手 id'); } catch (eLg) { }
         try { pluginHandle.changed(); } catch (eCh) { }
       }
     })();
@@ -4040,7 +4056,7 @@ module.exports.activate = function (coda) {
       }
     }
     if (dropped) {
-      try { coda.log.warn('AM 资料库：同一条歌单并掉 ' + dropped + ' 张（不同区服重复订阅）'); } catch (e) { }
+      try { lgWarn('AM 资料库：同一条歌单并掉 ' + dropped + ' 张（不同区服重复订阅）'); } catch (e) { }
     }
     return { rows: out, cats: mergedCats };
   }
@@ -4271,7 +4287,7 @@ module.exports.activate = function (coda) {
         incErr += ' · 国区取不到名';
       }
       try {
-        coda.log.warn('AM 资料库：卡名查询 ' + plid + '（' + sf + '）' +
+        lgWarn('AM 资料库：卡名查询 ' + plid + '（' + sf + '）' +
           (nm ? '→「' + nm + '」走 ' + via : '取不到本区名，保留原名 · ' + incErr));
       } catch (eL) { }
       plNameSet(sf, plid, nm);
@@ -4322,7 +4338,7 @@ module.exports.activate = function (coda) {
       if (!nm) continue;
       if (String(rows[i].title || '') === nm) continue;
       try {
-        coda.log.warn('AM 资料库：卡名跟区服走「' + rows[i].title + '」→「' + nm + '」（' + sf +
+        lgWarn('AM 资料库：卡名跟区服走「' + rows[i].title + '」→「' + nm + '」（' + sf +
           (plNameGet(sf, id) ? ' · 本区目录名' : (plScriptWant(sf) ? ' · 本区字形' : ' · 简体中文')) + '）');
       } catch (e) { }
       rows[i].title = nm;
@@ -4391,7 +4407,7 @@ module.exports.activate = function (coda) {
       } catch (e) { }
       // 2.4.21：不再用港区专辑名兜底（统一国区）
       try {
-        coda.log.warn('AM 资料库：专辑名锁国区 ' + id + '（' + sf + '）' +
+        lgWarn('AM 资料库：专辑名锁国区 ' + id + '（' + sf + '）' +
           (nm ? '→「' + nm + '」' : '→国区没有，保留原名'));
       } catch (eL) { }
       albNameSet(sf, id, nm);
@@ -4412,7 +4428,7 @@ module.exports.activate = function (coda) {
       if (!albNameLogged[id + '|' + nm]) {
         albNameLogged[id + '|' + nm] = 1;
         try {
-          coda.log.warn('AM 资料库：专辑卡名「' + one.title + '」→「' + nm + '」（国区）');
+          lgWarn('AM 资料库：专辑卡名「' + one.title + '」→「' + nm + '」（国区）');
         } catch (e) { }
       }
       one.title = nm;
@@ -4469,7 +4485,7 @@ module.exports.activate = function (coda) {
       }
     }
     if (hit) {
-      try { coda.log.warn('AM 资料库：曲目锁国区 ' + hit + '/' + rows.length + ' 首改成国区写法'); } catch (eL) { }
+      try { lgWarn('AM 资料库：曲目锁国区 ' + hit + '/' + rows.length + ' 首改成国区写法'); } catch (eL) { }
     }
     return rows;
   }
@@ -4547,7 +4563,7 @@ module.exports.activate = function (coda) {
       var nm = await plNameFetch(LIB_SF, id, { id: id, title: t, coverUrl: out.coverUrl });
       if (nm && nm !== t) {
         out.title = nm;
-        try { coda.log.warn('AM 资料库：详情标题锁国区「' + t + '」→「' + nm + '」'); } catch (e) { }
+        try { lgWarn('AM 资料库：详情标题锁国区「' + t + '」→「' + nm + '」'); } catch (e) { }
       }
     } catch (e) { }
     return out;
@@ -4876,7 +4892,7 @@ module.exports.activate = function (coda) {
         if (now - m[cat] > 90 * 1000) {
           delete m[cat];
           changed = true;
-          coda.log.warn('AM 歌单收藏：Apple 一直没收录 ' + cat + ' · 标记已清，可重新收藏');
+          lgWarn('AM 歌单收藏：Apple 一直没收录 ' + cat + ' · 标记已清，可重新收藏');
         }
       });
       if (changed) plLikedSave();
@@ -5120,7 +5136,7 @@ module.exports.activate = function (coda) {
       for (var i = 1; i < list.length; i++) {
         try {
           await api('/v1/me/library/playlists/' + list[i], { method: 'DELETE' });
-          coda.log.warn('AM 歌单收藏：去重删掉重复条目 ' + list[i]);
+          lgWarn('AM 歌单收藏：去重删掉重复条目 ' + list[i]);
         } catch (e) { /* 删不掉就留着，下次再来 */ }
       }
       libPlIndex = null; libPlRowsCache = null;
@@ -5139,7 +5155,7 @@ module.exports.activate = function (coda) {
         // 1.6.6：用户中途又取消了收藏（标记已撤）就立刻收手，
         // 否则这里稍后的「补写资料库」会把刚删掉的歌单又建一个副本回来
         if (!plPendingFresh(cat) && !plLikedFresh(cat)) {
-          coda.log.warn('AM 歌单收藏：' + cat + ' 已被取消，后台确认停止');
+          lgWarn('AM 歌单收藏：' + cat + ' 已被取消，后台确认停止');
           return;
         }
         var idx = await libraryPlaylistIndex(true);
@@ -5148,12 +5164,12 @@ module.exports.activate = function (coda) {
           plPendingForget(cat);
           countDirty = true;
           plDedupe(cat, idx);
-          coda.log.warn('AM 歌单收藏：' + cat + ' 已在资料库 ' + got[0] + ' · 原版已跟上');
+          lgWarn('AM 歌单收藏：' + cat + ' 已在资料库 ' + got[0] + ' · 原版已跟上');
           return;
         }
       }
       if (!plPendingFresh(cat) && !plLikedFresh(cat)) {
-        coda.log.warn('AM 歌单收藏：' + cat + ' 已被取消，不再补写资料库');
+        lgWarn('AM 歌单收藏：' + cat + ' 已被取消，不再补写资料库');
         return;
       }
       // 1.8.1：favorites 回 200 但没进资料库时，补写必须两种写法都试——
@@ -5172,10 +5188,10 @@ module.exports.activate = function (coda) {
           libPlIndex = null; libPlRowsCache = null;
         } catch (e) {
           wErr = String((e && (e.body || e.message)) || '');
-          coda.log.warn('AM 歌单收藏：' + cat + ' 补写资料库写法#' + (f + 1) + ' 被拒 ' + wErr);
+          lgWarn('AM 歌单收藏：' + cat + ' 补写资料库写法#' + (f + 1) + ' 被拒 ' + wErr);
         }
       }
-      coda.log.warn('AM 歌单收藏：' + cat + ' favorites 没落地 · 补写资料库 ' + (wrote ? '已提交' : ('失败 ' + wErr)));
+      lgWarn('AM 歌单收藏：' + cat + ' favorites 没落地 · 补写资料库 ' + (wrote ? '已提交' : ('失败 ' + wErr)));
       // 补写成功就再续一次乐观标记，等列表把新条目刷出来
       if (wrote) plLikedRemember(cat);
       for (var j = 0; j < 4; j++) {
@@ -5186,7 +5202,7 @@ module.exports.activate = function (coda) {
           plPendingForget(cat);
           countDirty = true;
           plDedupe(cat, idx2);
-          coda.log.warn('AM 歌单收藏：' + cat + ' 已加入资料库 ' + got2[0] + ' · 补写确认');
+          lgWarn('AM 歌单收藏：' + cat + ' 已加入资料库 ' + got2[0] + ' · 补写确认');
           return;
         }
       }
@@ -5198,7 +5214,7 @@ module.exports.activate = function (coda) {
           await sleepMs(600);
           await api('/v1/me/favorites', { method: 'POST', query: { 'ids[playlists]': cat }, quiet: true });
           libPlIndex = null; libPlRowsCache = null;
-          coda.log.warn('AM 歌单收藏：' + cat + ' 撤掉 favorites 再打一次，等 Apple 重建条目');
+          lgWarn('AM 歌单收藏：' + cat + ' 撤掉 favorites 再打一次，等 Apple 重建条目');
           for (var k2 = 0; k2 < 4; k2++) {
             await sleepMs(900);
             var idx3 = await libraryPlaylistIndex(true);
@@ -5207,17 +5223,17 @@ module.exports.activate = function (coda) {
               plPendingForget(cat);
               countDirty = true;
               plDedupe(cat, idx3);
-              coda.log.warn('AM 歌单收藏：' + cat + ' 已加入资料库 ' + got3[0] + ' · 重打 favorites 确认');
+              lgWarn('AM 歌单收藏：' + cat + ' 已加入资料库 ' + got3[0] + ' · 重打 favorites 确认');
               return;
             }
           }
-        } catch (e) { coda.log.warn('AM 歌单收藏：' + cat + ' 重打 favorites 失败 ' + ((e && e.message) || '')); }
+        } catch (e) { lgWarn('AM 歌单收藏：' + cat + ' 重打 favorites 失败 ' + ((e && e.message) || '')); }
       }
       // 真的没落地：把乐观标记撤掉，别让星一直亮着骗人，下次点收藏会从头再走一遍
       plPendingForget(cat);
       plLikedForget(cat);
       countDirty = true;
-      coda.log.warn('AM 歌单收藏：' + cat + '「' + title + '」补写后仍未落库 · 标记已撤，可再点一次收藏重试');
+      lgWarn('AM 歌单收藏：' + cat + '「' + title + '」补写后仍未落库 · 标记已撤，可再点一次收藏重试');
     } catch (e) { /* 后台确认失败不影响收藏结果 */ }
   }
   /** 1.8.1：内存缓存统一设个上限，长会话里别只涨不落。 */
@@ -5417,7 +5433,7 @@ module.exports.activate = function (coda) {
     try {
       json = await api('/v1/me/recommendations');
     } catch (e) {
-      coda.log.warn('AM recommendations failed:', e && e.code, e && e.message);
+      lgWarn('AM recommendations failed:', e && e.code, e && e.message);
       return [];
     }
     var rows = dataList(json);
@@ -5443,9 +5459,9 @@ module.exports.activate = function (coda) {
     // RunLog only exports error/warn; surface an empty feed as a warning so it
     // shows up in the exported log. Normal counts stay at info.
     if (!rows.length) {
-      coda.log.warn('AM recommendations: empty groups response');
+      lgWarn('AM recommendations: empty groups response');
     } else if (!out.length) {
-      coda.log.warn('AM recommendations:', rows.length, 'groups but 0 items');
+      lgWarn('AM recommendations:', rows.length, 'groups but 0 items');
     } else {
       var head = [];
       for (var h = 0; h < out.length && h < 3; h++) {
@@ -5694,7 +5710,7 @@ module.exports.activate = function (coda) {
       if (stale0) chartFetch(sf).catch(function () { });   // 有旧的先给旧的，后台换新
     } catch (e) {
       chartErr = (e && e.message) || '';
-      coda.log.warn('AM 推荐兜底：榜单歌单失败 ' + chartErr);
+      lgWarn('AM 推荐兜底：榜单歌单失败 ' + chartErr);
     }
     var tChart = Date.now() - tChart0;
     var kwN = 0;
@@ -5751,7 +5767,7 @@ module.exports.activate = function (coda) {
         }
         if (headN) coda.log.info('AM cn account head:', headN, 'items');
       } catch (ea) {
-        coda.log.warn('AM cn account rec failed:', ea && ea.code, ea && ea.message);
+        lgWarn('AM cn account rec failed:', ea && ea.code, ea && ea.message);
       }
       // 2) 国区编辑货架（专属精选推荐）
       try {
@@ -5764,7 +5780,7 @@ module.exports.activate = function (coda) {
         }
         if (edit.length) coda.log.info('AM cn editorial:', edit.length, 'playlists');
       } catch (e0) {
-        coda.log.warn('AM cn editorial failed:', e0 && e0.code, e0 && e0.message);
+        lgWarn('AM cn editorial failed:', e0 && e0.code, e0 && e0.message);
       }
       // 3) 国区榜单补齐
       try {
@@ -5783,13 +5799,13 @@ module.exports.activate = function (coda) {
         }
         coda.log.info('AM cn charts:', groups.length, 'groups, total', picks.length, 'picks');
       } catch (e) {
-        coda.log.warn('AM cn charts failed:', e && e.code, e && e.message);
+        lgWarn('AM cn charts failed:', e && e.code, e && e.message);
       }
       if (picks.length) {
         recCache = { at: Date.now(), sf: sfPick, items: picks };
         return picks;
       }
-      coda.log.warn('AM cn: no picks at all, falling back to account recommendations');
+      lgWarn('AM cn: no picks at all, falling back to account recommendations');
     }
     var out = await accountRecommendations();
     // 1.4.1：非会员 / 换区账号常常一条推荐都拿不到（40015 没资料库权限），
@@ -5943,7 +5959,7 @@ module.exports.activate = function (coda) {
     // 有旧货架就先给旧的：探索页立刻有内容，新货架在后台换了下次直接用
     if (stale) {
       browsePending.catch(function () { });
-      try { coda.log.warn('AM 货架：先用上次落盘的 ' + stale.length + ' 条，后台换新'); } catch (e) { }
+      try { lgWarn('AM 货架：先用上次落盘的 ' + stale.length + ' 条，后台换新'); } catch (e) { }
       return stale;
     }
     return await browsePending;
@@ -6060,9 +6076,9 @@ module.exports.activate = function (coda) {
     for (var q = 0; q < got.length; q++) if (got[q]) out.push(got[q]);
     if (out.length) {
       genreSecsCache = { at: Date.now(), sf: sf, sections: out };
-      try { coda.log.warn('AM 货架：按曲风追加 ' + out.length + '/' + picked.length + ' 条歌单货架（' + sf + '）'); } catch (e) { }
+      try { lgWarn('AM 货架：按曲风追加 ' + out.length + '/' + picked.length + ' 条歌单货架（' + sf + '）'); } catch (e) { }
     } else {
-      try { coda.log.warn('AM 货架：曲风歌单一条也没取到（' + picked.length + ' 个曲风都空）'); } catch (e) { }
+      try { lgWarn('AM 货架：曲风歌单一条也没取到（' + picked.length + ' 个曲风都空）'); } catch (e) { }
     }
     return out;
   }
@@ -6178,8 +6194,8 @@ module.exports.activate = function (coda) {
       if (out.length) {
         kwSecsCache = { at: Date.now(), sf: sf, sections: out };
         kwSave(sf);
-        try { coda.log.warn('AM 货架：关键词搜索用时 ' + (Date.now() - started) + 'ms'); } catch (e0) { }
-        try { coda.log.warn('AM 货架：按关键词追加 ' + out.length + '/' + PLAYLIST_KEYWORDS.length + ' 条歌单货架（' + sf + '）'); } catch (e) { }
+        try { lgWarn('AM 货架：关键词搜索用时 ' + (Date.now() - started) + 'ms'); } catch (e0) { }
+        try { lgWarn('AM 货架：按关键词追加 ' + out.length + '/' + PLAYLIST_KEYWORDS.length + ' 条歌单货架（' + sf + '）'); } catch (e) { }
       }
       return out;
     });
@@ -6228,7 +6244,7 @@ module.exports.activate = function (coda) {
     if (browseCache && browseCache.sf && kwSecsCache.sf && browseCache.sf !== kwSecsCache.sf) return 0;
     browseCache = { at: Date.now(), sf: browseCache.sf || kwSecsCache.sf || browseSfTag(), sections: browseCache.sections };
     browseSave();
-    try { coda.log.warn('AM 货架：关键词货架后台补 ' + added + ' 行（探索页自动刷新）'); } catch (e) { }
+    try { lgWarn('AM 货架：关键词货架后台补 ' + added + ' 行（探索页自动刷新）'); } catch (e) { }
     if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e2) { } }
     return added;
   }
@@ -6259,7 +6275,7 @@ module.exports.activate = function (coda) {
             var moreSecs = kwSecs.length >= 3 ? [] : await genrePlaylistSections().catch(function () { return []; });
             var allSecs = regSecs.concat(moreSecs, kwSecs);
             browseCommit(allSecs, sf, ep0);
-            try { coda.log.warn('AM 货架：换区货架 ' + allSecs.length + ' 条，用时 ' + (Date.now() - t0) + 'ms'); } catch (e9) { }
+            try { lgWarn('AM 货架：换区货架 ' + allSecs.length + ' 条，用时 ' + (Date.now() - t0) + 'ms'); } catch (e9) { }
             return allSecs;
           }
         } else {
@@ -6280,7 +6296,7 @@ module.exports.activate = function (coda) {
           var regFirst = await regionChartSections();
           if (regFirst.length) {
             browseCommit(regFirst, sf, ep0);
-            try { coda.log.warn('AM 货架：换区货架 ' + regFirst.length + ' 条，用时 ' + (Date.now() - t0) + 'ms（榜单先出，关键词后台补）'); } catch (e9) { }
+            try { lgWarn('AM 货架：换区货架 ' + regFirst.length + ' 条，用时 ' + (Date.now() - t0) + 'ms（榜单先出，关键词后台补）'); } catch (e9) { }
             return regFirst;
           }
           // 榜单也空 → 只能等关键词
@@ -6288,12 +6304,12 @@ module.exports.activate = function (coda) {
           var fallbackSecs = kwOnly.length ? kwOnly : await genrePlaylistSections().catch(function () { return []; });
           if (fallbackSecs.length) {
             browseCommit(fallbackSecs, sf, ep0);
-            try { coda.log.warn('AM 货架：换区货架 ' + fallbackSecs.length + ' 条，用时 ' + (Date.now() - t0) + 'ms（仅关键词）'); } catch (e9) { }
+            try { lgWarn('AM 货架：换区货架 ' + fallbackSecs.length + ' 条，用时 ' + (Date.now() - t0) + 'ms（仅关键词）'); } catch (e9) { }
             return fallbackSecs;
           }
         }
       } catch (e) {
-        coda.log.warn('AM 换区货架失败，回退网页 browse：' + (e && e.message));
+        lgWarn('AM 换区货架失败，回退网页 browse：' + (e && e.message));
       }
     }
     var candidates = [HOME + sf + '/browse', HOME + 'browse'];
@@ -6316,7 +6332,7 @@ module.exports.activate = function (coda) {
           if (sections.length) break;
         }
       } catch (e) {
-        coda.log.warn('AM browse parse failed:', e && e.message);
+        lgWarn('AM browse parse failed:', e && e.message);
       }
     }
     // 1.3.8：网页没解析出来（下架、改版、被墙）时，至少把内容区榜单货架顶上，别让探索页空着
@@ -6325,7 +6341,7 @@ module.exports.activate = function (coda) {
         var fb = await regionChartSections();
         if (fb.length) {
           sections = fb;
-          try { coda.log.warn('AM 货架：网页没解析出来，用内容区榜单兜底（' + fb.length + ' 条）'); } catch (e0) { }
+          try { lgWarn('AM 货架：网页没解析出来，用内容区榜单兜底（' + fb.length + ' 条）'); } catch (e0) { }
         }
       } catch (e1) { }
     }
@@ -6577,7 +6593,7 @@ module.exports.activate = function (coda) {
     var d = localLibMemo.data;
     if (!d) return false;
     try { coda.storage.set(localLibMemo.key, d); return true; }
-    catch (e) { coda.log.warn('AM 本地收藏：写入失败 ' + ((e && e.message) || '')); return false; }
+    catch (e) { lgWarn('AM 本地收藏：写入失败 ' + ((e && e.message) || '')); return false; }
   }
   function localBookEmpty(d) {
     if (!d) return true;
@@ -7248,7 +7264,7 @@ module.exports.activate = function (coda) {
   function grayDump(what, detail) {
     if (grayProbeDumped) return;
     grayProbeDumped = true;
-    coda.log.warn(what, detail);
+    lgWarn(what, detail);
   }
 
   // ---- avatar from the social profile page ---------------------------------
@@ -9054,7 +9070,7 @@ module.exports.activate = function (coda) {
     // 指令保留只是为了不落进搜索；退出 QQ 仍会把本地票据清干净。
     if (isOut) { try { qqClearLogin(); } catch (e0) { } }
     try {
-      coda.log.warn('QQ：已停用（内置源不需要 QQ 登录）' + (isOut ? '，本地票据已清' : ''));
+      lgWarn('QQ：已停用（内置源不需要 QQ 登录）' + (isOut ? '，本地票据已清' : ''));
     } catch (e1) { }
     try { coda.ui.toast('QQ：已停用（内置源不需要 QQ 登录）'); } catch (e2) { }
     return true;
@@ -10271,6 +10287,40 @@ module.exports.activate = function (coda) {
   }
 
   var lxConPatched = false;
+  /** 5.0.0：给每段 lx 脚本注一份「静音 console」——脚本用 new Function 执行，
+   *  形参 console 会在它的整个作用域里遮蔽全局 console，比改全局对象更确定
+   *  （实测改全局 console 的方法在宿主里不生效，HYW / 非常刀 的行照样透出去）。 */
+  var lxScriptConsole = null;
+  function lxMakeScriptConsole() {
+    if (lxScriptConsole) return lxScriptConsole;
+    var real = (typeof console !== 'undefined' && console) ? console : null;
+    var innerRe = /^\[(?:拾光|HYWmusic|安妮独家音源|非常刀)(?:\s|\])/;
+    var strOf = function (args) {
+      var s = '';
+      try {
+        for (var i = 0; i < args.length; i++) s += (i ? ' ' : '') + (typeof args[i] === 'string' ? args[i] : String(args[i]));
+      } catch (eS) { return ''; }
+      return s;
+    };
+    var noise = function (s) {
+      if (!s) return false;
+      if (s.indexOf('[星海连通性]') >= 0) return true;
+      if (innerRe.test(s)) return true;
+      var t = s.replace(/^(\[[^\]]*\]\s*)+/, '');
+      return t.indexOf('检查更新:') === 0
+        || t.indexOf('当前已是最新版本') === 0
+        || t.indexOf('更新检查失败') === 0;
+    };
+    var pass = function (level) {
+      return function () {
+        var s = strOf(arguments);
+        if (noise(s)) return;
+        try { if (real && typeof real[level] === 'function') real[level].apply(real, arguments); } catch (eP) { }
+      };
+    };
+    lxScriptConsole = { log: pass('log'), info: pass('info'), warn: pass('warn'), error: pass('error'), debug: pass('debug') };
+    return lxScriptConsole;
+  }
   /** 4.6.3：把被短路掉的那几个自检请求对应的日志一并吞掉，
    *  否则用户日志里永远躺着「星海连通性 …」「检查更新: …」这种没用的行。 */
   function lxConsoleFilter() {
@@ -10278,12 +10328,18 @@ module.exports.activate = function (coda) {
       if (lxConPatched) return;
       var real = (typeof console !== 'undefined' && console) ? console : null;
       if (!real) return;
+      // 5.0.0：内置 lx 脚本自己的细粒度日志——拾光内部 4 档音质 × 多后端的逐行 WARN、
+      // 末尾那条把全部失败拼一行的超长 ERROR，以及 HYW / 安妮 / 非常刀的内部行。宿主 relay 层
+      // 已有高层总结（「relay 用时」「内置源→赢家」「连续 N 次没连上先冷却」），脚本自己的
+      // logBuffer 也留了完整 300 条（可 __coconutLog.dump() 导出），逐条透传到日志页只会刷屏。
+      var innerRe = /^\[(?:拾光|HYWmusic|安妮独家音源|非常刀)(?:\s|\])/;
       var noise = function (args) {
         var s = '';
         try {
           for (var i = 0; i < args.length; i++) s += (i ? ' ' : '') + (typeof args[i] === 'string' ? args[i] : String(args[i]));
         } catch (eS) { return false; }
         if (s.indexOf('[星海连通性]') >= 0) return true;
+        if (innerRe.test(s)) return true;
         var t = s.replace(/^(\[[^\]]*\]\s*)+/, '');
         return t.indexOf('检查更新:') === 0
           || t.indexOf('当前已是最新版本') === 0
@@ -10572,6 +10628,7 @@ module.exports.activate = function (coda) {
       },
     };
     try { globalThis.lx = rt; } catch (eLx0) { }
+    var lxCon = lxMakeScriptConsole();
     for (var i = 0; i < LX_BUNDLE.length; i++) {
       var def = LX_BUNDLE[i];
       var srcNow = lxSrcOf(def);
@@ -10580,9 +10637,9 @@ module.exports.activate = function (coda) {
       slots[def.id] = slot;
       cur = slot;
       try {
-        (new Function(srcNow))();
+        (new Function('console', srcNow))(lxCon);
       } catch (eB2) {
-        try { coda.log.warn('内置源：' + def.label + ' 启动失败（' + String((eB2 && eB2.message) || eB2).slice(0, 40) + '）'); } catch (eB3) { }
+        try { lgWarn('内置源：' + def.label + ' 启动失败（' + String((eB2 && eB2.message) || eB2).slice(0, 40) + '）'); } catch (eB3) { }
       }
       try {
         if (slot.inited && slot.inited.sources) slot.sources = Object.keys(slot.inited.sources);
@@ -10653,13 +10710,44 @@ module.exports.activate = function (coda) {
    * 而且第二腿按播放器身份（AppleCoreMedia + Range）再叩一次，酷我这类的
    * 判定挂在 UA 上，用插件的 UA 探出来的「能播」不可信。
    */
+  /** 5.0.0：这些域名的 HEAD 会秒回 200、真去拉流却一个字节都不给（整轨 12 秒后宿主报
+   *  「连接超时」，还连带宿主把整个插件排除掉重解一次）。凡是地址落在这些中转/API 域名上，
+   *  验链就必须真读 1KB，读不到就不认。 */
+  var LX_PROXY_STREAM_HOST = /(?:^|\.)(?:kxwa\.top|haitangw\.(?:cc|net)|zddyr\.top|oiapi\.net|nxinxz\.com|wwwweb\.top|bzxhkj\.com|aa\.cab|cyapi\.top|s01s\.cn|vkeys\.cn|gdstudio\.xyz)$|^\d{1,3}(?:\.\d{1,3}){3}$/;
+  function lxHostOf(url) {
+    var m = /^https?:\/\/([^\/?#:]+)/i.exec(String(url || ''));
+    return m ? m[1].toLowerCase() : '';
+  }
+
   async function lxProbeDetail(url, tmo) {
     var budget = Math.max(900, Math.min(Number(tmo) || LX_PROBE_MS, LX_PROBE_MS));
     var seen = 0;
     try {
       var head = await relayFetch(url, { method: 'HEAD', timeout: budget, aux: true });
       // 4.7.7：HEAD 顺手就把大小带回来（content-length），别等下面 lxMeta 再叩一次同一颗头。
-      if (head.status >= 200 && head.status < 400) return { ok: true, status: head.status, url: url, bytes: Number(head.length) || 0 };
+      if (head.status >= 200 && head.status < 400) {
+        var hHost = lxHostOf(url);
+        if (hHost && LX_PROXY_STREAM_HOST.test(hHost)) {
+          // 中转域名：HEAD 活得不算活，真读 1KB 才算
+          try {
+            var pre = await relayFetch(url, {
+              method: 'GET',
+              headers: { 'Range': 'bytes=0-1023', 'Accept': '*/*', 'User-Agent': RELAY_UA_PLAYER },
+              timeout: Math.min(1600, budget),
+              aux: true,
+              binary: true,
+            });
+            var gotBytes = pre && pre.bytes ? pre.bytes.length : 0;
+            if (!(pre.status >= 200 && pre.status < 400) || !gotBytes) {
+              return { ok: false, status: -1, url: url, bytes: 0 };
+            }
+            return { ok: true, status: pre.status, url: url, bytes: lxRangeTotal(pre.range) || Number(head.length) || 0 };
+          } catch (ePre) {
+            return { ok: false, status: -1, url: url, bytes: 0 };
+          }
+        }
+        return { ok: true, status: head.status, url: url, bytes: Number(head.length) || 0 };
+      }
       seen = head.status || 0;
       if (head.status && head.status !== 405 && head.status !== 403) {
         return { ok: false, status: head.status, url: url, bytes: 0 };
@@ -10741,7 +10829,22 @@ module.exports.activate = function (coda) {
   }
 
   /** 问一个通道要地址；失败抛错，错误文案会进「用时」行。type 是 lx 的 flac / 320k */
-  async function lxAsk(chName, cand, type, tmo, durSec) {
+  // 5.0.0：同一通道同一首歌同一音质的在途问询合并成一次。真机上 prefetch 与实际播放
+  //（或宿主切档重试）两个 resolve 会在几十毫秒内各问一次，各自跑完整 4 档×多后端、各刷
+  // 一整套日志。在途共享同一个 promise，结果/失败都复用，省请求、省超时、从源头消除重复。
+  var lxAskInflight = {};
+  function lxAsk(chName, cand, type, tmo, durSec) {
+    var want = type === 'flac24bit' ? 'flac24bit' : (type === 'flac' ? 'flac' : (type === '128k' ? '128k' : '320k'));
+    var key = chName + ':' + LX_NAME[cand && cand.provider] + ':' + String((cand && cand.id) || '') + ':' + want;
+    if (lxAskInflight[key]) return lxAskInflight[key];
+    var p = Promise.resolve().then(function () { return lxAskRaw(chName, cand, type, tmo, durSec); });
+    // 每个调用方拿独立浅拷贝：下游 fire 会回写 hit.tier，别让两个 resolve 互相串改。
+    var shared = p.then(function (v) { delete lxAskInflight[key]; return Object.assign({}, v); },
+      function (e) { delete lxAskInflight[key]; throw e; });
+    lxAskInflight[key] = shared;
+    return shared;
+  }
+  async function lxAskRaw(chName, cand, type, tmo, durSec) {
     var slots = await lxEnsureBoot();
     var slot = slots[chName];
     var label = LX_LABEL[chName] || chName;
@@ -10778,7 +10881,12 @@ module.exports.activate = function (coda) {
       // 只对「这条链接就是没了」的码判死：400/404/410/451。
       // 401/403 留着照旧放行——不少 CDN 只是不认插件的 UA，播放器原生取流还能播。
       var st = (pick && pick.status) || 0;
-      if (st === 400 || st === 404 || st === 410 || st === 451) throw new Error(label + '地址被拒 ' + st);
+      // status -1：中转域名 HEAD 回了 200、真读 1KB 一个字节都没有（5.0.0）。
+      // 这种链接交给宿主只会干等十几秒再报「连接超时」，还连累宿主把整个插件排除掉重解——
+      // 直接当这一家没带地址，让同一平台的下一个通道接着问。
+      if (st === -1 || st === 400 || st === 404 || st === 410 || st === 451) {
+        throw new Error(label + (st === -1 ? '地址拉不动' : '地址被拒 ' + st));
+      }
       var vs = lxUrlVariants(raw);
       url = vs[0] || '';
       unverified = true;
@@ -10851,7 +10959,7 @@ module.exports.activate = function (coda) {
         gHit.until = h.until; gHit.why = h.why; gHit.at = Date.now(); gHit.nf = 0;
       } catch (eG) { }
       try {
-        coda.log.warn('内置源：' + (LX_LABEL[ch] || ch) + ' 连续 ' + LX_COOL_FAILS + ' 次没连上（' +
+        lgWarn('内置源：' + (LX_LABEL[ch] || ch) + ' 连续 ' + LX_COOL_FAILS + ' 次没连上（' +
           h.why + '），先冷却 ' + Math.round(LX_COOL_MS / 60000) + ' 分钟');
       } catch (eW) { }
     }
@@ -11702,7 +11810,7 @@ module.exports.activate = function (coda) {
                 title: h.stream.title || ''
               }
             };
-            coda.log.warn('relay: 《' + title + '》先交了能播的，母带晚到一步，已存进缓存（切档即用）');
+            lgWarn('relay: 《' + title + '》先交了能播的，母带晚到一步，已存进缓存（切档即用）');
             relayDiskTouch();     // 4.9.2：这条也落盘，宿主重启后还能接着用
           } catch (ePk) { }
         }).catch(function () { });
@@ -12144,7 +12252,7 @@ module.exports.activate = function (coda) {
       cached = { at: relayHiCache[id].at, urlAt: relayHiCache[id].urlAt, value: relayHiCache[id].value };
     }
     if (retryAsk && cached && cached.value) {
-      coda.log.warn('relay: 同一首要了两次（宿主切档/重试），换一家通道重取', title);
+      lgWarn('relay: 同一首要了两次（宿主切档/重试），换一家通道重取', title);
       altDemote = cached.value.ch || '';
       try { delete relayCache[ck]; } catch (eRA) { }
       relayCacheCount = Math.max(0, relayCacheCount - 1);
@@ -12167,7 +12275,7 @@ module.exports.activate = function (coda) {
           relayLeave(relayToken);
           return hi.value;
         }
-        coda.log.warn('relay: 同曲 24bit 地址已失效（' + relayDeadNote() + '），换通道重取', title);
+        lgWarn('relay: 同曲 24bit 地址已失效（' + relayDeadNote() + '），换通道重取', title);
         altDemote = hi.value.ch || '';
         try { delete relayHiCache[id]; } catch (eHi) { }
       }
@@ -12183,7 +12291,7 @@ module.exports.activate = function (coda) {
         // 3.4.4：缓存里的地址是一具死尸（酷我/QQ 的签名会自己烂掉），
         // 宿主切音质、重播都会照旧拿到它，于是每次都「音质切换失败」。
         // 这里当场判死：清缓存、把这家通道排到最后，重新走一遍搜索取流。
-        coda.log.warn('relay: 缓存里的地址已失效（' + relayDeadNote() + '），换通道重取', title);
+        lgWarn('relay: 缓存里的地址已失效（' + relayDeadNote() + '），换通道重取', title);
         altDemote = cached.value.ch || '';
         try { delete relayCache[ck]; } catch (eDel) { }
         relayCacheCount = Math.max(0, relayCacheCount - 1);
@@ -12195,7 +12303,7 @@ module.exports.activate = function (coda) {
         // 4.7.6：宿主重试同一首时这里会 0 秒返回失败，日志里以前一行都没有，
         // 看着像插件当场崩了。说明白：是上次的结论，什么时候再试。
         try {
-          coda.log.warn('relay: 上次没找到，直接按缓存回绝（' + Math.max(0, Math.round((cachedTtl - (Date.now() - cached.at)) / 1000)) +
+          lgWarn('relay: 上次没找到，直接按缓存回绝（' + Math.max(0, Math.round((cachedTtl - (Date.now() - cached.at)) / 1000)) +
             ' 秒后再试）· ' + title + (cached.soft ? ' · 当时是通道没给地址' : ' · 当时各源都没这条'));
         } catch (eCm) { }
         relayLeave(relayToken);
@@ -12344,7 +12452,7 @@ module.exports.activate = function (coda) {
         var sfW = sfNowSync();
         if (relayFuzzyOn() && sfW && !/^(cn|hk)$/.test(sfW)) {
           await new Promise(function (r) { setTimeout(r, 1200); });
-          coda.log.warn('relay: 外区原版无地址，先让第三方音源试 1.2s，再用模糊');
+          lgWarn('relay: 外区原版无地址，先让第三方音源试 1.2s，再用模糊');
         }
       } catch (eW) { }
       hits = await relayFirstStream(covers.slice(0, 3), Math.max(Date.now() + 1500, tStream + RELAY_STREAM_BUDGET_MS));
@@ -12403,14 +12511,14 @@ module.exports.activate = function (coda) {
       if (hits.viaAlt) {
         // 一行：谁认的、哪个内置源给的、从认出来到拿到地址用了多久
         try {
-          coda.log.warn('内置源：《' + want.title + '》→ ' + relayProviderName(cand.provider) + ' ' + hits.viaAlt +
+          lgWarn('内置源：《' + want.title + '》→ ' + relayProviderName(cand.provider) + ' ' + hits.viaAlt +
             '《' + cand.title + '》· ' + (stream.quality === 'jymaster' ? '母带 24bit' : stream.quality === 'hires' ? 'Hi-Res 24bit' : stream.quality === 'lossless' ? '无损' : stream.quality === 'exhigh' ? '320k' : stream.quality === 'standard' ? '128k' : stream.quality) +
             (hits.kbps ? (' ' + hits.kbps + 'kbps') : '') +
             ' · ' + ((Date.now() - tRank) / 1000).toFixed(1) + 's');
         } catch (eLg) { }
       }
       if (cand.coverOnly) {
-        coda.log.warn('relay: 原版无源，按「模糊」接了同曲录音（不是本尊）', cand.title, '|', cand.artists.join('/'),
+        lgWarn('relay: 原版无源，按「模糊」接了同曲录音（不是本尊）', cand.title, '|', cand.artists.join('/'),
           cand.coverFuzzy
             ? '（歌名只是近似，播放条标 · 模糊·近似）'
             : '（播放条已标 · 模糊）');
@@ -12452,10 +12560,14 @@ module.exports.activate = function (coda) {
       // 4.8.0：这一行以前是 info，导出的日志只收 warn 以上，于是「搜了几毫秒、取流几毫秒、
       // 打出去几个请求」在真机日志里一行都没有——每次只能看到宿主那句「没有找到同一首歌」。
       // 改成 warn，按同一首 60 秒去重（宿主重试十次也只留一行）。
+      // 5.0.0：relayReqN 是全局计数，快速切歌时别的 resolve 的请求也会算进来，
+      // 于是出现「请求 66 个（上限 64）」这种自相矛盾的行。超了就别再声称上限。
+      var reqN = relayReqN - tReq0;
       logOnce('cost:' + (id || title),
         'relay 用时：搜索 ' + rankMs + 'ms · 取流 ' + streamMs + 'ms（候选 ' + ranked.length +
-        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）· 请求 ' + (relayReqN - tReq0) +
-        ' 个（上限 ' + RELAY_REQ_BUDGET + '）' + (relaySkipN > 0 ? ' · 收工后少开 ' + relaySkipN + ' 条' : '') +
+        ' · 跨区标题 ' + (relayLastVariants || '无') + zeroNote + '）· 请求 ' + reqN +
+        ' 个' + (reqN > RELAY_REQ_BUDGET ? '（含并发）' : '（上限 ' + RELAY_REQ_BUDGET + '）') +
+        (relaySkipN > 0 ? ' · 收工后少开 ' + relaySkipN + ' 条' : '') +
         '《' + title + '》', 60 * 1000);
     } catch (e0) { }
     // 4.6.6：把这些零碎的单源情况压成最多两行——哪几家「给了地址但没验过」、
@@ -13259,7 +13371,7 @@ module.exports.activate = function (coda) {
       if (gone >= lyrChain.length || row) amLyrMissMark(target);
       return null;
     }
-    try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 走 AM（catalog ' + target + (parsed.yrc ? ' · 逐字' : '') + '）'); } catch (e7) { }
+    try { lgWarn('歌词：' + String(item && item.title || '') + ' 走 AM（catalog ' + target + (parsed.yrc ? ' · 逐字' : '') + '）'); } catch (e7) { }
     // 有词级时间轴就把 yrc 一起交上去，宿主据此做逐字高亮
     return parsed.yrc ? { lrc: parsed.lrc, yrc: parsed.yrc } : { lrc: parsed.lrc };
   }
@@ -13271,6 +13383,13 @@ module.exports.activate = function (coda) {
   // 不同 id 但同一条录音（同曲名同艺人同长度）走指纹二级索引。
   var relayLyricPending = {};
   var relayLyricFpIdx = {};
+  // 5.0.0：宿主 getLyrics 入口的在途合并 + 短时缓存。真机同一首歌在 11 秒内被问 41 次
+  //（播放页/锁屏/重试各要一份），每次重跑整条链路、重打一条日志。同一 id 的并发调用合成
+  // 一次，几秒内的重复调用直接回缓存——歌词在这个窗口内不会变，省链路又省日志。
+  var GET_LYRICS_INFLIGHT = {};
+  var GET_LYRICS_MEMO = {};
+  var GET_LYRICS_OK_MS = 30 * 1000;
+  var GET_LYRICS_EMPTY_MS = 10 * 1000;
   function relayLyricFpKey(item) {
     var fp = relayItemFp(item);
     if (!fp) return '';
@@ -13461,11 +13580,11 @@ module.exports.activate = function (coda) {
       if (!value || !value.lrc) value = null;
     }
     if (!value && picked && picked.coverOnly && why) {
-      try { coda.log.warn('歌词：' + String(picked.title || '') + ' 的候选词都不合用（' + why + '），这次不出词'); } catch (e99) { }
+      try { lgWarn('歌词：' + String(picked.title || '') + ' 的候选词都不合用（' + why + '），这次不出词'); } catch (e99) { }
     }
     try {
       var who = picked ? (relayProviderName(picked.provider) + (picked.coverOnly ? (picked.coverFuzzy ? ' 模糊' : ' 模糊·近似') : '')) : '本平台';
-      coda.log.warn('歌词：' + String((picked && picked.title) || (item && item.title) || '') +
+      lgWarn('歌词：' + String((picked && picked.title) || (item && item.title) || '') +
         ' · 按 ' + who + ' 找词 → ' +
         (value ? ('命中（' + tried + ' 次尝试 · ' + srcNote + '）')
           : ('没找到（' + tried + ' 次尝试' + (why ? ' · ' + why : '') + '）')) +
@@ -13545,10 +13664,10 @@ module.exports.activate = function (coda) {
     } catch (e) {
       var why = (e && e.message) || '请求失败';
       if (hit) {
-        coda.log.warn('AM 搜索：' + term + ' 取数失败，先给上次的结果（' + why + '）');
+        lgWarn('AM 搜索：' + term + ' 取数失败，先给上次的结果（' + why + '）');
         return hit.blocks;
       }
-      coda.log.warn('AM 搜索：' + term + ' 取数失败，返回空列表（' + why + '）');
+      lgWarn('AM 搜索：' + term + ' 取数失败，返回空列表（' + why + '）');
       return emptySearchBlocks();
     }
   }
@@ -13725,7 +13844,7 @@ module.exports.activate = function (coda) {
           // 1.5.9：分类页走完整列表（首页那一行仍是裁剪过的），并打一行便于真机核对
           if (!secLogSeen[norm]) {
             secLogSeen[norm] = 1;
-            try { coda.log.warn('AM 分类页：' + (shelves0[idx0].title || norm) + ' ' + shelves0[idx0].items.length + ' 条（完整）'); } catch (eSl) { }
+            try { lgWarn('AM 分类页：' + (shelves0[idx0].title || norm) + ' ' + shelves0[idx0].items.length + ' 条（完整）'); } catch (eSl) { }
           }
           return slice(shelves0[idx0].items);
         }
@@ -13960,7 +14079,7 @@ module.exports.activate = function (coda) {
           try {
             profile = await getProfile(cred, { skipAvatar: true });
           } catch (e) {
-            coda.log.warn('AM 登录后取资料失败，先用默认名：', e && e.message);
+            lgWarn('AM 登录后取资料失败，先用默认名：', e && e.message);
           }
           // 头像/昵称要写进 credentials：宿主把登录返回值里的 credentials 存成账号记录，
           // 之后设置页读的是记录里的 avatar，不会回头再问插件要（别的音源插件都这么做）。
@@ -14049,7 +14168,7 @@ module.exports.activate = function (coda) {
           if (!accKey) {
             if (!memberKeyWarned) {
               memberKeyWarned = true;
-              coda.log.warn('AM 会员：宿主传来空账号标识，会员状态无法判断（仍会显示未知）');
+              lgWarn('AM 会员：宿主传来空账号标识，会员状态无法判断（仍会显示未知）');
             }
             return { name: '会员状态未知', isMember: false };
           }
@@ -14308,7 +14427,7 @@ module.exports.activate = function (coda) {
                   // 一批失败不影响其它批；只报最后一次，别把日志刷满
                   if (lastHop && !batchFailLogged) {
                     batchFailLogged = true;
-                    coda.log.warn('AM songs batch failed:', e && e.code, e && e.message);
+                    lgWarn('AM songs batch failed:', e && e.code, e && e.message);
                   }
                 }
               }
@@ -14416,7 +14535,7 @@ module.exports.activate = function (coda) {
           try {
             hit = await relayResolve(item, quality);
           } catch (eRS) {
-            try { coda.log.warn('relay: 取流这段抛了异常（' + ((eRS && eRS.message) || eRS) + '），按没找到继续'); } catch (eRSL) { }
+            try { lgWarn('relay: 取流这段抛了异常（' + ((eRS && eRS.message) || eRS) + '），按没找到继续'); } catch (eRSL) { }
             hit = null;
           } finally {
             try { if (__wd) clearTimeout(__wd); } catch (eWdc) { }
@@ -14451,6 +14570,23 @@ module.exports.activate = function (coda) {
         async getLyrics(item) {
           var id = keyOf(item);
           if (!id) return {};
+          // 5.0.0：同一首歌的并发问询合成一次（在途），几秒内的重复问询直接回缓存，
+          // 不再重跑整条找词链路、重复打日志。
+          var memo = GET_LYRICS_MEMO[id];
+          if (memo && Date.now() - memo.at < (memo.value ? GET_LYRICS_OK_MS : GET_LYRICS_EMPTY_MS)) return memo.value;
+          if (GET_LYRICS_INFLIGHT[id]) return GET_LYRICS_INFLIGHT[id];
+          var self = this;
+          var p = Promise.resolve().then(function () { return self._getLyricsRaw(item); }).then(function (v) {
+            delete GET_LYRICS_INFLIGHT[id];
+            GET_LYRICS_MEMO[id] = { at: Date.now(), value: v };
+            return v;
+          }, function (e) { delete GET_LYRICS_INFLIGHT[id]; throw e; });
+          GET_LYRICS_INFLIGHT[id] = p;
+          return p;
+        },
+        async _getLyricsRaw(item) {
+          var id = keyOf(item);
+          if (!id) return {};
           // 1.3.8：这首的音是从别的平台接来的（可能还是翻唱），词就必须跟那条录音走。
           // 先拿跨源词，AM 的 catalog 词只在跨源没词时兜底 —— 否则会出现
           // 「放的是翻唱、词是原唱」这种对不上的情况。
@@ -14459,7 +14595,7 @@ module.exports.activate = function (coda) {
             try {
               var fromPick = await relayLyric(item);
               if (fromPick) {
-                try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用接力源的词（' + relayProviderName(pickedNow.provider) + relayCoverLabel(pickedNow) + '）'); } catch (e1) { }
+                try { lgWarn('歌词：' + String(item && item.title || '') + ' 用接力源的词（' + relayProviderName(pickedNow.provider) + relayCoverLabel(pickedNow) + '）'); } catch (e1) { }
                 return fromPick;
               }
             } catch (e2) { }
@@ -14491,7 +14627,7 @@ module.exports.activate = function (coda) {
             pAmll.then(function (v) { if (v) amllLate = v; }, function () { });
             var amllHit = await raceMs(pAmll, AMLL_GRACE_MS, null);
             if (amllHit) {
-              try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + (amllHit.yrc ? ' · 逐字' : ' · 行级') + '）'); } catch (eAL) { }
+              try { lgWarn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + (amllHit.yrc ? ' · 逐字' : ' · 行级') + '）'); } catch (eAL) { }
               return amllHit;
             }
           }
@@ -14511,7 +14647,7 @@ module.exports.activate = function (coda) {
             var freeLrc = null;
             try { freeLrc = await relayLyric(item); } catch (eFree) { freeLrc = null; }
             if (freeLrc && freeLrc.yrc) {
-              try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用免费逐字词'); } catch (eFL) { }
+              try { lgWarn('歌词：' + String(item && item.title || '') + ' 用免费逐字词'); } catch (eFL) { }
               return freeLrc;
             }
             if (freeLrc) lineBest = freeLrc;
@@ -14524,7 +14660,7 @@ module.exports.activate = function (coda) {
           }
           // 交行级词之前再看一眼：词库那条要是刚刚带回了逐字，换它（同 4.9.5 的宽限）
           if (amllLate && amllLate.yrc && (!lineBest || !lineBest.yrc)) {
-            try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + ' · 逐字·晚到）'); } catch (eAL2) { }
+            try { lgWarn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + ' · 逐字·晚到）'); } catch (eAL2) { }
             return amllLate;
           }
           // 4.9.7：扩展词库（lrc.red 约 3000 万首 + AMLL 官方 API）再救一次，能捞到逐字优先
@@ -14533,7 +14669,7 @@ module.exports.activate = function (coda) {
             try { extraLyr = await extraWordLyric(item, Number(item.durationMs) || 0, 2400); }
             catch (eEx) { extraLyr = null; }
             if (extraLyr && extraLyr.yrc) {
-              try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用扩展词库逐字（lrc.red/AMLL API）'); } catch (eExL) { }
+              try { lgWarn('歌词：' + String(item && item.title || '') + ' 用扩展词库逐字（lrc.red/AMLL API）'); } catch (eExL) { }
               return extraLyr;
             }
             if (extraLyr && !lineBest) lineBest = extraLyr;
@@ -14609,7 +14745,7 @@ module.exports.activate = function (coda) {
               };
             });
           } catch (e) {
-            coda.log.warn('AM charts failed:', e && e.code, e && e.message);
+            lgWarn('AM charts failed:', e && e.code, e && e.message);
           }
           if (out.length) {
             chartTopCache = { key: ckey, at: Date.now(), rows: out };
@@ -14830,7 +14966,7 @@ module.exports.activate = function (coda) {
             }
             return String((y.data && y.data.dateAdded) || '').localeCompare(String((x.data && x.data.dateAdded) || ''));
           });
-          try { coda.log.warn('AM 资料库：歌单列表 ' + out.length + ' 个，用时 ' + (Date.now() - tList) + 'ms'); } catch (e9) { }
+          try { lgWarn('AM 资料库：歌单列表 ' + out.length + ' 个，用时 ' + (Date.now() - tList) + 'ms'); } catch (e9) { }
           prefetchPlaylistDetails(out);
           return out;
         },
@@ -14904,13 +15040,13 @@ module.exports.activate = function (coda) {
                 if (probe) bits.push(probe);
                 bits.push('首条 ' + String((mapped[0] || {}).id));
                 bits.push('用时 ' + (Date.now() - tLiked) + 'ms');
-                coda.log.warn(bits.join(' · '));
+                lgWarn(bits.join(' · '));
                 likedSave(likedList);
                 return likedList;
               }
             }
           } catch (e) {
-            coda.log.warn('AM 喜欢列表：读「喜爱歌曲」失败 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
+            lgWarn('AM 喜欢列表：读「喜爱歌曲」失败 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
           }
           // 3.1.0：冷启动就撞上限流/断网时，这条兜底也会一起失败。以前它把异常抛出去，
           // 宿主拿到空集合——用户刚点的星立刻灭掉。这里改成「兜底失败就拿空列表」，
@@ -14935,7 +15071,7 @@ module.exports.activate = function (coda) {
               var cid = x && x.data && x.data.catalogId;
               return !!(cid && rated[cid] === 1);
             });
-            coda.log.warn('AM 喜欢列表：读不到「喜爱歌曲」，按资料库评分筛出 ' + onlyRated.length + '/' + fallback.length + ' 首');
+            lgWarn('AM 喜欢列表：读不到「喜爱歌曲」，按资料库评分筛出 ' + onlyRated.length + '/' + fallback.length + ' 首');
             fallback = onlyRated;
           }
           return pendingFill(await markLiked(fallback));
@@ -15038,12 +15174,12 @@ module.exports.activate = function (coda) {
           // 都不该让整页变成「无内容」——那正是旧版直接抛 auth-required 的后果。
           // 三段取数互不依赖，一起发：原来是 browse → rec → songs 串行，首屏得等三个往返。
           var pubP = browsePlaylists().catch(function (e) {
-            coda.log.warn('AM home browse failed:', e && e.code, e && e.message);
+            lgWarn('AM home browse failed:', e && e.code, e && e.message);
             return [];
           });
           // 1.0.1：换区时账号推荐（永远按账号地区）会让整页看起来还是原区，直接跳过
           var recP = (hasSession() && !REGION_OVERRIDE) ? recommendationItems().catch(function (e) {
-            coda.log.warn('AM home rec failed:', e && e.code, e && e.message);
+            lgWarn('AM home rec failed:', e && e.code, e && e.message);
             return [];
           }) : Promise.resolve([]);
           var songsP = homeSongs(12).catch(function () { return []; });
@@ -15060,7 +15196,7 @@ module.exports.activate = function (coda) {
           if (homeSlim && merged.length > HOME_SLIM_PLAYLISTS) merged = merged.slice(0, HOME_SLIM_PLAYLISTS);
           coda.log.info('AM home feed: login=' + (hasSession() ? 1 : 0) + ' rec=' + recPl.length + ' pub=' + pub.length + ' out=' + merged.length);
           if (homeSlim) {
-            try { coda.log.warn('AM 推荐页：推荐歌单 ' + merged.length + ' 个（关狂暴，最多 ' + HOME_SLIM_PLAYLISTS + ' 个）'); } catch (eHs) { }
+            try { lgWarn('AM 推荐页：推荐歌单 ' + merged.length + ' 个（关狂暴，最多 ' + HOME_SLIM_PLAYLISTS + ' 个）'); } catch (eHs) { }
           }
           var feed = { playlists: merged };
           // 原版「现在就听」下面是横向的歌曲/新专辑货架，这里一起给宿主
@@ -15120,7 +15256,7 @@ module.exports.activate = function (coda) {
               if (savedC && savedC.rows && savedC.rows.length && Date.now() - (savedC.at || 0) < 6 * 3600 * 1000) {
                 rowsC = savedC.rows;
                 grpNameC = savedC.name || '';
-                try { coda.log.warn('AM 榜单：' + id + ' 取数失败，先用 ' + Math.round((Date.now() - (savedC.at || 0)) / 60000) + ' 分钟前那份'); } catch (eC3) { }
+                try { lgWarn('AM 榜单：' + id + ' 取数失败，先用 ' + Math.round((Date.now() - (savedC.at || 0)) / 60000) + ' 分钟前那份'); } catch (eC3) { }
               } else { throw eC2; }
             }
             var firstC = rowsC[0] || {};
@@ -15175,7 +15311,7 @@ module.exports.activate = function (coda) {
             var plOut = playlist(itemCat);
             // 1.5.9：一行时耗，方便核对「外区歌单点开」到底慢在取数还是慢在渲染
             try {
-              coda.log.warn('AM 歌单详情：' + id + ' ' + tracksCat.length + ' 首 · ' + (Date.now() - tDetCat) + 'ms' +
+              lgWarn('AM 歌单详情：' + id + ' ' + tracksCat.length + ' 首 · ' + (Date.now() - tDetCat) + 'ms' +
                 (cachedCat ? (catFromDisk ? '（落盘）' : '（内存）') : '（网络）'));
             } catch (eDT) { }
             var totalDur = 0;
@@ -15276,7 +15412,7 @@ module.exports.activate = function (coda) {
               tracks = await pTracks;
             } catch (e) {
               tracks = [];   // 曲目拿不到也别让整页崩掉，歌单信息照样显示
-              coda.log.warn('AM 歌单详情：' + id + ' 曲目取不到 ' + (e && e.message));
+              lgWarn('AM 歌单详情：' + id + ' 曲目取不到 ' + (e && e.message));
               // 1.7.1：换区后的资料库副本 /tracks 会 404，但歌单本身在目录里还在。
               // 按目录 id 再取一次，点进去才不是空页。
               var catFb = '';
@@ -15291,7 +15427,7 @@ module.exports.activate = function (coda) {
                     quiet: true, query: { limit: '100' },
                   });
                   tracks = dataList(jFb2);
-                  coda.log.warn('AM 歌单详情：' + id + ' 改用目录 ' + catFb + ' 取到 ' + tracks.length + ' 首（' + (lastCatalogStorefront || '') + '）');
+                  lgWarn('AM 歌单详情：' + id + ' 改用目录 ' + catFb + ' 取到 ' + tracks.length + ' 首（' + (lastCatalogStorefront || '') + '）');
                 } catch (eFb2) { }
               }
             }
@@ -15417,7 +15553,7 @@ module.exports.activate = function (coda) {
             try { id = await resolveArtistIdByName(arName); } catch (eN) { id = ''; }
           }
           if (!id) {
-            try { coda.log.warn('AM 艺人页：没有可用的艺人 id（名字：' + (arName || '空') + '）'); } catch (eL3) { }
+            try { lgWarn('AM 艺人页：没有可用的艺人 id（名字：' + (arName || '空') + '）'); } catch (eL3) { }
             throw coda.sources.error('unsupported', '缺少艺人 id');
           }
           var json;
@@ -15425,7 +15561,7 @@ module.exports.activate = function (coda) {
             // 艺人资源默认只带 albums 关系，songs 要显式 include，否则艺人页一首歌都没有
             json = await catalogFetch('artists', id, { include: 'songs,albums' });
           } catch (e) {
-            coda.log.warn('AM 艺人页：' + id + ' 取详情失败 ' + (e && e.message));
+            lgWarn('AM 艺人页：' + id + ' 取详情失败 ' + (e && e.message));
             if (e && /404/.test(String(e.message))) {
               throw coda.sources.error('unsupported', '这个艺人在当前地区不可用');
             }
@@ -15445,10 +15581,10 @@ module.exports.activate = function (coda) {
             }
           }
           if (!item) {
-            coda.log.warn('AM 艺人页：' + id + (arName ? '（' + arName + '）' : '') + ' 在当前地区与美区都不可用');
+            lgWarn('AM 艺人页：' + id + (arName ? '（' + arName + '）' : '') + ' 在当前地区与美区都不可用');
             throw coda.sources.error('unsupported', '这个艺人在当前地区不可用');
           }
-          try { coda.log.warn('AM 艺人页：' + id + ' ' + ((item.attributes && item.attributes.name) || arName) + ' 打开正常'); } catch (eL) { }
+          try { lgWarn('AM 艺人页：' + id + ' ' + ((item.attributes && item.attributes.name) || arName) + ' 打开正常'); } catch (eL) { }
           var tracks = item.relationships && item.relationships.songs && item.relationships.songs.data || [];
           if (!tracks.length) {
             // 老接口忽略 include 的情况，退一步单独问一次歌曲列表
@@ -15666,11 +15802,11 @@ module.exports.activate = function (coda) {
               pendingRemember(id, cat, s); unlikedForget(id, cat);
               pendingMarkLocal(lc);
               try { localSongSet(s, true, { keepForever: true }); } catch (eLS1) { }
-              coda.log.warn('AM 收藏：' + lc + ' 账号区（' + acctSfNow + '）没有这只录音，只保存在本机');
+              lgWarn('AM 收藏：' + lc + ' 账号区（' + acctSfNow + '）没有这只录音，只保存在本机');
             } else {
               pendingForget(id, cat); pendingLocalClear(lc);
               try { localSongSet(s, false); } catch (eLS2) { }
-              coda.log.warn('AM 收藏：已取消本机收藏 ' + lc);
+              lgWarn('AM 收藏：已取消本机收藏 ' + lc);
             }
             return;
           }
@@ -15687,7 +15823,7 @@ module.exports.activate = function (coda) {
               try { await ratingsWrite(wcat, likedNow, winfo); done = true; viaRatings = true; }
               catch (e) {
                 firstErr = e;
-                coda.log.warn('AM 收藏：评分写入失败 ' + wcat + ' ' + (e && e.message) +
+                lgWarn('AM 收藏：评分写入失败 ' + wcat + ' ' + (e && e.message) +
                   ((e && e.body) ? ' ' + e.body : '') + '，改走 favorites');
                 if (ratingsVerdict(e) === 'closed') ratingsClose();
               }
@@ -15696,7 +15832,7 @@ module.exports.activate = function (coda) {
               try { await favoritesWrite(wcat, likedNow, winfo); done = true; }
               catch (e) {
                 firstErr = e;
-                coda.log.warn('AM 收藏：favorites 写入失败 ' + wcat + ' ' + (e && e.message) + ' ' + ((e && e.body) || ''));
+                lgWarn('AM 收藏：favorites 写入失败 ' + wcat + ' ' + (e && e.message) + ' ' + ((e && e.body) || ''));
               }
             }
             if (done) {
@@ -15716,7 +15852,7 @@ module.exports.activate = function (coda) {
                 favoritesWrite(wcat, likedNow, syncInfo).then(function () {
                   coda.log.info('AM 收藏：favorites 已同步 ' + wcat + (likedNow ? ' 加' : ' 取消'));
                 }).catch(function (e) {
-                  coda.log.warn('AM 收藏：favorites 没同步上 ' + wcat + ' ' + ((e && e.message) || ''));
+                  lgWarn('AM 收藏：favorites 没同步上 ' + wcat + ' ' + ((e && e.message) || ''));
                 });
               }
               // 服务器已经收下（200/204），就别再拿回读压着宿主等——一次 /tracks 在
@@ -15755,7 +15891,7 @@ module.exports.activate = function (coda) {
               }
               if (done2) {
                 try { catIdRemember(id, altCat); } catch (e) { }
-                coda.log.warn('AM 收藏：目录 id 跨区换算 ' + (wcat || '-') + ' → ' + altCat + '（当前区服）已写入');
+                lgWarn('AM 收藏：目录 id 跨区换算 ' + (wcat || '-') + ' → ' + altCat + '（当前区服）已写入');
                 if (likedNow) { pendingRemember(id, altCat, s); unlikedForget(id, altCat); watchRemember(id, altCat, s); }
                 else { pendingForget(id, altCat); unlikedRemember(id, altCat); watchForget(id, altCat); }
                 afterLikeWrite(likedNow, altCat, sIsrc, sFp);
@@ -15789,12 +15925,12 @@ module.exports.activate = function (coda) {
               if (liked) { pendingRemember(id, cat, s); unlikedForget(id, cat); watchRemember(id, cat, s); }
               else { pendingForget(id, cat); unlikedRemember(id, cat); watchForget(id, cat); }
               var verdict = state === null ? '未回读' : (state === !!liked ? '服务器已确认' : '服务器未变');
-              coda.log.warn('AM 收藏：rating ' + (liked ? 'like ' : 'unlike ') + cands[r] + ' · ' + verdict);
+              lgWarn('AM 收藏：rating ' + (liked ? 'like ' : 'unlike ') + cands[r] + ' · ' + verdict);
               afterLikeWrite(!!liked, cands[r], sIsrc, sFp);
               return;
             } catch (e) {
               ratingErr = e;
-              coda.log.warn('AM 收藏：rating 失败 ' + cands[r] + ' ' + (e && String(e.message)));
+              lgWarn('AM 收藏：rating 失败 ' + cands[r] + ' ' + (e && String(e.message)));
             }
           }
           // 评分走不通才退回「喜爱歌曲」歌单；两条都不行就老老实实报错。
@@ -15824,8 +15960,8 @@ module.exports.activate = function (coda) {
               var sf = await apiRaw('/v1/me/storefront');
               var lb = await apiRaw('/v1/me/library/songs', { query: { limit: '1' } });
               var lbt = ''; try { lbt = (await lb.text() || '').slice(0, 200); } catch (e2) {}
-              coda.log.warn('AM 诊断 storefront=' + sf.status + ' library=' + lb.status + ' ' + lbt);
-            } catch (e2) { coda.log.warn('AM 诊断失败 ' + (e2 && e2.message)); }
+              lgWarn('AM 诊断 storefront=' + sf.status + ' library=' + lb.status + ' ' + lbt);
+            } catch (e2) { lgWarn('AM 诊断失败 ' + (e2 && e2.message)); }
           }
           throw coda.sources.error('unsupported', '这首歌暂时收藏不了（Apple 拒绝了写入）');
         },
@@ -15871,7 +16007,7 @@ module.exports.activate = function (coda) {
         /** 歌单收藏：加入/移出资料库，写完回读一次确认，日志照实写 */
         async subscribePlaylist(pl, subscribed) {
           var id = keyOf(pl);
-          try { coda.log.warn('AM 歌单收藏：点击 ' + id + ' → ' + (subscribed ? '收藏' : '取消')); } catch (e) { }
+          try { lgWarn('AM 歌单收藏：点击 ' + id + ' → ' + (subscribed ? '收藏' : '取消')); } catch (e) { }
           if (!id) throw coda.sources.error('unsupported', '缺少歌单 id');
           var d = (pl && pl.data) || {};
           var libId = id.indexOf('p.') === 0 ? id : '';
@@ -15897,7 +16033,7 @@ module.exports.activate = function (coda) {
               if (!cat) {
                 // 真的没有目录来源：它是系统歌单（喜爱歌曲这类），本来就在库里，无需写入
                 countDirty = true;
-                coda.log.warn('AM 歌单收藏：' + id + '「' + title + '」没有目录 id，按已在资料库处理');
+                lgWarn('AM 歌单收藏：' + id + '「' + title + '」没有目录 id，按已在资料库处理');
                 return;
               }
             }
@@ -15909,9 +16045,9 @@ module.exports.activate = function (coda) {
               // 让两边的心对齐，资料库本身不用再写（再写会多一个副本）。
               try {
                 await api('/v1/me/favorites', { method: 'POST', query: { 'ids[playlists]': cat }, quiet: true });
-                coda.log.warn('AM 歌单收藏：' + cat + ' 已在资料库 ' + had[0] + ' · 补打 favorites 对齐原版');
+                lgWarn('AM 歌单收藏：' + cat + ' 已在资料库 ' + had[0] + ' · 补打 favorites 对齐原版');
               } catch (e) {
-                coda.log.warn('AM 歌单收藏：' + cat + ' 已在资料库 ' + had[0] + ' · 跳过写入');
+                lgWarn('AM 歌单收藏：' + cat + ' 已在资料库 ' + had[0] + ' · 跳过写入');
               }
               // 1.6.6：这里以前只补打 favorites 就 return，而这个账号的 favorites 是「200 但没落地」，
               // 结果歌单明明在资料库、星却一直是空心 —— 就是用户说的「点不了收藏」。
@@ -15927,7 +16063,7 @@ module.exports.activate = function (coda) {
             // 刚提交过、等 Apple 刷新：直接当成功，别再写一次
             if (plLikedFresh(cat)) {
               countDirty = true;
-              coda.log.warn('AM 歌单收藏：' + cat + ' 已提交，等 Apple 刷新列表');
+              lgWarn('AM 歌单收藏：' + cat + ' 已提交，等 Apple 刷新列表');
               return;
             }
             var addRes = null, addErr = null;
@@ -15941,7 +16077,7 @@ module.exports.activate = function (coda) {
                 favDone = true;
                 libPlIndex = null; libPlRowsCache = null;
               } catch (e) {
-                coda.log.warn('AM 歌单收藏：favorites 没写进去 ' + cat + ' ' + (e && e.message) + ((e && e.body) ? ' ' + e.body : ''));
+                lgWarn('AM 歌单收藏：favorites 没写进去 ' + cat + ' ' + (e && e.message) + ((e && e.body) ? ' ' + e.body : ''));
               }
             }
             if (favDone) {
@@ -15952,7 +16088,7 @@ module.exports.activate = function (coda) {
               countDirty = true;
               plBgConfirm(cat, title);
               plDetailForget('pl:' + cat);
-              coda.log.warn('AM 歌单收藏：已收藏 ' + cat + '「' + title + '」· favorites 已同步');
+              lgWarn('AM 歌单收藏：已收藏 ' + cat + '「' + title + '」· favorites 已同步');
               return;
             }
             // 正确姿势是 POST /v1/me/library?ids[playlists]=<目录id>；
@@ -15977,11 +16113,11 @@ module.exports.activate = function (coda) {
                   plPendingRemember(cat);
                   countDirty = true;
                   plDetailForget('pl:' + cat);
-                  coda.log.warn('AM 歌单收藏：' + cat + ' Apple 回「已存在」，按已收藏处理');
+                  lgWarn('AM 歌单收藏：' + cat + ' Apple 回「已存在」，按已收藏处理');
                   return;
                 }
                 addErr = e;
-                coda.log.warn('AM 歌单收藏：写入被拒 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
+                lgWarn('AM 歌单收藏：写入被拒 ' + (e && e.message) + ' ' + ((e && e.body) || ''));
               }
             }
             if (addErr) {
@@ -15991,7 +16127,7 @@ module.exports.activate = function (coda) {
               if (/40015|cloudlibrary|not.*subscrib|subscri/i.test(why)) msg = '当前账号没有资料库权限（未订阅），收藏不了';
               else if (/404|not.?found/i.test(why)) msg = '这个歌单在你账号所在地区不可用，收藏不了';
               else if (/403|forbidden/i.test(why)) msg = 'Apple 拒绝了这次收藏，请稍后再试';
-              coda.log.warn('AM 歌单收藏：' + cat + '「' + title + '」写入失败 ' + why);
+              lgWarn('AM 歌单收藏：' + cat + '「' + title + '」写入失败 ' + why);
               try { coda.ui.toast(msg); } catch (e) { }
               throw coda.sources.error('network', msg);
             }
@@ -16014,7 +16150,7 @@ module.exports.activate = function (coda) {
                 countDirty = true;
                 plDedupe(cat, idx);
                 plDetailForget('pl:' + cat);
-                coda.log.warn('AM 歌单收藏：已加入资料库 ' + cat + ' → ' + got[0] + ' · 服务器已确认');
+                lgWarn('AM 歌单收藏：已加入资料库 ' + cat + ' → ' + got[0] + ' · 服务器已确认');
                 return;
               }
               if (att < 2) await sleepMs(700);
@@ -16022,7 +16158,7 @@ module.exports.activate = function (coda) {
             // 三秒内列表还没刷新是常态，不能报错让人再点一次（再点就是副本）
             countDirty = true;
             plDetailForget('pl:' + cat);
-            coda.log.warn('AM 歌单收藏：已提交 ' + cat + '「' + title + '」· 列表刷新后自动显示');
+            lgWarn('AM 歌单收藏：已提交 ' + cat + '「' + title + '」· 列表刷新后自动显示');
             // 后台复核：Apple 有时几十秒才落库，也可能最终没落。落上了就转正，没落上就撤标记。
             (async function () {
               for (var bi = 0; bi < 6; bi++) {
@@ -16037,7 +16173,7 @@ module.exports.activate = function (coda) {
                     plLikedForget(cat);
                     plPendingForget(cat);
                     countDirty = true;
-                    coda.log.warn('AM 歌单收藏：已加入资料库 ' + cat + ' → ' + found[0] + ' · 后台复核通过');
+                    lgWarn('AM 歌单收藏：已加入资料库 ' + cat + ' → ' + found[0] + ' · 后台复核通过');
                     return;
                   }
                 } catch (e) { /* 网络抖一下就下一轮 */ }
@@ -16045,7 +16181,7 @@ module.exports.activate = function (coda) {
               plLikedForget(cat);
               plPendingForget(cat);
               countDirty = true;
-              coda.log.warn('AM 歌单收藏：Apple 最终没收录 ' + cat + '「' + title + '」· 标记已撤，可重试');
+              lgWarn('AM 歌单收藏：Apple 最终没收录 ' + cat + '「' + title + '」· 标记已撤，可重试');
             })();
             return;
           }
@@ -16067,7 +16203,7 @@ module.exports.activate = function (coda) {
           // （「国语流行不能取消收藏」的另一半原因就在这里）。
           if (!cat && title) cat = await catalogPlaylistByTitle(title);
           if (!cat) {
-            coda.log.warn('AM 歌单收藏：' + id + '「' + title + '」是系统收藏歌单，不能取消收藏');
+            lgWarn('AM 歌单收藏：' + id + '「' + title + '」是系统收藏歌单，不能取消收藏');
             throw coda.sources.error('unsupported', '「' + (title || '这个歌单') + '」是系统收藏歌单，不能取消收藏');
           }
           var favRemoved = false;
@@ -16078,7 +16214,7 @@ module.exports.activate = function (coda) {
               libPlIndex = null; libPlRowsCache = null;
             } catch (e) {
               if (!/404/.test(String(e && e.message))) {
-                coda.log.warn('AM 歌单收藏：favorites 取消没成 ' + cat + ' ' + (e && e.message));
+                lgWarn('AM 歌单收藏：favorites 取消没成 ' + cat + ' ' + (e && e.message));
               }
             }
           }
@@ -16098,7 +16234,7 @@ module.exports.activate = function (coda) {
               // 3.1.3：favorites 撤了、资料库也没副本，就该把本地镜像那一条一起清掉，
               // 否则它会在下一次刷新被「本地收藏补 N 个歌单」又补回来，卡片点不掉。
               try { localPlDropMirror(cat); if (libId) localPlDropMirror(libId); } catch (eD) { }
-              coda.log.warn('AM 歌单收藏：已取消 ' + cat + ' · favorites 已撤，资料库无副本，本地镜像已清');
+              lgWarn('AM 歌单收藏：已取消 ' + cat + ' · favorites 已撤，资料库无副本，本地镜像已清');
               return;
             }
             // 乐观标记还新鲜 = 刚提交、列表没刷新：直接撤掉标记当作已取消，别报错
@@ -16111,7 +16247,7 @@ module.exports.activate = function (coda) {
               if (libId) plDetailForget('p:' + libId);
               plMarkGone(id);
               if (libId) plMarkGone(libId);
-              coda.log.warn('AM 歌单收藏：' + cat + ' 已取消（列表未刷新，稍后核对）');
+              lgWarn('AM 歌单收藏：' + cat + ' 已取消（列表未刷新，稍后核对）');
               // 列表还没刷新时拿不到 p.xxx，后台补删几次，别让 Apple 侧留着这条
               (async function () {
                 for (var bi = 0; bi < 4; bi++) {
@@ -16123,7 +16259,7 @@ module.exports.activate = function (coda) {
                     for (var bj = 0; bj < found.length; bj++) {
                       try { await api('/v1/me/library/playlists/' + found[bj], { method: 'DELETE' }); } catch (e2) {}
                     }
-                    coda.log.warn('AM 歌单收藏：' + cat + ' 后台补删 ' + found.join(','));
+                    lgWarn('AM 歌单收藏：' + cat + ' 后台补删 ' + found.join(','));
                     return;
                   } catch (e3) { /* 网络抖一下就下一轮 */ }
                 }
@@ -16137,7 +16273,7 @@ module.exports.activate = function (coda) {
             try { await api('/v1/me/library/playlists/' + ids[k], { method: 'DELETE' }); }
             catch (e) {
               if (!/404/.test(String(e && e.message))) delFailed++;
-              coda.log.warn('AM 歌单收藏：移出 ' + ids[k] + ' 失败 ' + (e && e.message));
+              lgWarn('AM 歌单收藏：移出 ' + ids[k] + ' 失败 ' + (e && e.message));
             }
           }
           plPendingForget(cat);
@@ -16159,7 +16295,7 @@ module.exports.activate = function (coda) {
           if (!delFailed) {
             // 1.6.6：DELETE 已经回 204 就是 Apple 收下了，界面立刻熄星即可。
             // 以前这里还要回读列表最多 2 秒，取消收藏要等 5 秒才好。
-            coda.log.warn('AM 歌单收藏：已移出资料库 ' + ids.join(',') + ' · 服务器已接受，本地镜像已清');
+            lgWarn('AM 歌单收藏：已移出资料库 ' + ids.join(',') + ' · 服务器已接受，本地镜像已清');
             return;
           }
           // 有删除失败才需要回读确认，别把失败当成功
@@ -16174,7 +16310,7 @@ module.exports.activate = function (coda) {
           if (left.length) throw coda.sources.error('network', '歌单仍在资料库里（Apple 未确认移除）');
           for (var kd = 0; kd < ids.length; kd++) { plDetailForget('p:' + ids[kd]); plMarkGone(ids[kd]); }
           if (cat) plDetailForget('pl:' + cat);
-          coda.log.warn('AM 歌单收藏：已移出资料库 ' + ids.join(',') + ' · 服务器已确认');
+          lgWarn('AM 歌单收藏：已移出资料库 ' + ids.join(',') + ' · 服务器已确认');
         },
 
         /** 专辑加入资料库。实测唯一吃下的写法是 POST /v1/me/library?ids[albums]=<目录id>
@@ -16195,7 +16331,7 @@ module.exports.activate = function (coda) {
             var job = (async function () {
               var pre = await libraryAlbumMap(true);
               if (pre.byCat[cat]) {                 // 已经收藏过就别再 POST，Apple 会建重复条目
-                coda.log.warn('AM 专辑收藏：' + cat + ' 已在资料库 ' + pre.byCat[cat] + ' · 跳过写入');
+                lgWarn('AM 专辑收藏：' + cat + ' 已在资料库 ' + pre.byCat[cat] + ' · 跳过写入');
                 return;
               }
               await api('/v1/me/library', { method: 'POST', query: { 'ids[albums]': cat } });
@@ -16206,7 +16342,7 @@ module.exports.activate = function (coda) {
                 if (post.byCat[cat]) break;
                 await sleepMs(700);
               }
-              coda.log.warn('AM 专辑收藏：已加入资料库 ' + cat);
+              lgWarn('AM 专辑收藏：已加入资料库 ' + cat);
             })();
             albSubBusy[cat] = job;
             try { await job; } finally { delete albSubBusy[cat]; }
@@ -16241,7 +16377,7 @@ module.exports.activate = function (coda) {
           }
           libAlbIndex = null; albumRowsCache = null;
           if (left && delFailed) throw coda.sources.error('network', '专辑仍在资料库里（Apple 未确认移除）');
-          coda.log.warn('AM 专辑收藏：已移出资料库 ' + libId + (left ? '（列表过期，稍后再看）' : ' · 服务器已确认'));
+          lgWarn('AM 专辑收藏：已移出资料库 ' + libId + (left ? '（列表过期，稍后再看）' : ' · 服务器已确认'));
         },
 
         /** 专辑是否已在资料库（原版专辑页那个「已加入资料库」勾） */
@@ -16261,7 +16397,7 @@ module.exports.activate = function (coda) {
             body: { attributes: { name: nm } },
           });
           invalidatePlaylistCaches();
-          coda.log.warn('AM 歌单：已改名为「' + nm + '」');
+          lgWarn('AM 歌单：已改名为「' + nm + '」');
           return playlist({ id: pid, attributes: { name: nm } });
         },
 
@@ -16271,7 +16407,7 @@ module.exports.activate = function (coda) {
           if (pid.indexOf('p.') !== 0) throw coda.sources.error('unsupported', '只能删除自己资料库里的歌单');
           await api('/v1/me/library/playlists/' + pid, { method: 'DELETE' });
           invalidatePlaylistCaches();
-          coda.log.warn('AM 歌单：已删除 ' + pid);
+          lgWarn('AM 歌单：已删除 ' + pid);
         },
       },
     },
@@ -16288,7 +16424,7 @@ module.exports.activate = function (coda) {
   // 1.8.4：启动时把版本写进运行日志，装没装上新包一眼能看出来
   try {
     regionLoad();
-    coda.log.warn('Apple Music 插件 v' + PLUGIN_VERSION + ' 已加载（' + (FORCE_STOREFRONT ? regionLabel(FORCE_STOREFRONT) : (REGION_OVERRIDE ? '内容区 ' + regionLabel(REGION_OVERRIDE) : '跟随账号地区')) + '）');
+    lgWarn('Apple Music 插件 v' + PLUGIN_VERSION + ' 已加载（' + (FORCE_STOREFRONT ? regionLabel(FORCE_STOREFRONT) : (REGION_OVERRIDE ? '内容区 ' + regionLabel(REGION_OVERRIDE) : '跟随账号地区')) + '）');
     // 2.4.25：启动就把解析通道清单取回来（6 小时缓存），别等第一次取流才现等。
     // 2.9.8：改到「宿主空闲」时做——固定 2.5 秒正好撞在首屏和第一首上，七个脚本一起编译
     // 还会顺带打出五条连通性探测。现在空闲优先、最迟 4 秒补上；第一次取流仍然保证已编译。
@@ -16317,7 +16453,7 @@ module.exports.activate = function (coda) {
         exploreShelfSync(rows);
         exploreCacheSave(rows);
         try {
-          coda.log.warn('AM 探索：分行 ' + rows.length + ' 个（' + rows.slice(0, 5).map(function (r) { return r.title; }).join(' / ') + '）');
+          lgWarn('AM 探索：分行 ' + rows.length + ' 个（' + rows.slice(0, 5).map(function (r) { return r.title; }).join(' / ') + '）');
         } catch (e) { }
         if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } }
       }).catch(function () { });
@@ -16418,14 +16554,14 @@ module.exports.activate = function (coda) {
       }
       var ms = Date.now() - t0;
       try {
-        coda.log.warn('AM 收藏对账：云端 ' + cloud + ' 首 · 本机 ' + localN + ' 首 · 上行 ' + up +
+        lgWarn('AM 收藏对账：云端 ' + cloud + ' 首 · 本机 ' + localN + ' 首 · 上行 ' + up +
           (failed ? '（失败 ' + failed + '）' : '') + ' · 下行 ' + down + ' · 本区（' + (sfCur || '未定') +
           '）认回 ' + mapped + ' 首' + (deferred ? ' · 补写 ' + deferred + ' 首' : '') +
           ' · 共用 ' + ms + 'ms');
       } catch (e5) { }
       return { cloud: cloud, local: localN, up: up, down: down, failed: failed, mapped: mapped, deferred: deferred, sf: sfCur, ms: ms };
     } catch (e) {
-      try { coda.log.warn('AM 收藏对账：失败 ' + ((e && e.message) || '')); } catch (e6) { }
+      try { lgWarn('AM 收藏对账：失败 ' + ((e && e.message) || '')); } catch (e6) { }
       return null;
     } finally {
       favSyncBusy = false;
@@ -16448,7 +16584,7 @@ module.exports.activate = function (coda) {
           await api('/v1/me/favorites', { method: 'POST', query: { 'ids[songs]': chunk.join(',') }, quiet: true });
           songs += chunk.length;
         } catch (e) {
-          coda.log.warn('AM 本地迁移：歌曲批（' + chunk.length + ' 首）没写进去 ' + ((e && e.message) || ''));
+          lgWarn('AM 本地迁移：歌曲批（' + chunk.length + ' 首）没写进去 ' + ((e && e.message) || ''));
         }
       }
       var idsP = Object.keys(d0.pl || {});
@@ -16469,10 +16605,10 @@ module.exports.activate = function (coda) {
       invalidatePlaylistCaches();
       countDirty = true;
       localMarkMigrated(songs, pls);
-      coda.log.warn('AM 本地迁移：已推送 ' + songs + ' 首歌曲 / ' + pls + ' 个歌单到 Apple');
+      lgWarn('AM 本地迁移：已推送 ' + songs + ' 首歌曲 / ' + pls + ' 个歌单到 Apple');
       localToast('本地收藏已同步到 Apple Music');
     } catch (e) {
-      coda.log.warn('AM 本地迁移：失败 ' + ((e && e.message) || ''));
+      lgWarn('AM 本地迁移：失败 ' + ((e && e.message) || ''));
     } finally {
       localMigrateInFlight = false;
     }
@@ -16506,7 +16642,7 @@ module.exports.activate = function (coda) {
       // 免得把截断之外的喜欢误判成「原版已取消」。
       var trustS = migrated0 && remote.length > 0 && remote.length < 1200;
       if (!trustS && remote.length >= 1200) {
-        try { coda.log.warn('AM 本地镜像：喜欢列表可能不全（' + remote.length + ' 首），这轮不剪枝'); } catch (e) { }
+        try { lgWarn('AM 本地镜像：喜欢列表可能不全（' + remote.length + ' 首），这轮不剪枝'); } catch (e) { }
       }
       var goneS = 0;
       if (trustS) {
@@ -16524,8 +16660,8 @@ module.exports.activate = function (coda) {
       if (!goneS && JSON.stringify(next) === JSON.stringify(d.sg)) return;
       d.sg = next;
       localLibFlush();
-      if (goneS) { try { coda.log.warn('AM 本地镜像：清掉 ' + goneS + ' 首 Apple 侧已取消的喜欢'); } catch (e) { } }
-      coda.log.warn('AM 本地镜像：喜欢 ' + n + ' 首已同步到本地（过期后照旧显示）');
+      if (goneS) { try { lgWarn('AM 本地镜像：清掉 ' + goneS + ' 首 Apple 侧已取消的喜欢'); } catch (e) { } }
+      lgWarn('AM 本地镜像：喜欢 ' + n + ' 首已同步到本地（过期后照旧显示）');
     } catch (e) { }
   }
 
@@ -16704,11 +16840,11 @@ module.exports.activate = function (coda) {
             try { plMarkGone(pend[ry].pid); if (pend[ry].cat) plMarkGone(pend[ry].cat); } catch (eP) { }
             heldBack--; killed++;
           }
-          if (killed) { gone += killed; try { coda.log.warn('AM 资料库：探针确认 ' + killed + ' 个歌单 Apple 侧已不存在，清掉残留卡片'); } catch (eR) { } }
+          if (killed) { gone += killed; try { lgWarn('AM 资料库：探针确认 ' + killed + ' 个歌单 Apple 侧已不存在，清掉残留卡片'); } catch (eR) { } }
         } catch (eQ) { }
       }
-      if (gone) { try { coda.log.warn('AM 资料库：清掉 ' + gone + ' 个 Apple 侧已不存在的本地镜像歌单'); } catch (e) { } }
-      if (heldBack) { try { coda.log.warn('AM 资料库：本轮列表比本地短（' + remote.length + ' < ' + pidLocalN + '），' + heldBack + ' 个歌单待下轮再验'); } catch (e) { } }
+      if (gone) { try { lgWarn('AM 资料库：清掉 ' + gone + ' 个 Apple 侧已不存在的本地镜像歌单'); } catch (e) { } }
+      if (heldBack) { try { lgWarn('AM 资料库：本轮列表比本地短（' + remote.length + ' < ' + pidLocalN + '），' + heldBack + ' 个歌单待下轮再验'); } catch (e) { } }
       // 同一条歌单如果既按目录 id、又按 p.xxx 记过，留目录 id 那条
       var byTitle = {};
       var q;
@@ -16739,7 +16875,7 @@ module.exports.activate = function (coda) {
       try { coda.storage.set(likedPersistKey(), 'null'); } catch (e) { }
       try { coda.storage.set(favPersistKey(), 'null'); } catch (e) { }
       localToast(on ? '已收藏（本地）' : '已取消收藏（本地）');
-      try { coda.log.warn('AM 收藏：本地记账 ' + (on ? 'like ' : 'unlike ') + localSongKeyOf(s) + '（非会员）'); } catch (e) { }
+      try { lgWarn('AM 收藏：本地记账 ' + (on ? 'like ' : 'unlike ') + localSongKeyOf(s) + '（非会员）'); } catch (e) { }
       // 1.7.1：已确认非会员就不再往 Apple 打——那些请求必然 40015，只会刷一屏红日志
       return;
     }
@@ -16756,7 +16892,7 @@ module.exports.activate = function (coda) {
         // 会员态取消一个「只在本地账里」的歌：Apple 那边本来就没有，清掉本地记录就算完成
         if (!on && localSongLiked(s)) {
           localSongSet(s, false);
-          coda.log.warn('AM 收藏：会员态清掉本地记录 ' + localSongKeyOf(s));
+          lgWarn('AM 收藏：会员态清掉本地记录 ' + localSongKeyOf(s));
           return;
         }
         if (on && !localFallbackAllowed(e)) throw e;
@@ -16767,7 +16903,7 @@ module.exports.activate = function (coda) {
       try { coda.storage.set(likedPersistKey(), 'null'); } catch (e2) { }
       try { coda.storage.set(favPersistKey(), 'null'); } catch (e2) { }
       localToast(on ? '已收藏（本地）' : '已取消收藏（本地）');
-      try { coda.log.warn('AM 收藏：Apple 拒绝写入，已记到本地 ' + (on ? 'like ' : 'unlike ') + localSongKeyOf(s)); } catch (e2) { }
+      try { lgWarn('AM 收藏：Apple 拒绝写入，已记到本地 ' + (on ? 'like ' : 'unlike ') + localSongKeyOf(s)); } catch (e2) { }
     }
   };
 
@@ -16780,7 +16916,7 @@ module.exports.activate = function (coda) {
     if (localKnownMember() === false && localPlSet(pl, on)) {
       localResetMigrated();
       localToast(on ? ('已收藏到「' + localPlTitle(pl && pl.title) + '」') : '已取消收藏（本地）');
-      try { coda.log.warn('AM 歌单收藏：本地记账 ' + localPlKeyOf(pl) + ' → ' + (on ? '收藏' : '取消')); } catch (e) { }
+      try { lgWarn('AM 歌单收藏：本地记账 ' + localPlKeyOf(pl) + ' → ' + (on ? '收藏' : '取消')); } catch (e) { }
       // 1.2.0：收藏这一下宿主没带曲目数，先补一次再返回，音乐库卡片就不会是「0 首」
       if (on) {
         try {
@@ -16806,7 +16942,7 @@ module.exports.activate = function (coda) {
           localPlSet(pl, false);
           countDirty = true;
           invalidatePlaylistCaches();
-          coda.log.warn('AM 歌单收藏：会员态清掉本地记录 ' + localPlKeyOf(pl));
+          lgWarn('AM 歌单收藏：会员态清掉本地记录 ' + localPlKeyOf(pl));
           return;
         }
         if (on && !localFallbackAllowed(e)) throw e;
@@ -16814,7 +16950,7 @@ module.exports.activate = function (coda) {
       if (!localFallbackAllowed(e)) throw e;
       if (!localPlSet(pl, on)) throw e;
       localToast(on ? ('已收藏到「' + localPlTitle(pl && pl.title) + '」') : '已取消收藏（本地）');
-      try { coda.log.warn('AM 歌单收藏：Apple 拒绝写入，已记到本地 ' + localPlKeyOf(pl)); } catch (e2) { }
+      try { lgWarn('AM 歌单收藏：Apple 拒绝写入，已记到本地 ' + localPlKeyOf(pl)); } catch (e2) { }
       if (on) {
         try {
           var pr2 = localPlEnrich(localPlKeyOf(pl));
@@ -16836,7 +16972,7 @@ module.exports.activate = function (coda) {
       var last = logOnceAt[key];
       if (last && last.n === norm && now - last.at < (windowMs || 60000)) return;
       logOnceAt[key] = { at: now, m: msg, n: norm };
-      coda.log.warn(msg);
+      lgWarn(msg);
     } catch (eLO) { }
   }
 
@@ -16941,7 +17077,7 @@ module.exports.activate = function (coda) {
         if (cv && !e0.coverUrl) { e0.coverUrl = cv; ch = 1; }
         if (ch) {
           localLibFlush();
-          try { coda.log.warn('AM 本地歌单：已补上曲目数 ' + c + ' → ' + n); } catch (e3) { }
+          try { lgWarn('AM 本地歌单：已补上曲目数 ' + c + ' → ' + n); } catch (e3) { }
         }
       } catch (e) { }
     });
@@ -17000,7 +17136,7 @@ module.exports.activate = function (coda) {
       out.push(rows[i]);
     }
     if (merged) {
-      try { coda.log.warn('AM 资料库：合并 ' + merged + ' 个同内容歌单（不同区服语言名）'); } catch (e) { }
+      try { lgWarn('AM 资料库：合并 ' + merged + ' 个同内容歌单（不同区服语言名）'); } catch (e) { }
     }
     return out;
   }
@@ -17110,11 +17246,11 @@ module.exports.activate = function (coda) {
     var cur = '';
     try { cur = String((await storefront()) || ''); } catch (e) { }
     try {
-      coda.log.warn('Apple Music 插件，让音乐无国界。切区只换「能看到哪些内容」，资料库、收藏、推荐仍属于你自己的账号，不用那个区的 Apple ID、订阅或代理。');
-      coda.log.warn('换区（常用）：' + REGION_HINT_COMMON);
-      coda.log.warn('换区（其他）：' + REGION_HINT_MORE);
-      coda.log.warn('换区（其他）：' + REGION_HINT_MORE2);
-      coda.log.warn('换区（语法）：只写区名就切（「国区」「港区」「/jp」）；「跟随」回账号地区；区名后面带歌名（「港区 陈奕迅」）按普通搜索走，不切区。当前内容区：' + (cur || '跟随账号'));
+      lgWarn('Apple Music 插件，让音乐无国界。切区只换「能看到哪些内容」，资料库、收藏、推荐仍属于你自己的账号，不用那个区的 Apple ID、订阅或代理。');
+      lgWarn('换区（常用）：' + REGION_HINT_COMMON);
+      lgWarn('换区（其他）：' + REGION_HINT_MORE);
+      lgWarn('换区（其他）：' + REGION_HINT_MORE2);
+      lgWarn('换区（语法）：只写区名就切（「国区」「港区」「/jp」）；「跟随」回账号地区；区名后面带歌名（「港区 陈奕迅」）按普通搜索走，不切区。当前内容区：' + (cur || '跟随账号'));
     } catch (e3) { }
     showHintLines([
       '换区｜让音乐无国界 · 当前 ' + (cur ? cur.toUpperCase() : '跟随账号'),
@@ -17149,7 +17285,7 @@ module.exports.activate = function (coda) {
       var nSel = Number(pick[2]);
       var itSel = MENU_TUTORIAL[nSel - 1];
       if (!itSel) return true;
-      try { coda.log.warn('教程 ' + nSel + '｜' + itSel[0] + '：' + itSel[1]); } catch (eS) { }
+      try { lgWarn('教程 ' + nSel + '｜' + itSel[0] + '：' + itSel[1]); } catch (eS) { }
       var chunks = [];
       try {
         var parts = [];
@@ -17191,7 +17327,7 @@ module.exports.activate = function (coda) {
     // 2.4.29：写「菜单」只报当前开关状态，不再把整套教程刷进运行日志
     //（用户要的是状态，不是说明书；单条教程仍可用「菜单 1」…「菜单 8」按需看）。
     var stateLine = '现在：内容区 ' + (cur ? cur.toUpperCase() : '跟随账号') + ' · 狂暴 ' + onOff(rageNow);
-    try { coda.log.warn(stateLine); } catch (e0) { }
+    try { lgWarn(stateLine); } catch (e0) { }
     showHintLines(['菜单｜' + stateLine.replace(/^现在：/, '')]);
     return true;
   }
@@ -17208,7 +17344,7 @@ module.exports.activate = function (coda) {
     if (!explicit && Date.now() - fuzzyCmdAt < 2500) return true;
     fuzzyCmdAt = Date.now();
     // 2.6.0：播放端不再跨源匹配，这个开关没有作用对象了，回一句就完
-    try { coda.log.warn('模糊：已停用（跨源匹配已内置）'); } catch (e) { }
+    try { lgWarn('模糊：已停用（跨源匹配已内置）'); } catch (e) { }
     try { coda.ui.toast('模糊：已停用（跨源匹配已内置）'); } catch (e2) { }
     return true;
   }
@@ -17226,7 +17362,7 @@ module.exports.activate = function (coda) {
     var on = raw === '开狂暴' ? true : raw === '关狂暴' ? false : !rageOn();
     rageSet(on);
     try {
-      coda.log.warn('探索：狂暴模式 ' + (on ? '已打开（每个分类各占一行、不限行数、每行不截条数）' : '已关闭（整页约 50 个歌单）'));
+      lgWarn('探索：狂暴模式 ' + (on ? '已打开（每个分类各占一行、不限行数、每行不截条数）' : '已关闭（整页约 50 个歌单）'));
     } catch (e) { }
     try { coda.ui.toast(on ? '狂暴模式：开（探索页分类全量铺开）' : '狂暴模式：关（整页约 50 个歌单）'); } catch (e2) { }
     // 规则变了，把货架清单重排一次并让宿主重取，回到探索页就是新结构
@@ -17234,7 +17370,7 @@ module.exports.activate = function (coda) {
       exploreShelfSync(rows);
       exploreCacheSave(rows);
       if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e3) { } }
-      try { coda.log.warn('探索：已按' + (on ? '狂暴' : '适度') + '重排 ' + rows.length + ' 行'); } catch (e4) { }
+      try { lgWarn('探索：已按' + (on ? '狂暴' : '适度') + '重排 ' + rows.length + ' 行'); } catch (e4) { }
     }).catch(function () { });
     return true;
   }
@@ -17257,7 +17393,7 @@ module.exports.activate = function (coda) {
     var artist = String(parts[1] || '').trim();
     var sec = Number(parts[2]) || 0;
     if (!title) {
-      try { coda.log.warn('[匹配自检] 用法：测匹配 歌名|艺人|时长秒，例如「测匹配 晴天|周杰伦|269」'); } catch (e0) { }
+      try { lgWarn('[匹配自检] 用法：测匹配 歌名|艺人|时长秒，例如「测匹配 晴天|周杰伦|269」'); } catch (e0) { }
       try { coda.ui.toast('用法：测匹配 歌名|艺人|时长秒'); } catch (e1) { }
       return true;
     }
@@ -17270,7 +17406,7 @@ module.exports.activate = function (coda) {
     };
     var want = relayWant(item);
     if (!want) {
-      try { coda.log.warn('[匹配自检] 歌名解析不出键：' + title); } catch (e3) { }
+      try { lgWarn('[匹配自检] 歌名解析不出键：' + title); } catch (e3) { }
       return true;
     }
     var bare = relayToSimplified(relayStripVersion(want.title)).replace(/\s+/g, ' ').trim();
@@ -17286,9 +17422,9 @@ module.exports.activate = function (coda) {
     }
     for (var k in by) { if (Object.prototype.hasOwnProperty.call(by, k)) byTxt.push(k + by[k]); }
     try {
-      coda.log.warn('[匹配自检] 要找「' + want.title + '」· 艺人 ' + ((want.artists || []).join('+') || '无') +
+      lgWarn('[匹配自检] 要找「' + want.title + '」· 艺人 ' + ((want.artists || []).join('+') || '无') +
         ' · ' + (want.ms > 0 ? Math.round(want.ms / 1000) + 's' : '无时长'));
-      coda.log.warn('[匹配自检] 搜 ' + queries.length + ' 句（' + queries.join(' / ') + '）· 池 ' + pool.length +
+      lgWarn('[匹配自检] 搜 ' + queries.length + ' 句（' + queries.join(' / ') + '）· 池 ' + pool.length +
         ' 条（' + (byTxt.join('/') || '全空') + '）· ' + (Date.now() - t0) + 'ms');
     } catch (e5) { }
     var scored = [], exact = 0, artistOk = 0;
@@ -17313,13 +17449,13 @@ module.exports.activate = function (coda) {
     var passed = 0;
     for (var q1 = 0; q1 < scored.length; q1++) { if (scored[q1].score >= 0) passed++; }
     try {
-      coda.log.warn('[匹配自检] 同名 exact ' + exact + ' 条 · 艺人命中 ' + artistOk + ' 条 · 过门 ' + passed + ' 条');
+      lgWarn('[匹配自检] 同名 exact ' + exact + ' 条 · 艺人命中 ' + artistOk + ' 条 · 过门 ' + passed + ' 条');
     } catch (e9) { }
     // 3.8.4：不给艺人时「同名」根本不算证据——《长城》这种名字不同歌手各有一首，
     // 判定会挑到别人的《长城》还报「能放」。这里必须把话说明白。
     if (!artist && exact > 1) {
       try {
-        coda.log.warn('[匹配自检] ⚠ 没给艺人：同名 ' + exact + ' 条里可能有别的歌（同名不同曲），' +
+        lgWarn('[匹配自检] ⚠ 没给艺人：同名 ' + exact + ' 条里可能有别的歌（同名不同曲），' +
           '下面的「能放」未必是你要的那一首；要确认请再跑一次「测匹配 歌名|艺人|时长秒」');
       } catch (eA0) { }
     }
@@ -17330,7 +17466,7 @@ module.exports.activate = function (coda) {
           : (!s.aOk ? '艺人不是本尊'
             : (s.ver ? ('版本 ' + s.ver) : '时长/版本这类门')));
       try {
-        coda.log.warn('[匹配自检] ' + (s.score >= 0 ? '✓' : '×') + ' ' + why + ' · ' +
+        lgWarn('[匹配自检] ' + (s.score >= 0 ? '✓' : '×') + ' ' + why + ' · ' +
           relayProviderName(s.cand.provider) + '《' + s.cand.title + '》' +
           ((s.cand.artists || []).join('+') || '无署名') + ' · ' +
           (s.cand.ms > 0 ? Math.round(s.cand.ms / 1000) + 's' : '无时长') +
@@ -17348,7 +17484,7 @@ module.exports.activate = function (coda) {
       }
       if (near) {
         try {
-          coda.log.warn('[匹配自检] 结论：架子上没有同一条录音 —— 最近的一条是 ' +
+          lgWarn('[匹配自检] 结论：架子上没有同一条录音 —— 最近的一条是 ' +
             relayProviderName(near.cand.provider) + '《' + near.cand.title + '》' +
             ((near.cand.artists || []).join('+') || '无署名') + ' · ' +
             (near.cand.ms > 0 ? Math.round(near.cand.ms / 1000) + 's' : '无时长') +
@@ -17356,7 +17492,7 @@ module.exports.activate = function (coda) {
             '，署名和时长都跟这首对不上，判成另一首歌');
         } catch (e11a) { }
       } else {
-        try { coda.log.warn('[匹配自检] 结论：架子上没有同一条录音，连同名候选都没有（不是通道的事，换源也拿不到）'); } catch (e11) { }
+        try { lgWarn('[匹配自检] 结论：架子上没有同一条录音，连同名候选都没有（不是通道的事，换源也拿不到）'); } catch (e11) { }
       }
       try { coda.ui.toast('匹配自检：平台没有这条录音'); } catch (e12) { }
       return true;
@@ -17371,7 +17507,7 @@ module.exports.activate = function (coda) {
       // 结果播放时照样对不上。措辞必须改成「能出声 ≠ 这首」。
       var sure = !!(artist || sec);
       try {
-        coda.log.warn('[匹配自检] 结论：' + (sure ? '能放 —— ' : '这条能出声，但没法确认是这首 —— ') +
+        lgWarn('[匹配自检] 结论：' + (sure ? '能放 —— ' : '这条能出声，但没法确认是这首 —— ') +
           relayProviderName(best.cand.provider) +
           '《' + best.cand.title + '》' + ((best.cand.artists || []).join('+') || '无署名') + ' → ' +
           (got.ch || '?') + ' ' + (got.tier || '') +
@@ -17382,7 +17518,7 @@ module.exports.activate = function (coda) {
       try { coda.ui.toast(sure ? ('匹配自检：能放（' + (got.tier || '') + '）') : '匹配自检：能出声，但未必是这首'); } catch (e15) { }
     } else {
       try {
-        coda.log.warn('[匹配自检] 结论：认出来了但没拿到地址 —— ' + relayProviderName(best.cand.provider) +
+        lgWarn('[匹配自检] 结论：认出来了但没拿到地址 —— ' + relayProviderName(best.cand.provider) +
           '《' + best.cand.title + '》· 通道 ' + relayAltNote());
       } catch (e16) { }
       try { coda.ui.toast('匹配自检：认出来了但通道没给地址'); } catch (e17) { }
@@ -17587,8 +17723,8 @@ module.exports.activate = function (coda) {
       if (only && st.rows[i].name === only) rowOnly = st.rows[i];
     }
     try {
-      coda.log.warn('缓存（只读统计，不动数据）：共 ' + st.keys + ' 个键 · 已用 ' + sizeLabel(st.total) + '（' + st.total + ' B）· 枚举方式 ' + localKeySrc);
-      for (var j = 0; j < st.rows.length; j++) coda.log.warn('缓存：' + st.rows[j].log);
+      lgWarn('缓存（只读统计，不动数据）：共 ' + st.keys + ' 个键 · 已用 ' + sizeLabel(st.total) + '（' + st.total + ' B）· 枚举方式 ' + localKeySrc);
+      for (var j = 0; j < st.rows.length; j++) lgWarn('缓存：' + st.rows[j].log);
     } catch (e2) { }
     // 只看某一组（联想词点进来）：一句话说清，不用再等第二句
     if (only) {
@@ -17745,7 +17881,7 @@ module.exports.activate = function (coda) {
         if (fav.failed) msg += '（' + fav.failed + ' 首没写进）';
         msg += ' · ' + (fav.ms / 1000).toFixed(1) + ' 秒';
       }
-      try { coda.log.warn('AM 资料库：手动同步完成 ' + msg); } catch (e) { }
+      try { lgWarn('AM 资料库：手动同步完成 ' + msg); } catch (e) { }
       try { coda.ui.toast(msg); } catch (e2) { }
     }).catch(function (e) {
       try { coda.ui.toast('重建失败：' + ((e && e.message) || '')); } catch (e2) { }
@@ -17760,7 +17896,7 @@ module.exports.activate = function (coda) {
     catch (e) {
       remoteErr = e;
       if (e && e.code === 'auth-required') throw e;
-      try { coda.log.warn('AM 资料库：Apple 侧读取失败，改用本地收藏 ' + ((e && e.message) || '')); } catch (e2) { }
+      try { lgWarn('AM 资料库：Apple 侧读取失败，改用本地收藏 ' + ((e && e.message) || '')); } catch (e2) { }
     }
     // 1.3.6：宿主列表可能少给（刚换区 / 资料库刚变 / 分页），直连 Apple 再取一次做并集
     if (!remoteErr) {
@@ -17791,14 +17927,14 @@ module.exports.activate = function (coda) {
             remote.push(extra[ex]);
             addedUp++;
           }
-          if (addedUp) coda.log.warn('AM 资料库：直连 Apple 补上宿主漏报的 ' + addedUp + ' 个歌单（Apple 侧 ' + extra.length + ' 个）');
+          if (addedUp) lgWarn('AM 资料库：直连 Apple 补上宿主漏报的 ' + addedUp + ' 个歌单（Apple 侧 ' + extra.length + ' 个）');
         }
         // 诊断行：三个数一对，谁少了一眼看得出来（60 秒最多一条）
         if (Date.now() - libDiagAt > 60000) {
           libDiagAt = Date.now();
           var mirN = 0;
           for (var kn in dMir.pl) { if (dMir.pl[kn]) mirN++; }
-          coda.log.warn('AM 资料库：账号 ' + acctId() + ' · Apple 侧 ' + remote.length + ' 个 · 本地镜像 ' + mirN + ' 个');
+          lgWarn('AM 资料库：账号 ' + acctId() + ' · Apple 侧 ' + remote.length + ' 个 · 本地镜像 ' + mirN + ' 个');
         }
       } catch (e) { }
     }
@@ -17882,8 +18018,8 @@ module.exports.activate = function (coda) {
     out = plDedupeSameContent(out);
     // 1.7.3：卡名跟当前内容区服走（数据来自上面那层按区服取好的缓存；没查过的排后台）
     try { plNamesApply(out); plNamesKick(out); } catch (eNm) { }
-    if (added || favRow) {
-      try { coda.log.warn('AM 资料库：本地收藏补 ' + added + ' 个歌单（共 ' + out.length + '）'); } catch (e) { }
+    if (added) {
+      try { lgWarn('AM 资料库：本地收藏补 ' + added + ' 个歌单（共 ' + out.length + '）'); } catch (e) { }
     }
     return out;
   };
@@ -17941,7 +18077,7 @@ module.exports.activate = function (coda) {
       try {
         out = await __getPlaylistDetail.call(this, { id: 'pl.' + cat, data: { catalogId: cat } });
       } catch (e) {
-        try { coda.log.warn('AM 本地歌单：目录取不到，用本地记录 ' + cat + ' ' + ((e && e.message) || '')); } catch (e2) { }
+        try { lgWarn('AM 本地歌单：目录取不到，用本地记录 ' + cat + ' ' + ((e && e.message) || '')); } catch (e2) { }
         // 1.8.6：会员期这条本地歌单在 Apple 目录里已经 404（原版删了 / 下架），说明收藏源已不存在，
         // 本地镜像跟着清掉，别在音乐库里留一张 0 首的空卡片。
         if (localKnownMember() === true && /404/.test(String((e && e.message) || ''))) {
@@ -17951,13 +18087,13 @@ module.exports.activate = function (coda) {
             var pu = { sf: '', gone: false };
             try { pu = await plTruthProbe(cat, '', 2200); } catch (ep) { pu = { sf: '', gone: false }; }
             if (pu && pu.sf) {
-              try { coda.log.warn('AM 本地歌单：' + cat + ' 在 ' + pu.sf + ' 区还在，记下来源区服'); } catch (e4a) { }
+              try { lgWarn('AM 本地歌单：' + cat + ' 在 ' + pu.sf + ' 区还在，记下来源区服'); } catch (e4a) { }
             } else if (!pu || !pu.gone) {
-              try { coda.log.warn('AM 本地歌单：' + cat + ' 404 且区服不明，先保留卡片'); } catch (e4) { }
+              try { lgWarn('AM 本地歌单：' + cat + ' 404 且区服不明，先保留卡片'); } catch (e4) { }
             } else {
               var strikeU = pl404Strike(cat);
               if (strikeU < 2) {
-                try { coda.log.warn('AM 本地歌单：' + cat + ' 各区都 404（第 ' + strikeU + ' 次），先留着卡片'); } catch (e4b) { }
+                try { lgWarn('AM 本地歌单：' + cat + ' 各区都 404（第 ' + strikeU + ' 次），先留着卡片'); } catch (e4b) { }
               } else {
                 try {
                   plMarkGone(id);
@@ -17965,14 +18101,14 @@ module.exports.activate = function (coda) {
                   var pmU = plMapAll(), pkU;
                   for (pkU in pmU) { if (String(pmU[pkU]) === cat) { plMarkGone(pkU); break; } }
                   localPlDropMirror(cat);
-                  coda.log.warn('AM 本地歌单：' + cat + ' 各区连续 404，清掉本地收藏');
+                  lgWarn('AM 本地歌单：' + cat + ' 各区连续 404，清掉本地收藏');
                 } catch (e4c) { }
               }
             }
           } else {
             var strikeN = pl404Strike(cat);
             if (strikeN < 2) {
-              try { coda.log.warn('AM 本地歌单：' + cat + ' 在 ' + catSfGet(cat) + ' 区 404（第 1 次），先留着卡片'); } catch (e5) { }
+              try { lgWarn('AM 本地歌单：' + cat + ' 在 ' + catSfGet(cat) + ' 区 404（第 1 次），先留着卡片'); } catch (e5) { }
             } else {
               try {
                 plMarkGone(id);
@@ -17980,7 +18116,7 @@ module.exports.activate = function (coda) {
                 var pmAll = plMapAll(), pk;
                 for (pk in pmAll) { if (String(pmAll[pk]) === cat) { plMarkGone(pk); break; } }
                 localPlDropMirror(cat);
-                coda.log.warn('AM 本地歌单：' + cat + ' 在 ' + catSfGet(cat) + ' 区连续 404，清掉本地收藏');
+                lgWarn('AM 本地歌单：' + cat + ' 在 ' + catSfGet(cat) + ' 区连续 404，清掉本地收藏');
               } catch (e3) { }
             }
           }
@@ -18014,12 +18150,12 @@ module.exports.activate = function (coda) {
       var goneL = /404/.test(emL) || (eL && eL.code === 'not-found') || /不在你的资料库/.test(emL);
       if (id.indexOf('p.') === 0 && goneL && localKnownMember() === true) {
         if (pl404Strike(id) < 2) {
-          try { coda.log.warn('AM 资料库：' + id + ' 404（第 1 次），先留着镜像'); } catch (e6) { }
+          try { lgWarn('AM 资料库：' + id + ' 404（第 1 次），先留着镜像'); } catch (e6) { }
         } else {
           try {
             plMarkGone(id);
             localPlDropMirror(id);
-            coda.log.warn('AM 资料库：' + id + ' 在 Apple 侧已删除，清掉本地镜像');
+            lgWarn('AM 资料库：' + id + ' 在 Apple 侧已删除，清掉本地镜像');
           } catch (e) { }
         }
       }
@@ -18053,7 +18189,7 @@ module.exports.activate = function (coda) {
             try {
               res.playlist.trackCount = Math.max(Number(res.playlist.trackCount || 0), res.songs.length);
             } catch (eTC) { }
-            coda.log.warn('AM 收藏：喜爱歌曲歌单页补上 ' + mergedL.added + ' 首本机收藏（服务端没有这几条' +
+            lgWarn('AM 收藏：喜爱歌曲歌单页补上 ' + mergedL.added + ' 首本机收藏（服务端没有这几条' +
               (mergedL.localLib ? ' · 其中本地库常驻 ' + mergedL.localLib + ' 首' : '') + '）');
           }
         }
