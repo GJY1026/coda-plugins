@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '4.9.6';
+var PLUGIN_VERSION = '4.9.7';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -7527,6 +7527,34 @@ module.exports.activate = function (coda) {
     try { relayLruTrim(countCache, 1500); } catch (eT4) { }
     try { relayLruTrim(ratingCache, 2000); } catch (eT5) { }
     try { relayLruTrim(libLibCache, 1200); } catch (eT6) { }
+    // 4.9.7：relayHiCache 以前只在再次命中同一首时才清过期条目，播过大量不同歌曲后
+    // 失效的 24bit 条目会一直挂在内存里。先扫掉过期的，再按 LRU 封顶，与落盘上限对齐。
+    try {
+      for (var hk in relayHiCache) {
+        if (!Object.prototype.hasOwnProperty.call(relayHiCache, hk)) continue;
+        if (now - ((relayHiCache[hk] && relayHiCache[hk].at) || 0) >= RELAY_OK_MS) delete relayHiCache[hk];
+      }
+      relayLruTrim(relayHiCache, 160);
+    } catch (eT7) { }
+    // 4.9.7：负缓存/跨区标题记忆都有 TTL，但以前只在再次命中同一首时才被动清，
+    // 长期运行会残留过期条目。这里按各自 TTL 主动扫掉，30 秒一次、每条只做一次时间比较。
+    try {
+      var sweepTs = function (map, ttl) {
+        for (var mk in map) {
+          if (!Object.prototype.hasOwnProperty.call(map, mk)) continue;
+          var mv = map[mk], at = (mv && typeof mv === 'object') ? mv.at : mv;
+          if (now - (at || 0) >= ttl) delete map[mk];
+        }
+      };
+      sweepTs(qsMiss, QS_MISS_MS);
+      sweepTs(amllMiss, AMLL_MISS_MS);
+      sweepTs(amllBad, AMLL_BAD_MS);
+      sweepTs(lrcRedMiss, LRCRED_MISS_MS);
+      sweepTs(relayTitleMemo, 30 * 60 * 1000);
+      // artMissLogged 只用于防重复日志、无 TTL，按条目数封顶即可
+      var amk = Object.keys(artMissLogged);
+      if (amk.length > 400) for (var ai = 0; ai < amk.length - 400; ai++) delete artMissLogged[amk[ai]];
+    } catch (eT8) { }
   }
 
   function relayLruTrim(map, cap) {
@@ -7620,6 +7648,11 @@ module.exports.activate = function (coda) {
     if (o.redirect) init.redirect = o.redirect;
     if (o.body) init.body = o.body;
     var budget = init.timeout;
+    // 4.9.7：辅助验链请求（HEAD/Range 探活）在整首额度见底时不再发出，避免实际请求数
+    // 突破软预算。核心取流请求不受限；探活跳过会让调用方走 unverified 放行的安全降级。
+    if (o.aux) {
+      try { if (relayLeftReq() <= 2) return { status: 0, ok: false, json: null, text: '', location: '', error: new Error('aux skipped') }; } catch (eA) { }
+    }
     relayReqN++;
     var resp;
     try {
@@ -9035,7 +9068,7 @@ module.exports.activate = function (coda) {
       var mlen = Number(r.length) || 0;
       if (!mlen && Number(cand.ms) > 90000) {
         try {
-          var hp = await relayFetch(mu, { method: 'HEAD', timeout: Math.min(Number(timeoutMs) || 4000, 1600) });
+          var hp = await relayFetch(mu, { method: 'HEAD', timeout: Math.min(Number(timeoutMs) || 4000, 1600), aux: true });
           mlen = Number(hp.length) || 0;
         } catch (eMp) { mlen = 0; }
       }
@@ -9120,7 +9153,7 @@ module.exports.activate = function (coda) {
     // 拿到就一并过「广告/片段」闸门（128k 下 30 秒的广告条只有 ~470KB）。
     if (!len && Number(cand.ms) > 90000) {
       try {
-        var kh = await relayFetch(url, { method: 'HEAD', timeout: Math.min(Number(timeoutMs) || 8000, 1600) });
+        var kh = await relayFetch(url, { method: 'HEAD', timeout: Math.min(Number(timeoutMs) || 8000, 1600), aux: true });
         len = Number(kh.length) || 0;
       } catch (eKh) { len = 0; }
     }
@@ -10567,7 +10600,7 @@ module.exports.activate = function (coda) {
     var budget = Math.max(900, Math.min(Number(tmo) || LX_PROBE_MS, LX_PROBE_MS));
     var seen = 0;
     try {
-      var head = await relayFetch(url, { method: 'HEAD', timeout: budget });
+      var head = await relayFetch(url, { method: 'HEAD', timeout: budget, aux: true });
       // 4.7.7：HEAD 顺手就把大小带回来（content-length），别等下面 lxMeta 再叩一次同一颗头。
       if (head.status >= 200 && head.status < 400) return { ok: true, status: head.status, url: url, bytes: Number(head.length) || 0 };
       seen = head.status || 0;
@@ -10580,6 +10613,7 @@ module.exports.activate = function (coda) {
         method: 'GET',
         headers: { 'Range': 'bytes=0-1023', 'Accept': '*/*', 'User-Agent': RELAY_UA_PLAYER },
         timeout: budget,
+        aux: true,
       });
       if (got.status >= 200 && got.status < 400) {
         // 206 的 content-length 只是这一小段的长度，真身大小在 content-range 的斜杠后面
@@ -10620,7 +10654,7 @@ module.exports.activate = function (coda) {
     var budget = Math.max(900, Math.min(Number(tmo) || LX_PROBE_MS, LX_PROBE_MS));
     var out = { ok: false, bytes: 0 };
     try {
-      var head = await relayFetch(url, { method: 'HEAD', timeout: budget });
+      var head = await relayFetch(url, { method: 'HEAD', timeout: budget, aux: true });
       if (head.status >= 200 && head.status < 400) {
         out.ok = true;
         out.bytes = Number(head.length) || 0;
@@ -10630,7 +10664,7 @@ module.exports.activate = function (coda) {
       }
     } catch (eH) { }
     try {
-      var got = await relayFetch(url, { method: 'GET', headers: { 'Range': 'bytes=0-2047' }, timeout: budget });
+      var got = await relayFetch(url, { method: 'GET', headers: { 'Range': 'bytes=0-2047' }, timeout: budget, aux: true });
       out.ok = got.status >= 200 && got.status < 400;
       out.bytes = out.bytes || Number(got.length) || 0;
     } catch (eG) { out.ok = false; }
@@ -10922,6 +10956,10 @@ module.exports.activate = function (coda) {
       };
       var fire = function (ch, type) {
         if (stopNow() || !relayLegAllow()) { relaySkipN++; return; }
+        // 4.9.7：一条 lxAsk 腿内部还要展开脚本请求 + 探活（约 3-4 个真实请求）。
+        // 兜底档（320k/128k）在剩余额度不够一条腿成本时就别开，避免总请求数突破预算；
+        // 首轮取流腿（flac/flac24bit）始终放行，保证拿得到歌。
+        if ((type === '320k' || type === '128k') && relayLeftReq() < 4) { relaySkipN++; return; }
         pending++;
         relayReqN++;
         var tFire = Date.now();     // 4.6.9：这家从发问到给地址用了多久，记进排序账本
@@ -12944,6 +12982,89 @@ module.exports.activate = function (coda) {
     return parsed.yrc ? { lrc: parsed.lrc, yrc: parsed.yrc } : { lrc: parsed.lrc };
   }
 
+  // ---- 扩展逐字词库：lrc.red（约 3000 万首）+ AMLL 官方在线 API（4.9.7）----
+  // 静态 AMLL 库覆盖面有限，lrc.red 体量大约一个数量级，支持 ISRC 直取与元数据匹配；
+  // AMLL 官方在线 API 比静态 CDN 更稳、限流宽松。两者都免 key，作为静态库没命中时的逐字补位。
+  var LRCRED_BASE = 'https://lrc.red';
+  var LRCRED_MISS_MS = 30 * 60 * 1000;
+  var lrcRedMiss = {};
+  var AMLL_API_BASE = 'https://api.amll.dev';
+  var amllApiBad = 0;
+
+  async function lrcRedFetchTtml(isrc, deadline) {
+    var left = deadline - Date.now();
+    if (left <= 0) return '';
+    if (lrcRedMiss[isrc] && Date.now() - lrcRedMiss[isrc] < LRCRED_MISS_MS) return '';
+    var r = await relayFetch(LRCRED_BASE + '/s/' + encodeURIComponent(isrc) + '.ttml', {
+      timeout: Math.min(2200, left),
+      headers: { 'Accept': 'application/xml,text/xml,*/*', 'User-Agent': 'CodaAM/4.9.7' },
+    });
+    if (r.status === 200 && r.text && r.text.indexOf('<tt') >= 0) return r.text;
+    if (r.status === 404) lrcRedMiss[isrc] = Date.now();
+    return '';
+  }
+
+  /** lrc.red：先 ISRC 直取 TTML；没有 ISRC（或直取空）再用 match.json 按标题/艺人/时长匹配 */
+  async function lrcRedLyric(item, wantMs, deadline) {
+    var ttl = '';
+    var isrc = realIsrc(item && item.isrc);
+    if (isrc) ttl = await lrcRedFetchTtml(isrc, deadline);
+    if (!ttl && item && item.title && deadline - Date.now() > 0) {
+      var q = ['title=' + encodeURIComponent(String(item.title))];
+      var art0 = (item.artists || []).map(function (a) { return a && a.name; }).filter(Boolean)[0];
+      if (art0) q.push('artist=' + encodeURIComponent(String(art0)));
+      if (wantMs) q.push('duration=' + Math.round(wantMs / 1000));
+      var m = await relayFetch(LRCRED_BASE + '/match.json?' + q.join('&'), {
+        timeout: Math.min(2000, deadline - Date.now()),
+        headers: { 'User-Agent': 'CodaAM/4.9.7' },
+      });
+      var hits = (m && m.json && m.json.hits) || [];
+      // 只追前 5 个候选，且每跳都受同一 deadline 约束，绝不拖穿整首歌词预算
+      for (var hi = 0; hi < Math.min(hits.length, 5) && !ttl; hi++) {
+        if (hits[hi].isrc) ttl = await lrcRedFetchTtml(hits[hi].isrc, deadline);
+      }
+    }
+    if (!ttl) return null;
+    var parsed = ttmlLyrics(ttl);
+    return parsed && parsed.lrc ? parsed : null;
+  }
+
+  /** AMLL 官方在线 API：用 Apple Music id（或 ISRC）直取完整 TTML */
+  async function amllApiLyric(item, deadline) {
+    if (amllApiBad && Date.now() - amllApiBad < 10 * 60 * 1000) return null;
+    var left = deadline - Date.now();
+    if (left <= 0) return null;
+    var id = keyOf(item);
+    var isrc = realIsrc(item && item.isrc);
+    var qp = '';
+    if (id && /^\d+$/.test(String(id))) qp = 'appleMusicId=' + encodeURIComponent(String(id));
+    else if (isrc) qp = 'isrc=' + encodeURIComponent(isrc);
+    if (!qp) return null;
+    var r = await relayFetch(AMLL_API_BASE + '/v1/lyrics/get?' + qp, {
+      timeout: Math.min(2200, left),
+      headers: { 'Accept': 'application/json', 'User-Agent': 'CodaAM/4.9.7' },
+    });
+    var ly = r && r.json && r.json.data && r.json.data.lyrics;
+    if (r.status === 200 && ly) {
+      var parsed = ttmlLyrics(ly);
+      return parsed && parsed.lrc ? parsed : null;
+    }
+    if (r.status === 0 || r.status >= 500) amllApiBad = Date.now();
+    return null;
+  }
+
+  /** 扩展逐字来源编排：lrc.red → AMLL 官方 API；逐字优先，行级兜底。共享同一硬截止时间。 */
+  async function extraWordLyric(item, wantMs, timeoutMs) {
+    var deadline = Date.now() + timeoutMs;
+    var line = null, v = null;
+    try { v = await lrcRedLyric(item, wantMs, deadline); } catch (e) { v = null; }
+    if (v && v.yrc) return v;
+    if (v) line = v;
+    try { v = await amllApiLyric(item, deadline); } catch (e) { v = null; }
+    if (v && v.yrc) return v;
+    return v || line;
+  }
+
   /**
    * LRC 体检：句数、首句、末句时间（毫秒）。
    * 「字对不上」有两种：词根本是别的歌（时长/句数对不上），词是同一首但时间轴是
@@ -14322,6 +14443,17 @@ module.exports.activate = function (coda) {
           if (amllLate && amllLate.yrc && (!lineBest || !lineBest.yrc)) {
             try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用逐字词库（am-lyrics ' + catForLyr + ' · 逐字·晚到）'); } catch (eAL2) { }
             return amllLate;
+          }
+          // 4.9.7：扩展词库（lrc.red 约 3000 万首 + AMLL 官方 API）再救一次，能捞到逐字优先
+          if (!lineBest || !lineBest.yrc) {
+            var extraLyr = null;
+            try { extraLyr = await extraWordLyric(item, Number(item.durationMs) || 0, 2400); }
+            catch (eEx) { extraLyr = null; }
+            if (extraLyr && extraLyr.yrc) {
+              try { coda.log.warn('歌词：' + String(item && item.title || '') + ' 用扩展词库逐字（lrc.red/AMLL API）'); } catch (eExL) { }
+              return extraLyr;
+            }
+            if (extraLyr && !lineBest) lineBest = extraLyr;
           }
           if (lineBest) return lineBest;
           return {};
