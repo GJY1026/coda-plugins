@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.1.4';
+var PLUGIN_VERSION = '5.1.5';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -8834,10 +8834,48 @@ module.exports.activate = function (coda) {
 
   /** 候选打分：标题键相等是门票，艺人必须对上；版本不一致只在原版取不到流时降级用 */
   /** 候选的专辑键：provider 层有的直接给了 albumKey，只给字符串的这里现算 */
+  /** 5.1.5：一份词表说清「这一条不是本人那条录音」——翻唱/器乐/现场翻玩/鬼畜/
+   *  电音改编/节目翻唱/片段。严格档、翻唱兜底档共用同一份，别再各写一套。
+   *  真机教训：酷我把《寂寞沙洲冷》的鬼畜版挂成「寂寞沙洲冷 (金坷垃) / 周传雄&CocaCela」，
+   *  艺人写着原唱、时长也对，标题括号被 relayStripVersion 剥干净后键完全相等，
+   *  于是被当成原版放了出来。词表里加「金坷垃/鬼畜/电音/抖音…」这类标记才挡得住。 */
+  var NON_ORIGINAL_RE = /(翻自|翻唱|翻弹|翻录|翻奏|纯钢琴|piano\s*(cover|version)|\bcover\b|cos\s*[:：]|原唱|致敬|tribute|模仿|女声版|男声版|童声|合唱|ソロ|solo\s*ver|钢琴版|吉他版|八音盒|music\s*box|伴奏|纯音乐|消音|instrumental|off\s*vocal|karaoke|混音|remix|\bdj\b|dj版|串烧|medley|megamix|mashup|片段|试听|加速|降速|变速|倍速|sped\s*up|slowed|nightcore|\b8d\b|8bit|tv\s*(size|ver)|小样|ai\s*(翻|cover|翻调)|改编|轻音乐|音乐团|器乐|演奏|口琴|萨克斯|双排键|手风琴|交响|弦乐|古筝|二胡|琵琶|尤克里里|新歌声|好声音|我是歌手|歌手\s*20|蒙面唱将|我们的歌|天赐的声音|跨界歌王|声生不息|披荆斩棘|乘风破浪|中国新说唱|明日之子|春晚|跨年|金曲奖|金坷垃|鬼畜|恶搞|搞笑|电音|慢摇|车载|喊麦|抖音|快手|铃声|彩铃|高潮|连播|循环|蹦迪|弹鼓|咚鼓|抖腿|社会摇|重低音|土嗨|梗曲|念白|配音)/i;
+
   /** 翻唱/翻弹/改编这类「不是本人那条录音」的标题标记（跨语言也认日文写法） */
   function relayCoverMark(text) {
     var s0 = relayToSimplified(relayWiden(text));
-    return /(翻自|翻唱|翻弹|翻录|cover|cos\s*[:：]|原唱|致敬|tribute|模仿|女声版|男声版|童声|合唱|ソロ|solo\s*ver|钢琴版|吉他版|八音盒|music\s*box)/i.test(s0);
+    return NON_ORIGINAL_RE.test(s0);
+  }
+
+  /** 括号里这些是「同一条录音的另一种叫法」，不算可疑：版本词、出处、音质标注 */
+  var BENIGN_TAG_RE = /(feat|ft\.|with\b|remaster|remastered|version|edition|\bver\b|album|single|deluxe|explicit|clean|mono|stereo|original|ost|soundtrack|原声|原声带|主题曲|主题歌|片头|片尾|插曲|推广曲|宣传曲|电影|电视剧|网剧|短剧|综艺|纪录片|舞台剧|音乐剧|动画|游戏|配乐|专辑|收录|主打|digital|hi-?res|无损|立体声)/i;
+
+  /** 标题里所有括号段（中英文括号都认） */
+  function relayTagList(text) {
+    var out = [], m, re = /[（(\[【]([^）)\]】]{1,40})[）)\]】]/g, s0 = String(text || '');
+    while ((m = re.exec(s0))) { if (m[1]) out.push(m[1]); }
+    return out;
+  }
+
+  /** 候选比 AM 侧多出来、又解释不了的括号段——「(金坷垃)」「(三分球版)」这种
+   *  随便起的后缀。返回那一段，没有就返回空串。 */
+  function relaySuspectTag(wantTitle, candTitle, candArtists) {
+    var base = {}, i;
+    var wt = relayTagList(wantTitle);
+    for (i = 0; i < wt.length; i++) base[relayKeys(wt[i]).join('|')] = 1;
+    var arts = {};
+    var ak = relayArtistKeys(candArtists || []);
+    for (i = 0; i < ak.length; i++) arts[ak[i]] = 1;
+    var ct = relayTagList(candTitle);
+    for (i = 0; i < ct.length; i++) {
+      var seg = ct[i], k = relayKeys(seg).join('|');
+      if (k && base[k]) continue;                       // AM 那边也有同一段
+      if (BENIGN_TAG_RE.test(seg)) continue;            // 版本/出处/音质
+      if (/^(feat|ft)\.?\s/i.test(seg)) continue;
+      if (arts[relayKeys(seg)[0] || '']) continue;      // 括号里就是署名人
+      return seg;
+    }
+    return '';
   }
 
   function relayCandAlbumKey(cand) {
@@ -8939,6 +8977,14 @@ module.exports.activate = function (coda) {
     // （网易云的《青花瓷（正式版）》挂着 周杰伦./街道办GDC/欧阳耀莹），不是这条录音
     if (relayArtistCount(cand.artists || []) > (want.artistCount || want.artists.length) + 1) return -1;
 
+    // 5.1.5：候选标题多出一截解释不了的括号（「(金坷垃)」「(某某个版本)」）——不认。
+    // 词表挡不住的那些随口起的后缀走这一支：只有「专辑同名 + 时长 2 秒内」两样硬对上才放。
+    var susTag = relaySuspectTag(want.title, cand.title, (cand.artists || []).concat(cand.artistAliases || []));
+    if (susTag) {
+      var dSus = (want.ms > 0 && cand.ms > 0) ? Math.abs(want.ms - cand.ms) : -1;
+      if (!(want.albumKey && candAlbum && want.albumKey === candAlbum && dSus >= 0 && dSus <= 2000)) return -1;
+    }
+
     var myVer = relayVersionTag(want.title);
     var itsVer = relayVersionTag(cand.title);
     // 版本标签必须一致：插件抢在宿主前面返回，放错版本（原版换成 Live、
@@ -9007,6 +9053,12 @@ module.exports.activate = function (coda) {
     var t = String(cand.title || '');
     if (/伴奏|纯音乐|消音|karaoke|instrumental|off\s*vocal|钢琴版|吉他版|八音盒/i.test(t)) return -1;
     if (relayCoverMark(cand.title) && !relayCoverMark(want.title)) return -1;
+    // 5.1.5：多出来又解释不了的括号段，兜底档也不认（除非专辑同名，说明是同一张碟的条目）
+    var susTagL = relaySuspectTag(want.title, cand.title, (cand.artists || []).concat(cand.artistAliases || []));
+    if (susTagL) {
+      var lbKey = relayCandAlbumKey(cand);
+      if (!(want.albumKey && lbKey && want.albumKey === lbKey)) return -1;
+    }
     var theirArtists = relayArtistKeys(cand.artists);
     if (!relayArtistHit(want.artists, theirArtists)) return -1;
     if (relayArtistCount(cand.artists || []) > (want.artistCount || want.artists.length) + 1) return -1;
@@ -9072,7 +9124,7 @@ module.exports.activate = function (coda) {
     return '';
   }
 
-  var COVER_BAN_RE = /伴奏|纯音乐|消音|karaoke|instrumental|off\s*vocal|钢琴版|吉他版|八音盒|music\s*box|翻奏|纯钢琴|piano\s*(cover|version)|混音|remix|dj版|串烧|medley|megamix|mashup|片段|试听|加速|降速|变速|倍速|sped\s*up|slowed|nightcore|\b8d\b|tv\s*(size|ver)|小样|翻唱|\bcover\b|ai\s*(翻|cover|翻调)|改编|轻音乐|音乐团|器乐|演奏|口琴|萨克斯|双排键|手风琴|交响|弦乐|古筝|二胡|琵琶|尤克里里|新歌声|好声音|我是歌手|歌手\s*20|蒙面唱将|我们的歌|天赐的声音|跨界歌王|声生不息|披荆斩棘|乘风破浪|中国新说唱|明日之子|春晚|跨年|金曲奖/i;
+  var COVER_BAN_RE = NON_ORIGINAL_RE;
 
   function relayTitleBigrams(key) {
     var s0 = String(key || '');
