@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.1.1';
+var PLUGIN_VERSION = '5.1.4';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -12735,10 +12735,10 @@ module.exports.activate = function (coda) {
    * 刚取到的（60 秒内）直接放行，别为每次重播多花一次往返；
    * 过期的当场按播放器身份叩一下，叩不动就返回 false，让上层清缓存重取。
    */
-  async function relayCachedAlive(entry) {
+  async function relayCachedAlive(entry, force, tmo) {
     if (!entry || !entry.value || !entry.value.url) return true;
-    if (Date.now() - (entry.urlAt || entry.at || 0) <= RELAY_REPROBE_MS) return true;
-    var pick = await lxProbeDetail(entry.value.url, 1800);
+    if (!force && Date.now() - (entry.urlAt || entry.at || 0) <= RELAY_REPROBE_MS) return true;
+    var pick = await lxProbeDetail(entry.value.url, Number(tmo) || 1800);
     if (pick && pick.ok) {
       entry.urlAt = Date.now();
       return true;
@@ -12792,20 +12792,10 @@ module.exports.activate = function (coda) {
       if (relayAskCount > 400) { relayAskAt = {}; relayAskCount = 1; }
       relayAskAt[ck] = nowAsk;
     }
-    var retryAsk = !!(ck && lastAsk && (nowAsk - lastAsk) > 3000 && (nowAsk - lastAsk) < RELAY_OK_MS);
+    var retryAsk = !!(ck && lastAsk && (nowAsk - lastAsk) > 1200 && (nowAsk - lastAsk) < RELAY_OK_MS);
     if (retryAsk && !cached && id && relayHiCache[id]) {
       // 母带档的地址也可能只存在 hi 缓存里
       cached = { at: relayHiCache[id].at, urlAt: relayHiCache[id].urlAt, value: relayHiCache[id].value };
-    }
-    if (retryAsk && cached && cached.value) {
-      lgWarn('relay: 同一首要了两次（宿主切档/重试），换一家通道重取', title);
-      altDemote = cached.value.ch || '';
-      try { delete relayCache[ck]; } catch (eRA) { }
-      relayCacheCount = Math.max(0, relayCacheCount - 1);
-      if (id && relayHiCache[id] && relayHiCache[id].value === cached.value) {
-        try { delete relayHiCache[id]; } catch (eRA2) { }
-      }
-      cached = null;
     }
     // 母带档：先看这首曲有没有现成的 24bit 地址（上一步在无损档取到的那条就是它）
     // 4.9.2：这里以前有个 `!cached` —— 母带档上一轮只拿到了 320k 时，那条 320k 也是按
@@ -12816,7 +12806,7 @@ module.exports.activate = function (coda) {
       var hi = relayHiCache[id];
       var hiWins = !cached || !cached.value || streamRank(cached.value) < 3;
       if (hi && hiWins && Date.now() - hi.at < RELAY_OK_MS && hi.value && (!hi.value.cover || relayCoverOn())) {
-        if (await relayCachedAlive(hi)) {
+        if (await relayCachedAlive(hi, retryAsk, retryAsk ? 1200 : 0)) {
           coda.log.info('relay: 命中缓存（同曲 24bit 复用' + (cached && cached.value ? '，优先于手里那条低档' : '') + '）', title);
           relayLeave(relayToken);
           return hi.value;
@@ -12829,7 +12819,7 @@ module.exports.activate = function (coda) {
     var cachedTtl = cached ? (Number(cached.ttl) || (cached.value ? RELAY_OK_MS : RELAY_MISS_MS)) : 0;
     if (cached && Date.now() - cached.at < cachedTtl) {
       if (cached.value && (!cached.value.cover || relayCoverOn())) {
-        if (await relayCachedAlive(cached)) {
+        if (await relayCachedAlive(cached, retryAsk, retryAsk ? 1200 : 0)) {
           coda.log.info('relay: 命中缓存', title);
           relayLeave(relayToken);
           return cached.value;
@@ -13486,8 +13476,12 @@ module.exports.activate = function (coda) {
   // 所以必须先卡「曲长吻合」，取词后再卡「时间轴铺满整曲」，两关都过才用。
   var QS_SEARCH_API = 'https://api-vehicle.volcengine.com/v2/search/type';
   var QS_TRACK_API = 'https://beta-luna.douyin.com/luna/h5/track';
+  var QS_SEO_API = 'https://beta-luna.douyin.com/luna/h5/seo_track';
   var QS_HEADERS = { 'User-Agent': RELAY_UA_IOS, 'Referer': 'https://music.douyin.com/' };
-  var QS_MISS_MS = 20 * 60 * 1000;   // 没拿到完整词 = 20 分钟内不再问
+  var QS_MISS_MS = 5 * 60 * 1000;    // 5.1.3：原来 20 分钟，一次网络抖动就锁死半小时，改成 5 分钟
+  var LRCLIB_BASE = 'https://lrclib.net/api';
+  var lrclibBad = 0;                 // lrclib 整个服务不通时的冷却，别每首歌都去撞
+  var LRCLIB_BAD_MS = 10 * 60 * 1000;
   var qsMiss = {};
 
   /** 汽水词文本 → { lrc, yrc? }；只要有一行没有词级打点，就整体退成行级（不能半逐字） */
@@ -13530,11 +13524,18 @@ module.exports.activate = function (coda) {
     var ck = 'qs|' + relayTitleKey(name) + '|' + (wantMs ? Math.round(wantMs / 1000) : 0) + '|' + artist;
     if (qsMiss[ck] && Date.now() - qsMiss[ck] < QS_MISS_MS) return null;
     var tmo = Math.max(1800, timeoutMs || 3000);
+    // 5.1.3：AM 的歌名常带「(feat. X)」「- Remastered 2011」这类尾巴，汽水库里是干净版，
+    // 拿原名去搜一条都对不上。补「去掉版本尾巴」的查询，多打一枪就能捞回来。
+    var bare = String(relayStripVersion(name) || '').trim();
     var queries = [];
     if (artist) queries.push(name + ' ' + artist);
     queries.push(name);
+    if (bare && bare !== name) {
+      if (artist) queries.push(bare + ' ' + artist);
+      queries.push(bare);
+    }
 
-    var pool = [], used = 0;
+    var pool = [], used = 0, netBad = 0;
     for (var qi = 0; qi < queries.length; qi++) {
       if (used && pool.length >= 6) break;        // 第一句已经够挑，别多打一次
       var kw = String(queries[qi] || '').trim();
@@ -13542,7 +13543,8 @@ module.exports.activate = function (coda) {
       used++;
       var r = await relayFetch(QS_SEARCH_API + '?keyword=' + encodeURIComponent(kw) +
         '&search_type=music&limit=20&real_offset=0&search_source=qishui', { timeout: tmo, headers: QS_HEADERS });
-      var list = ((((r || {}).json || {}).data || {}).list) || [];
+      if (!r || !r.json) { netBad++; continue; }
+      var list = ((r.json.data || {}).list) || [];
       for (var li = 0; li < list.length; li++) {
         var it = list[li] || {};
         if (!it.item_id) continue;
@@ -13554,21 +13556,29 @@ module.exports.activate = function (coda) {
         });
       }
     }
-    if (!pool.length) { qsMiss[ck] = Date.now(); return null; }
+    if (!pool.length) { if (!netBad) qsMiss[ck] = Date.now(); return null; }
 
     // 曲长吻合优先（汽水库里的片段版特别多，不卡时长一定挑错）
     var wantSec = wantMs ? wantMs / 1000 : 0;
     var wantKeys = relayKeys(name);
+    var artKeys = artist ? relayKeys(artist) : [];
     var scored = [];
     for (var pi = 0; pi < pool.length; pi++) {
       var c = pool[pi];
       var hit = relayKeyHit(wantKeys, relayKeys(c.title));
       if (!hit) continue;
+      var aHit = artKeys.length ? relayKeyHit(artKeys, relayKeys(c.artist)) : '';
       var gap = (wantSec > 0 && c.secs > 0) ? Math.abs(c.secs - wantSec) : 0;
-      if (wantSec > 0 && c.secs > 0 && gap > 3.5) continue;
-      scored.push({ c: c, hit: hit, gap: gap });
+      // 5.1.3：歌名和艺人双中时，12 秒内的差异是重制/现场版，不是另一条录音；
+      // 只靠歌名对上的候选才按 3.5 秒死卡（否则片段版会被挑中）。
+      // 5.1.4：歌名精确命中时容差给到 6 秒（同一首歌在不同库里标注的时长会差 3~6 秒，
+      // 汽水侧《U-Go-Girl (With. 낯선)》188s 对 AM 的 193s 就差 5 秒，卡 3.5 秒会漏词）
+      var maxGap = aHit ? 12 : (hit === 'exact' ? 6 : 3.5);
+      if (wantSec > 0 && c.secs > 0 && gap > maxGap) continue;
+      scored.push({ c: c, hit: hit, aHit: aHit, gap: gap });
     }
     scored.sort(function (a, b) {
+      if (!!a.aHit !== !!b.aHit) return a.aHit ? -1 : 1;
       if (a.hit !== b.hit) return a.hit === 'exact' ? -1 : 1;
       return a.gap - b.gap;
     });
@@ -13578,9 +13588,21 @@ module.exports.activate = function (coda) {
       var ref = wantSec > 0 ? wantSec : cand.secs;
       var tr = await relayFetch(QS_TRACK_API + '?track_id=' + encodeURIComponent(cand.id) + '&device_platform=web',
         { timeout: tmo, headers: QS_HEADERS });
-      var lyr = (((tr || {}).json || {}).lyric) || {};
+      if (!tr || !tr.json) { netBad++; continue; }
+      var tj = tr.json;
+      var lyr = tj.lyric || {};
       var got = null;
       try { got = qishuiLyric(lyr.content || ''); } catch (eQs) { got = null; }
+      if ((!got || !got.lrc) && !(lyr.content && String(lyr.content).length)) {
+        // 5.1.3：h5/track 这条对一部分曲目不带词（汽水自家播放器走的是 seo_track），
+        // 没词时补一枪 seo_track，同一份内容换个入口就出来了。
+        var tr2 = await relayFetch(QS_SEO_API + '?track_id=' + encodeURIComponent(cand.id) + '&device_platform=web',
+          { timeout: tmo, headers: QS_HEADERS });
+        var t2 = (tr2 && tr2.json) || {};
+        var lyr2 = t2.lyric || ((t2.seo_track || {}).lyric) || {};
+        if (lyr2 && lyr2.content) { try { got = qishuiLyric(lyr2.content); } catch (eQs2) { got = null; } }
+        if (!got && Number(((t2.track || {}).vocal) || 0) === 2) { qsMiss[ck] = Date.now(); return null; }
+      }
       if (!got || !got.lrc) continue;
       var meta = lrcMeta(got.lrc);
       if (!meta || meta.count < 3) continue;
@@ -13589,7 +13611,7 @@ module.exports.activate = function (coda) {
       if (ref > 30000 && meta.last > ref * 1000 + 8000) continue;
       return got;
     }
-    qsMiss[ck] = Date.now();
+    if (!netBad) qsMiss[ck] = Date.now();
     return null;
   }
 
@@ -13746,6 +13768,186 @@ module.exports.activate = function (coda) {
   }
 
   /** lrc.red：先 ISRC 直取 TTML；没有 ISRC（或直取空）再用 match.json 按标题/艺人/时长匹配 */
+  /**
+   * 5.1.3：lrclib 的 lyricsfile（YAML, version 1.0）解析 —— 这是它的逐字数据，
+   * lines[].words[] 每个词带 start_ms。只认这个文件需要的几层，不引 YAML 库。
+   */
+  function lrclibYamlFile(text) {
+    var rows = String(text || '').split(/\r?\n/);
+    var unq = function (v) {
+      var t = String(v === null || v === undefined ? '' : v).trim();
+      if (t.length >= 2 && ((t[0] === "'" && t[t.length - 1] === "'") || (t[0] === '"' && t[t.length - 1] === '"'))) {
+        t = t.slice(1, -1);
+        if (t.indexOf("''") >= 0) t = t.replace(/''/g, "'");
+      }
+      return t;
+    };
+    var lines = [], cur = null, inWords = false;
+    for (var i = 0; i < rows.length; i++) {
+      var raw = rows[i];
+      if (!raw || /^\s*#/.test(raw)) continue;
+      var mt = /^(\s*)-\s+text:\s*([\s\S]*)$/.exec(raw);
+      if (mt) {
+        if (!mt[1].length) { cur = { text: unq(mt[2]), start: 0, end: 0, words: [] }; lines.push(cur); inWords = false; }
+        else if (cur) { cur.words.push({ text: unq(mt[2]), start: 0 }); inWords = true; }
+        continue;
+      }
+      if (/^\s*words:\s*$/.test(raw)) { inWords = true; continue; }
+      var kw = /^(\s*)(start_ms|end_ms):\s*(-?\d+)/.exec(raw);
+      if (kw && cur) {
+        var ind = kw[1].length, val = Number(kw[3]) || 0;
+        if (inWords && ind >= 4) {
+          if (kw[2] === 'start_ms' && cur.words.length) cur.words[cur.words.length - 1].start = val;
+        } else if (kw[2] === 'start_ms') cur.start = val;
+        else cur.end = val;
+      }
+    }
+    var lrc = [], yrc = [], tagged = 0;
+    var stamp = function (ms) {
+      var total = Math.floor(Math.max(0, ms) / 1000), mm = Math.floor(total / 60), ss = total % 60, cs = Math.floor((Math.max(0, ms) % 1000) / 10);
+      return '[' + (mm < 10 ? '0' : '') + mm + ':' + (ss < 10 ? '0' : '') + ss + '.' + (cs < 10 ? '0' : '') + cs + ']';
+    };
+    for (var li = 0; li < lines.length; li++) {
+      var ln = lines[li];
+      if (!ln.text.replace(/\s/g, '')) continue;
+      lrc.push(stamp(ln.start) + ln.text);
+      var words = [], wi = 0;
+      for (wi = 0; wi < ln.words.length; wi++) if (ln.words[wi].text) words.push(ln.words[wi]);
+      var dur = Math.max(600, (ln.end || ln.start) - ln.start);
+      // 5.1.4：原来是「整首每一行都得有 ≥2 个词才给逐字」，只要有一行是
+      // 「Yeah」这种单词句（或间奏空行）就整首退回行级——U-Go-Girl 78 行就是这么丢的。
+      // 现在逐字行有几行算几行，没词的行给一个整行单元，行数始终与 lrc 对齐。
+      if (words.length < 2) { yrc.push('[' + ln.start + ',' + dur + '](0,' + dur + ')' + ln.text); continue; }
+      var cells = '';
+      for (wi = 0; wi < words.length; wi++) {
+        var at = Math.max(0, (words[wi].start || ln.start) - ln.start);
+        var next = (wi + 1 < words.length) ? Math.max(at, (words[wi + 1].start || 0) - ln.start)
+          : Math.max(at + 120, (ln.end || ln.start) - ln.start);
+        cells += '(' + at + ',' + Math.max(60, next - at) + ')' + words[wi].text;
+      }
+      yrc.push('[' + ln.start + ',' + dur + ']' + cells);
+      tagged++;
+    }
+    if (!lrc.length) return null;
+    return { lrc: lrc.join('\n'), yrc: (tagged >= 2) ? yrc.join('\n') : '' };
+  }
+
+  /** 5.1.3：标准行级 LRC（lrclib 的 syncedLyrics），带增强词标记的也顺手按逐字收 */
+  function lrclibParse(text) {
+    var rows = String(text || '').split(/\r?\n/);
+    var lrc = [], yrc = [], tagged = 0;
+    var toMs = function (m, sec) { return Math.round((Number(m) * 60 + parseFloat(String(sec).replace(':', '.'))) * 1000); };
+    var stamp = function (ms) {
+      var total = Math.floor(ms / 1000), mm = Math.floor(total / 60), ss = total % 60, cs = Math.floor((ms % 1000) / 10);
+      return '[' + (mm < 10 ? '0' : '') + mm + ':' + (ss < 10 ? '0' : '') + ss + '.' + (cs < 10 ? '0' : '') + cs + ']';
+    };
+    for (var i = 0; i < rows.length; i++) {
+      var line = rows[i].trim();
+      if (!line) continue;
+      var lm = /^\[(\d+):(\d+(?:[.:]\d+)?)\]([\s\S]*)$/.exec(line);
+      if (!lm) continue;
+      var startMs = toMs(lm[1], lm[2]);
+      var body = lm[3] || '';
+      var plain = body.replace(/<\d+:\d+(?:[.:]\d+)?>/g, '');
+      if (!plain.replace(/\s/g, '')) continue;
+      if (lyricTitleLine(startMs, plain)) continue;
+      lrc.push(stamp(startMs) + plain);
+      var cells = '', words = [], mm2 = null;
+      var re = /<(\d+):(\d+(?:[.:]\d+)?)>([^<]*)/g;
+      while ((mm2 = re.exec(body))) words.push({ at: toMs(mm2[1], mm2[2]), txt: mm2[3] || '' });
+      var lineDur = Math.max(800, Math.round(plain.length * 110));
+      if (words.length < 2) { yrc.push('[' + startMs + ',' + lineDur + '](0,' + lineDur + ')' + plain); continue; }
+      for (var w = 0; w < words.length; w++) {
+        var at = Math.max(0, words[w].at - startMs);
+        var next = (w + 1 < words.length) ? Math.max(at, words[w + 1].at - startMs) : at + Math.max(120, Math.round(plain.length * 90));
+        if (words[w].txt) cells += '(' + at + ',' + Math.max(60, next - at) + ')' + words[w].txt;
+      }
+      if (cells) {
+        yrc.push('[' + startMs + ',' + Math.max(800, words[words.length - 1].at - startMs) + ']' + cells);
+        tagged++;
+      }
+    }
+    if (!lrc.length) return null;
+    return { lrc: lrc.join('\n'), yrc: (tagged >= 2) ? yrc.join('\n') : '' };
+  }
+
+  /**
+   * 5.1.3：lrclib（免费开源、免 key）取词。优先用 lyricsfile 的逐字数据，
+   * 没有逐字才退回 syncedLyrics 的行级。先按歌名+艺人+时长精确查，查不到再搜一遍。
+   */
+  async function lrclibLyric(item, wantMs, deadline) {
+    if (lrclibBad && Date.now() - lrclibBad < LRCLIB_BAD_MS) return null;
+    var title = String((item && item.title) || '').trim();
+    if (!title) return null;
+    var artist = (item.artists || []).map(function (a) { return a && a.name; }).filter(Boolean)[0] || '';
+    var sec = wantMs ? Math.round(wantMs / 1000) : 0;
+    var hdr = { 'Accept': 'application/json' };
+    var left = function (cap) { return Math.max(500, Math.min(cap || 2000, deadline - Date.now())); };
+    var tKeys = relayKeys(title), artKeys = artist ? relayKeys(artist) : [];
+
+    // 从一批候选里挑「歌名对得上 + 时长对得上」的那条；有逐字的加分，艺人名对上的再加分
+    var score = function (list, maxGapNoArtist) {
+      var best = null, bestScore = 1e9;
+      for (var i = 0; list && i < list.length && i < 12; i++) {
+        var c = list[i] || {};
+        if (c.instrumental || !(c.lyricsfile || c.syncedLyrics)) continue;
+        if (!relayKeyHit(tKeys, relayKeys(c.trackName || ''))) continue;
+        var gap = (sec && c.duration) ? Math.abs(Number(c.duration) - sec) : 0;
+        var aHit = artKeys.length ? relayKeyHit(artKeys, relayKeys(c.artistName || '')) : '';
+        // 艺人写对时容差 15 秒（重制/现场版）；只有歌名对上的收紧到 6 秒，防串歌
+        if (sec && c.duration && gap > (aHit ? 15 : (maxGapNoArtist || 6))) continue;
+        var sc = gap - (c.lyricsfile && c.hasWordSync ? 2.5 : 0) - (aHit ? 3 : 0);
+        if (sc < bestScore) { bestScore = sc; best = c; }
+      }
+      return best;
+    };
+
+    // 第一轮只发一次往返：精确查（快、命中就 30KB）+ 只按歌名搜（lrclib 的艺人写法
+    // 常和 AM 不一致，带 artist_name 会一条都搜不到，实测 U-Go-Girl 就是 0 条）
+    var asks = [relayFetch(LRCLIB_BASE + '/search?track_name=' + encodeURIComponent(title), { timeout: left(2200), headers: hdr })];
+    if (artist && sec) {
+      asks.push(relayFetch(LRCLIB_BASE + '/get?track_name=' + encodeURIComponent(title) +
+        '&artist_name=' + encodeURIComponent(artist) + '&duration=' + sec, { timeout: left(2200), headers: hdr }));
+    }
+    var res = await Promise.all(asks.map(function (p) { return p.catch(function () { return null; }); }));
+    var bad = 0;
+    for (var i = 0; i < res.length; i++) {
+      var r0 = res[i];
+      if (!r0) { bad++; continue; }
+      if (r0.status === 0 || r0.status >= 500) { bad++; continue; }
+      if (!r0.json) continue;
+      if (Array.isArray(r0.json)) { var b0 = score(r0.json); if (b0) return lrclibRender(b0); }
+      else if (!r0.json.instrumental && (r0.json.lyricsfile || r0.json.syncedLyrics)) {
+        var one = score([r0.json]) || (relayKeyHit(tKeys, relayKeys(r0.json.trackName || '')) ? r0.json : null);
+        if (one) return lrclibRender(one);
+      }
+    }
+    // 第二轮兜底：去掉「(feat. X)」「- Remastered」这类尾巴再搜一次，且放宽时长
+    var bare = String(relayStripVersion(title) || '').trim();
+    if (bare && bare !== title && deadline - Date.now() > 400) {
+      var r2 = await relayFetch(LRCLIB_BASE + '/search?track_name=' + encodeURIComponent(bare),
+        { timeout: left(1600), headers: hdr }).catch(function () { return null; });
+      if (r2 && r2.status === 0) bad++;
+      var b2 = r2 && Array.isArray(r2.json) ? score(r2.json, 10) : null;
+      if (b2) return lrclibRender(b2);
+    }
+    if (bad) lrclibBad = Date.now();
+    return null;
+  }
+
+  /** lrclib 条目 → { lrc, yrc }：优先 lyricsfile 逐字，没有再退 syncedLyrics 行级 */
+  function lrclibRender(pick) {
+    if (!pick || pick.instrumental) return null;
+    var parsed = null;
+    try { if (pick.lyricsfile) parsed = lrclibYamlFile(pick.lyricsfile); } catch (eLf) { parsed = null; }
+    if ((!parsed || !parsed.yrc) && pick.syncedLyrics) {
+      var lineOnly = null;
+      try { lineOnly = lrclibParse(pick.syncedLyrics); } catch (eLs) { lineOnly = null; }
+      if (lineOnly && lineOnly.lrc) parsed = (parsed && parsed.lrc) ? { lrc: parsed.lrc, yrc: (lineOnly.yrc || '') } : lineOnly;
+    }
+    return parsed && parsed.lrc ? parsed : null;
+  }
+
   async function lrcRedLyric(item, wantMs, deadline) {
     var ttl = '';
     var isrc = realIsrc(item && item.isrc);
@@ -13797,13 +13999,20 @@ module.exports.activate = function (coda) {
   /** 扩展逐字来源编排：lrc.red → AMLL 官方 API；逐字优先，行级兜底。共享同一硬截止时间。 */
   async function extraWordLyric(item, wantMs, timeoutMs) {
     var deadline = Date.now() + timeoutMs;
-    var line = null, v = null;
-    try { v = await lrcRedLyric(item, wantMs, deadline); } catch (e) { v = null; }
-    if (v && v.yrc) return v;
-    if (v) line = v;
-    try { v = await amllApiLyric(item, deadline); } catch (e) { v = null; }
-    if (v && v.yrc) return v;
-    return v || line;
+    // 5.1.3：lrc.red / lrclib / AMLL 官方 API 三条并行（原来串行，一条慢就全慢），
+    // 谁的逐字先回来用谁的；都只有行级时，按 lrc.red → lrclib → AMLL 的顺序取一条。
+    var jobs = [];
+    try { jobs.push(lrcRedLyric(item, wantMs, deadline)); } catch (e1) { }
+    try { jobs.push(lrclibLyric(item, wantMs, deadline)); } catch (e2) { }
+    try { jobs.push(amllApiLyric(item, deadline)); } catch (e3) { }
+    var outs = await Promise.all(jobs.map(function (p) { return p && p.catch ? p.catch(function () { return null; }) : null; }));
+    var names = ['lrc.red', 'lrclib', 'AMLL API'], line = null;
+    for (var i = 0; i < outs.length; i++) {
+      var v = outs[i];
+      if (v && v.yrc) { v.src = names[i]; return v; }
+      if (v && !line) { v.src = names[i]; line = v; }
+    }
+    return line;
   }
 
   /**
@@ -15263,7 +15472,7 @@ module.exports.activate = function (coda) {
             try { extraLyr = await extraWordLyric(item, Number(item.durationMs) || 0, 2400); }
             catch (eEx) { extraLyr = null; }
             if (extraLyr && extraLyr.yrc) {
-              try { lgWarn('歌词：' + String(item && item.title || '') + ' 用扩展词库逐字（lrc.red/AMLL API）'); } catch (eExL) { }
+              try { lgWarn('歌词：' + String(item && item.title || '') + ' 用扩展词库逐字（' + ((extraLyr && extraLyr.src) || 'lrc.red') + '）'); } catch (eExL) { }
               return extraLyr;
             }
             if (extraLyr && !lineBest) lineBest = extraLyr;
