@@ -22,10 +22,8 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
-// 音源卡只挂「一条」，不再编号排队：群友不用在一堆 ①②③ 里挑哪个能用。
-// 优先挂整包（zip）——一个包顶一堆单条源，装一次就齐；群里没包时才挂最新的单条 .js。
-// 谁最新由 msgId 说了算 —— 群里发的新音源会自动进 KV（audioAutoList），比这两个写死的更新；
-// 写死的这两条只是 KV 空掉时的兜底，正常轮不到它们出场。
+// 音源卡：群里每发一条新音源，卡片末尾自己多一个按钮，按钮标题就是文件名（不再编号）。
+// 这两个写死的只是 KV 还没收到过东西时的兜底，正常轮不到它们出场。
 const AUDIO_SOURCES = [
   { label: '最新上传', url: 'https://t.me/c/5717500651/28430', msgId: 28430 },
   { label: '早前合集', url: 'https://t.me/c/5717500651/26612', msgId: 26612 },
@@ -122,10 +120,10 @@ const ISLAND_TEXT = `📢关于灵动岛：
 
 （感谢群友zhay 分享的方法👏）`;
 
-// 音源卡：按钮只有一个，有整包挂整包、没包挂最新的单条；文案只留「点哪、怎么装、装不上怎么办」
+// 音源卡：一条音源一个按钮，标题就是文件名；越往下越新，群里新发的自动接在后面
 const AUDIO_TEXT = `🎵 音源文件
 
-点下面按钮直接跳过去，有整包就挂整包，装一次顶一堆。
+按钮就是文件名，越往下越新，挑一个点开。
 装法：Coda → 设置 → 自定义源管理 → 本地导入，选 .js（拿到 zip 先解压）
 一个包里多个源就逐个导入；没声音、搜不到歌就换一个。
 这些是群内消息，要用群里的账号才打得开。`;
@@ -135,8 +133,8 @@ const AUDIO_TEXT = `🎵 音源文件
 // 记一条进 KV，音源卡上的那一个按钮自动跟到最新。只认真文件：文本里贴 .js 链接不算，
 // 否则谁都能拿一句话蹭一个按钮上去。
 const AUDIO_AUTO_KEY = 'meta:audio_auto';
-// 卡上只挂最新一条，这里仍留一截历史：新传的那条万一有问题，管理员撤掉就自动回退到上一条
-const AUDIO_AUTO_MAX = 12;
+// 卡面最多 8 个按钮（一行两个）：再往上加就翻不动了，新的进来把最老的顶掉
+const AUDIO_AUTO_MAX = 8;
 
 async function audioAutoList(env) {
   if (!env || !env.STATS) return [];
@@ -192,26 +190,26 @@ async function audioAutoAdd(env, message, item) {
 const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
 
 async function audioListKeyboard(env) {
-  const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
-  const auto = await audioAutoList(env);
-  // 写死的和自动收录的一起过一遍：整包里挑最新那条，整包一个没有才退回最新的单条
-  let newest = null;
-  let newestZip = null;
-  fixed.concat(auto).forEach((item) => {
-    if (!item || !item.url) return;
-    const id = Number(item.msgId) || 0;
-    if (!newest || id > newest.id) newest = { id, item };
-    if (item.kind === 'zip' && (!newestZip || id > newestZip.id)) newestZip = { id, item };
-  });
-  const latest = newestZip || newest;
-  if (!latest) return { inline_keyboard: [BACK_ROW] };
-  const zip = latest.item.kind === 'zip';
-  return {
-    inline_keyboard: [[{
-      text: zip ? '📦 音源包 · 点开解压' : '🎵 音源文件 · 点开导入',
-      url: latest.item.url,
-    }], BACK_ROW],
-  };
+  const auto = await audioAutoList(env);   // 新的在前
+  const rows = [];
+  if (auto.length) {
+    // 倒过来铺：老的在上面，新发的自然接在后面，按钮标题直接用文件名
+    const items = auto.slice().reverse();
+    for (let i = 0; i < items.length; i += 2) {
+      rows.push(items.slice(i, i + 2).map((item) => ({
+        text: String(item.name || '音源').slice(0, 40),
+        url: item.url,
+      })));
+    }
+  } else {
+    // KV 还是空的（刚装、或被人清过）：退回写死的那两条
+    const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
+    for (let i = 0; i < fixed.length; i += 2) {
+      rows.push(fixed.slice(i, i + 2).map((item) => ({ text: item.label || '音源', url: item.url })));
+    }
+  }
+  rows.push(BACK_ROW);
+  return { inline_keyboard: rows };
 }
 
 /** 群里发来音源：入卡（自动成为卡上最新那条）、告诉他一声、给管理员一个撤回按钮 */
@@ -227,7 +225,7 @@ async function maybeTrackAudioSource(message, env) {
 
   await sendEphemeral(
     env, chat.id, from.id,
-    `🎵 收到了，「${rec.name}」已经放到音源卡最新一条。\n点「🎵 音源」就能跳回这条。`,
+    `🎵 收到了，「${rec.name}」已经接在音源卡最后。\n点「🎵 音源」就能跳回这条。`,
   );
   if (env.ADMIN_CHAT_ID && String(from.id) !== String(env.ADMIN_CHAT_ID)) {
     await sendMessage(
@@ -236,7 +234,7 @@ async function maybeTrackAudioSource(message, env) {
         '🎵 群里有人发音源，已自动加进音源卡',
         `谁：${rec.fromName || rec.fromId}`,
         `文件：${rec.name}`,
-        '音源卡上现在只挂最新这一条',
+        '按钮已接在音源卡最后（标题就是文件名）',
       ].join('\n'),
       false, null,
       { inline_keyboard: [[{ text: '🗑 从音源卡撤掉', callback_data: `ao:del:${rec.msgId}` }]] },
@@ -3585,7 +3583,7 @@ async function handleCallback(cq, env) {
       if ((cq.message || {}).chat && (cq.message || {}).message_id) {
         await editCard(
           env, cq.message.chat.id, cq.message.message_id,
-          done ? '🗑 已从音源卡撤掉，音源卡自动退回上一条。' : '⚠️ 没写进 KV，再点一次试试。',
+          done ? '🗑 已从音源卡撤掉这个按钮。' : '⚠️ 没写进 KV，再点一次试试。',
           { inline_keyboard: [] },
         );
       }
