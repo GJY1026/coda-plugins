@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       worker_src:
-        description: 'worker.js 下载地址（留空用下面的默认直链）'
+        description: 'worker.js 下载地址（留空用仓库里那份）'
         required: false
         default: ''
   push:
@@ -55,15 +55,17 @@ jobs:
           echo "account: $ID"
           echo "CF_ACCOUNT_ID=$ID" >> "$GITHUB_ENV"
 
-      # 默认直链跟着每次改动换：新包传上去拿到新链接，把下面这个值改掉就行
+      # 不填地址就用仓库里这份 worker.js（部署完会回填，仓库始终等于线上）
+      # 以前默认指向 CDN 直链，CDN 一抽风（35/28）整轮就白跑；raw 这条路一直通
       - name: 取最新 worker.js
         env:
           SRC: ${{ github.event.inputs.worker_src }}
-          DEFAULT_SRC: 'https://aka.doubaocdn.com/s/Wpwj4a9ekq'
+          DEFAULT_SRC: 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main/worker/worker.js'
         run: |
           URL="${SRC:-$DEFAULT_SRC}"
           echo "下载：$URL"
-          curl -fsSL "$URL" -o worker/worker.js
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 120 "$URL" -o worker/worker.js
+          wc -c < worker/worker.js
 
       - name: 内容闸门
         run: |
