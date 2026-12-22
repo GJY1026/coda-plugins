@@ -125,7 +125,7 @@ const ISLAND_TEXT = `📢关于灵动岛：
 // 音源卡：按钮只有一个，有整包挂整包、没包挂最新的单条；文案只留「点哪、怎么装、装不上怎么办」
 const AUDIO_TEXT = `🎵 音源文件
 
-下面按钮直达最新的一条：有整包就挂整包，装一次顶一堆。
+点下面按钮直接跳过去，有整包就挂整包，装一次顶一堆。
 装法：Coda → 设置 → 自定义源管理 → 本地导入，选 .js（拿到 zip 先解压）
 一个包里多个源就逐个导入；没声音、搜不到歌就换一个。
 这些是群内消息，要用群里的账号才打得开。`;
@@ -208,7 +208,7 @@ async function audioListKeyboard(env) {
   const zip = latest.item.kind === 'zip';
   return {
     inline_keyboard: [[{
-      text: zip ? '📦 最新音源 · 点开解压' : '🎵 最新音源 · 点开导入',
+      text: zip ? '📦 音源包 · 点开解压' : '🎵 音源文件 · 点开导入',
       url: latest.item.url,
     }], BACK_ROW],
   };
