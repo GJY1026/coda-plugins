@@ -193,25 +193,16 @@ const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
 async function audioListKeyboard(env) {
   const auto = await audioAutoList(env);   // 新的在前
   const rows = [];
-  if (auto.length) {
-    // 倒过来铺：老的在上面，新发的自然接在后面，按钮标题直接用文件名
-    const items = auto.slice().reverse();
-    for (let i = 0; i < items.length; i += 2) {
-      rows.push(items.slice(i, i + 2).map((item) => ({
-        text: String(item.name || '音源').slice(0, 40),
-        url: item.url,
-      })));
-    }
-  } else {
+  // 一行一个：文件名长（coda音源更新-261219（包）.zip 这种），并排两个会被截成「coda音源更新-2…」
+  const buttons = auto.length
+    ? auto.slice().reverse().map((item) => ({ text: String(item.name || '音源'), url: item.url }))
     // KV 还是空的（刚装、或被人清过）：退回写死的那两条
-    const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
-    for (let i = 0; i < fixed.length; i += 2) {
-      rows.push(fixed.slice(i, i + 2).map((item) => ({
-        text: String(item.name || item.label || '音源').slice(0, 40),
-        url: item.url,
-      })));
-    }
-  }
+    : (AUDIO_SOURCES || []).filter((item) => item && item.url)
+      .map((item) => ({ text: String(item.name || item.label || '音源'), url: item.url }));
+  buttons.forEach((button) => {
+    const text = button.text.slice(0, 44).trim() || '音源';
+    rows.push([{ text, url: button.url }]);
+  });
   rows.push(BACK_ROW);
   return { inline_keyboard: rows };
 }
