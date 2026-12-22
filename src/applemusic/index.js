@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.0.9';
+var PLUGIN_VERSION = '5.1.1';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2830,7 +2830,14 @@ module.exports.activate = function (coda) {
     // 港区独有的歌单照样能打开，只是不再抢占本区。
     // 2.4.26：锁国区时国区排第一，内容区只当「国区没有这条」的兜底；
     // 没切区（或被 prefer 指定了国区）时维持原来的「本区 → 归属区 → cn → us」。
-    var head = detailLockOn() ? ['cn', hint, sf] : [sf, hint, 'cn'];
+    // 5.0.10：**歌单详情不许被「锁国区」抢到国区去取**。
+    // Apple 的编辑歌单同一个 id 在每个区都有一份、内容却是各区的（韩区「오늘의 히트곡」、
+    // 国区「今日热门」共用 pl.f4d106…）。以前这里给 playlists 也套了「国区排第一」，
+    // 结果韩区/美区点开自家歌单，进去看到的是国区那份歌单（王菲、周杰伦…），
+    // 标题也变成国区的中文名——整页串味。曲目名要国区写法这件事由 libTracksLock
+    // 按 isrc 改名解决，跟「去哪取这本歌单」是两码事，所以歌单永远本区优先。
+    var lockFirst = detailLockOn() && kindSegment !== 'playlists';
+    var head = lockFirst ? ['cn', hint, sf] : [sf, hint, 'cn'];
     head.concat(['us']).forEach(function (x) {
       if (x && order.indexOf(x) < 0) order.push(x);
     });
@@ -2865,7 +2872,7 @@ module.exports.activate = function (coda) {
         if (res.ok) {
           lastCatalogStorefront = order[i];
           // 2.4.26：锁国区时国区排第一，落到别人身上就说明国区没有这条，留一行给日志
-          if (detailLockOn() && order[i] !== CN_SF) {
+          if (lockFirst && order[i] !== CN_SF) {
             try { lgWarn('AM 详情锁国区：' + kindSegment + (id ? (' ' + id) : '') + ' 国区没有，用 ' + order[i]); } catch (eLk6) { }
           }
           var text = '';
@@ -5096,6 +5103,8 @@ module.exports.activate = function (coda) {
     }
   }
 
+  // 5.1.1：同一个歌单在同一瞬间被叫两次（卡片和详情页一起来）时共用同一发网络请求
+  var plDetInflight = {};
   function plDetailGet(key) {
     var hit = plDetailCache[key];
     if (!hit) return null;
@@ -15909,17 +15918,40 @@ module.exports.activate = function (coda) {
               tracksCat = cachedCat.tracks;
               if (catFromDisk || Date.now() - (cachedCat.at || 0) > 90 * 1000) plWarmCatalog(id);
             } else {
-              var json = await catalogFetch('playlists', id, { include: 'tracks' });
-              itemCat = dataList(json)[0] || pl;
-              // 用 catalogFetch 实际命中的店面拼补页地址，跨区歌单不会因为店面不同 404
-              var sfvCat = lastCatalogStorefront || await pSfCat || await storefront();
-              tracksCat = await playlistTracks(itemCat, '/v1/catalog/' + sfvCat + '/playlists/' + id);
-              // 2.4.26：落到外区那条时，曲目名按 isrc 锁成国区写法，
-              // 放歌时跨源匹配才认得出「同一个录音」。
-              if (detailLockOn() && lastCatalogStorefront !== CN_SF) {
-                try { await libTracksLock(tracksCat); catLocked = true; } catch (eLk4) { }
+              // 5.1.1：同一个 id 几乎同时被叫两次（首页卡片预取 + 用户点进详情）以前各发一份
+              // 100 首的整包，蜂窝网上白等一整跳（真机日志里同一 id 200ms 内出现两条 800/1000ms）。
+              // 现在同一 id 只跑一发网络，后来的直接共用在途结果。
+              var inflP = plDetInflight[id];
+              if (!inflP) {
+                inflP = (async function () {
+                  var json = await catalogFetch('playlists', id, { include: 'tracks' });
+                  var it = dataList(json)[0] || pl;
+                  // 用 catalogFetch 实际命中的店面拼补页地址，跨区歌单不会因为店面不同 404
+                  var sfvCat = lastCatalogStorefront || await pSfCat || await storefront();
+                  var tr = await playlistTracks(it, '/v1/catalog/' + sfvCat + '/playlists/' + id);
+                  // 2.4.26：落到外区那条时，曲目名按 isrc 锁成国区写法，
+                  // 放歌时跨源匹配才认得出「同一个录音」。
+                  var lk = false;
+                  if (detailLockOn() && lastCatalogStorefront !== CN_SF) {
+                    try { await libTracksLock(tr); lk = true; } catch (eLk4) { }
+                  }
+                  plDetailSet('pl:' + id, it, tr);
+                  return { item: it, tracks: tr, locked: lk };
+                })();
+                plDetInflight[id] = inflP;
+                (function (pp) {
+                  var clear = function () { if (plDetInflight[id] === pp) delete plDetInflight[id]; };
+                  pp.then(clear, clear);
+                })(inflP);
               }
-              plDetailSet('pl:' + id, itemCat, tracksCat);
+              var gotDet;
+              try { gotDet = await inflP; } catch (eInf) {
+                if (plDetInflight[id] === inflP) delete plDetInflight[id];
+                throw eInf;
+              }
+              itemCat = gotDet.item;
+              tracksCat = gotDet.tracks;
+              catLocked = !!gotDet.locked;
             }
             var plOut = playlist(itemCat);
             // 1.5.9：一行时耗，方便核对「外区歌单点开」到底慢在取数还是慢在渲染。
