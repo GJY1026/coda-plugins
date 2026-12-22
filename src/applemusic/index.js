@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.0.8';
+var PLUGIN_VERSION = '5.0.9';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -6398,8 +6398,16 @@ module.exports.activate = function (coda) {
    */
   async function regionChartSections() {
     var sf = await storefront();
+    // 5.0.9：探索货架这一发原来把 playlists/songs/albums 三类 20 条的全量属性都要回来
+    // （含 previews/editorialNotes/playParams），真机蜂窝上换区要 800~1000ms。
+    // 这段只用来画卡片（名字/艺人/封面/时长），字段收窄一半以上体积，卡片内容不变。
     var json = await api('/v1/catalog/' + sf + '/charts', {
-      query: { types: 'playlists,songs,albums', limit: '20' },
+      query: {
+        types: 'playlists,songs,albums', limit: '20',
+        'fields[playlists]': 'name,artwork,artistName,curatorName',
+        'fields[songs]': 'name,artistName,artwork,durationInMillis',
+        'fields[albums]': 'name,artistName,artwork',
+      },
     });
     var res = (json && json.results) || {};
     var out = [];
@@ -15814,7 +15822,25 @@ module.exports.activate = function (coda) {
             var savedC = null;
             try { savedC = JSON.parse(coda.storage.get(ckC, 'null')); } catch (eS0) { savedC = null; }
             var rowsC = null, grpNameC = '';
-            try {
+            // 5.0.9：榜单【落盘秒开】。真机蜂窝上这一发 charts 100 首要 700~1000ms，
+            // 而榜单半天才动几名——手上那份 3 小时内的落盘完全够看。先拿落盘立刻出页，
+            // 同一发在后台换新落盘，下次进来就是新的；没落盘才走网络。
+            var chartFresh = !!(savedC && savedC.rows && savedC.rows.length && (Date.now() - (savedC.at || 0) < 3 * 3600 * 1000));
+            if (chartFresh) {
+              rowsC = savedC.rows;
+              grpNameC = savedC.name || '';
+              try {
+                (async function () {
+                  try {
+                    var jBg = await api('/v1/catalog/' + sfC + '/charts', { quiet: true, query: { types: kindC, limit: '100' } });
+                    var gBg = (((jBg || {}).results || {})[kindC] || [])[0] || {};
+                    if (gBg.data && gBg.data.length) {
+                      coda.storage.set(ckC, JSON.stringify({ at: Date.now(), name: gBg.name || '', rows: gBg.data }));
+                    }
+                  } catch (eBg) { }
+                })();
+              } catch (eBg2) { }
+            } else try {
               var jC = await api('/v1/catalog/' + sfC + '/charts', { query: { types: kindC, limit: '100' } });
               var grpC = (((jC || {}).results || {})[kindC] || [])[0] || {};
               rowsC = grpC.data || [];
@@ -15845,7 +15871,8 @@ module.exports.activate = function (coda) {
             // 名字的联网补齐和艺人补全并发跑，不再一段等完再等下一段。
             try { zhApplyRowNames(rowsC); } catch (eZC0) { }
             var tChart1 = Date.now();
-            try { await zhFillNow(rowsC, 360); } catch (eZCN) { }
+            // 5.0.9：秒开的落盘行上一轮早就套过名，别再等一轮预算（行内已有名字就用）。
+            if (!chartFresh) { try { await zhFillNow(rowsC, 360); } catch (eZCN) { } }
             try { zhFillBackfill(zhMissIsrcs(rowsC)); } catch (eZB) { }
             var songsC = rowsC.slice(0, 100).map(song);      // 名字以补完后的行为准（100 条 <1ms）
             var tChart2 = Date.now();
@@ -15856,7 +15883,7 @@ module.exports.activate = function (coda) {
             try { markLiked(songsC, null); } catch (eC) { }
             try {
               lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' +
-                (savedC ? '（落盘兜底可用）' : '') + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 艺人后台');
+                (chartFresh ? '（落盘秒开·后台换新）' : (savedC ? '（落盘兜底可用）' : '')) + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 艺人后台');
             } catch (eCt) { }
             return { playlist: pvC, songs: songsC, isLiked: false, isSubscribed: false, isOwned: false };
           }
