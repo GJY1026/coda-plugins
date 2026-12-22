@@ -22,7 +22,8 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
-// 音源卡只挂「最新的一条」，不再编号排队：群友不用在一堆 ①②③ 里挑哪个能用。
+// 音源卡只挂「一条」，不再编号排队：群友不用在一堆 ①②③ 里挑哪个能用。
+// 优先挂整包（zip）——一个包顶一堆单条源，装一次就齐；群里没包时才挂最新的单条 .js。
 // 谁最新由 msgId 说了算 —— 群里发的新音源会自动进 KV（audioAutoList），比这两个写死的更新；
 // 写死的这两条只是 KV 空掉时的兜底，正常轮不到它们出场。
 const AUDIO_SOURCES = [
@@ -121,10 +122,10 @@ const ISLAND_TEXT = `📢关于灵动岛：
 
 （感谢群友zhay 分享的方法👏）`;
 
-// 音源卡：按钮只有一个，永远指向群里最新那条；文案只留「点哪、怎么装、装不上怎么办」
+// 音源卡：按钮只有一个，有整包挂整包、没包挂最新的单条；文案只留「点哪、怎么装、装不上怎么办」
 const AUDIO_TEXT = `🎵 音源文件
 
-下面按钮直达群里最新的一条，点开就下。
+下面按钮直达最新的一条：有整包就挂整包，装一次顶一堆。
 装法：Coda → 设置 → 自定义源管理 → 本地导入，选 .js（拿到 zip 先解压）
 一个包里多个源就逐个导入；没声音、搜不到歌就换一个。
 这些是群内消息，要用群里的账号才打得开。`;
@@ -193,12 +194,16 @@ const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
 async function audioListKeyboard(env) {
   const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
   const auto = await audioAutoList(env);
-  // 写死的和自动收录的一起比 msgId，谁大谁就是「最新」——群友只看这一个按钮
-  let latest = null;
+  // 写死的和自动收录的一起过一遍：整包里挑最新那条，整包一个没有才退回最新的单条
+  let newest = null;
+  let newestZip = null;
   fixed.concat(auto).forEach((item) => {
+    if (!item || !item.url) return;
     const id = Number(item.msgId) || 0;
-    if (item.url && (!latest || id > latest.id)) latest = { id, item };
+    if (!newest || id > newest.id) newest = { id, item };
+    if (item.kind === 'zip' && (!newestZip || id > newestZip.id)) newestZip = { id, item };
   });
+  const latest = newestZip || newest;
   if (!latest) return { inline_keyboard: [BACK_ROW] };
   const zip = latest.item.kind === 'zip';
   return {
