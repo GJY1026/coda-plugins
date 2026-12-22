@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.0.6';
+var PLUGIN_VERSION = '5.0.8';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3334,6 +3334,42 @@ module.exports.activate = function (coda) {
     } catch (e) { }
   }
 
+  var artCjkMissAt = {};
+  /** 5.0.7：汉字名 → 国区/港区目录里的艺人 id。id 跨区一致，可直接在拉丁店面用。 */
+  async function cjkArtistIdByName(name) {
+    var key = String(name || '').trim();
+    if (!key) return '';
+    // 合唱名（「汪苏泷 & 五月天 阿信」这种）整串在目录里搜不到，拆出第一个歌手再认一次：
+    // 真机日志里剩下的未命中全是这一类，拆开之后点歌手名就有落点了。
+    var cands = [key];
+    var sp = String(key).split(/\s*[&、,，/]\s*|\s+feat\.?\s+/i)[0];
+    if (sp && sp !== key && sp.length > 1) cands.push(sp);
+    var probe = async function (sf) {
+      for (var c = 0; c < cands.length; c++) {
+        var term = cands[c], want = relayToSimplified(term);
+        try {
+          var json = await api('/v1/catalog/' + sf + '/search', {
+            quiet: true, timeout: 1800,
+            query: { term: term, types: 'artists', limit: '5' },
+          });
+          var rows = (json.results && json.results.artists && json.results.artists.data) || [];
+          for (var i = 0; i < rows.length; i++) {
+            var nm = relayToSimplified((rows[i].attributes && rows[i].attributes.name) || '');
+            if (nm && want && nm === want) return String(rows[i].id);
+          }
+        } catch (e) { }
+      }
+      return '';
+    };
+    try {
+      var ids = await raceMs(Promise.all([probe(CN_SF), probe('hk')]), 1600, null);
+      if (ids) {
+        for (var k = 0; k < ids.length; k++) if (ids[k]) return ids[k];
+      }
+    } catch (e2) { }
+    return '';
+  }
+
   async function resolveArtistIdByName(name) {
     var key = String(name || '').trim();
     if (!key) return '';
@@ -3342,6 +3378,15 @@ module.exports.activate = function (coda) {
     try {
       var sf = await storefront();
       if (hanNameOnLatinSf(key, sf)) {
+        // 5.0.7 修：拉丁店面（us/gb/jp 这些）的目录里中国/日韩歌手是拉丁写法，拿汉字名去搜必然
+        // 空手 —— 以前这里直接判未命中，真机上就成了「孙燕姿/林俊杰/邓紫棋/中岛美雪…点不动」
+        // （一份 10 分钟日志里 13 条）。Apple 的艺人 id 是跨区一致的，所以先用国区/港区按
+        // 汉字名认出 id（两路并发、先到先得、1.5 秒上限），这个 id 在当前店面照样能打开：
+        // 实测 孙燕姿 83405200 → us「Yanzi Sun」、邓紫棋 425208570 → us「G.E.M.」。
+        if (artCjkMissAt[key] && Date.now() - artCjkMissAt[key] < 10 * 60 * 1000) return '';
+        var hitCjk = await cjkArtistIdByName(key);
+        if (hitCjk) { artistIdByName[key] = hitCjk; artNameSave(); return hitCjk; }
+        artCjkMissAt[key] = Date.now();
         if (!artMissLogged[key]) artMissNote(key, sf);
         return '';
       }
@@ -4584,8 +4629,11 @@ module.exports.activate = function (coda) {
             var is = realIsrc(a.isrc);
             if (!is || uniq.indexOf(is) < 0) continue;
             if (!zhHasHan(a.name)) continue;   // 外区名也是外文就别覆盖
-            if (dry) out.names[is] = { id: String(rr[x].id || ''), n: a.name, a: a.artistName, l: a.albumName };
-            else zhLearn(is, String(rr[x].id || ''), a.name, a.artistName, a.albumName);
+            // 5.0.8：港区兜底给的是繁体（我懷念的/說謊者），拿去匹配音源时简体源对不上。
+            // 落盘前统一转简体：显示和匹配用同一份简体名，国区名天然就是简体，口径一致。
+            var nmX = sf === 'hk' ? relayToSimplified(a.name) : a.name;
+            if (dry) out.names[is] = { id: String(rr[x].id || ''), n: nmX, a: a.artistName, l: a.albumName };
+            else zhLearn(is, String(rr[x].id || ''), nmX, a.artistName, a.albumName);
             learned++;
           }
         } catch (e) { okAll = false; }
@@ -4621,6 +4669,10 @@ module.exports.activate = function (coda) {
     var sf0 = sfNowSync();
     if (!sf0 || sf0 === CN_SF) return 0;
     if (!list || !list.length) return 0;
+    // 5.0.7：拉丁店面（us/gb/jp 这些）的内容大多在国区/港区没上架，套名这轮基本全空手，
+    // 等满整个预算纯属白等。上限收到 260ms，没学到的交给 zhFillBackfill 后台慢慢补
+    // （实测美区榜单这轮从 360 打到 260，页面少等 100ms，名字照样在后台补齐）。
+    if (!CJK_SF[String(sf0).toLowerCase()] && (budget || 500) > 260) budget = 260;
     var work = (async function () {
       var got = 0, t0 = Date.now();
       var miss = zhStillMiss(list).slice(0, 100);
@@ -4736,7 +4788,11 @@ module.exports.activate = function (coda) {
       // 5.0.3：锁国区名字要按 isrc 去国区查（冷启动可能好几跳）。给 500ms 软预算，
       // 超时就先按现有名字把页面交出去，认到的名字会落进 zhName 缓存，下次打开直接命中。
       // 5.0.6：并发批量实测 100 首国区命名 ~230ms，620ms 的软预算等于白等；收到 420 仍留一倍抖动余量。
-      try { await raceMs(libNameResolve(list), 420, null); } catch (e) { }
+      // 5.0.7：拉丁店面（us/gb/jp…）里这批 isrc 绝大多数在国区/港区没上架，认名这轮基本空手，
+      // 等满 420ms 纯属白等（实测美区 60 首歌单「锁名」段吃满 463ms）。收到 260ms，
+      // 没认到的交给下面 zhFillBackfill 后台补——回头再进来就是缓存命中。
+      var lockBudget = CJK_SF[String(sfNow).toLowerCase()] ? 420 : 260;
+      try { await raceMs(libNameResolve(list), lockBudget, null); } catch (e) { }
     }
     var hit = zhApplyRowNames(rows);
     // 5.0.4：预算内没认完的（100 首的外区歌单基本都会超），后台按 isrc 批量补；
@@ -4845,7 +4901,8 @@ module.exports.activate = function (coda) {
       if (!id) return out;
       // 5.0.3：认标题要按封面去国区搜一次，给它 450ms 软预算——认不出来就先用原标题，
       // 认到的名字会进 plName 缓存，下次打开直接命中。
-      var nm = await raceMs(plNameFetch(LIB_SF, id, { id: id, title: t, coverUrl: out.coverUrl }), 450, null);
+      var tBudget = CJK_SF[String(sfNowSync()).toLowerCase()] ? 450 : 300;
+      var nm = await raceMs(plNameFetch(LIB_SF, id, { id: id, title: t, coverUrl: out.coverUrl }), tBudget, null);
       if (nm && nm !== t) {
         out.title = nm;
         try { lgWarn('AM 资料库：详情标题锁国区「' + t + '」→「' + nm + '」'); } catch (e) { }
@@ -15787,14 +15844,20 @@ module.exports.activate = function (coda) {
             // 5.0.6 提速：先把已学到的国区名同步套上 → 立刻映射歌曲并开始补艺人 id，
             // 名字的联网补齐和艺人补全并发跑，不再一段等完再等下一段。
             try { zhApplyRowNames(rowsC); } catch (eZC0) { }
-            var songsC = rowsC.slice(0, 100).map(song);
-            var hydC = hydrateArtistIds(songsC).catch(function () { return null; });
-            try { await Promise.all([zhFillNow(rowsC, 360), hydC]); } catch (eZCN) { }
+            var tChart1 = Date.now();
+            try { await zhFillNow(rowsC, 360); } catch (eZCN) { }
             try { zhFillBackfill(zhMissIsrcs(rowsC)); } catch (eZB) { }
-            songsC = rowsC.slice(0, 100).map(song);          // 名字以补完后的行为准（100 条 <1ms）
-            try { await hydrateArtistIds(songsC); } catch (eHyC) { }
-            try { await markLiked(songsC, null); } catch (eC) { }
-            try { lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' + (savedC ? '（落盘兜底可用）' : '')); } catch (eCt) { }
+            var songsC = rowsC.slice(0, 100).map(song);      // 名字以补完后的行为准（100 条 <1ms）
+            var tChart2 = Date.now();
+            // 5.0.7 提速：艺人 id 补全【不再挡住首屏】。行上的歌手名是榜单数据自带的，
+            // 首屏不缺字；id 只决定歌手名点不点得动，后台补完落进 artMemo/名字缓存，下次进来就有。
+            // 以前这里 await 一整轮（真机蜂窝上就是 300~420ms 干等）。
+            try { hydrateArtistIds(songsC).catch(function () { return null; }); } catch (eHyC) { }
+            try { markLiked(songsC, null); } catch (eC) { }
+            try {
+              lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' +
+                (savedC ? '（落盘兜底可用）' : '') + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 艺人后台');
+            } catch (eCt) { }
             return { playlist: pvC, songs: songsC, isLiked: false, isSubscribed: false, isOwned: false };
           }
           if (id.indexOf('pl.') === 0) {
@@ -15832,11 +15895,10 @@ module.exports.activate = function (coda) {
               plDetailSet('pl:' + id, itemCat, tracksCat);
             }
             var plOut = playlist(itemCat);
-            // 1.5.9：一行时耗，方便核对「外区歌单点开」到底慢在取数还是慢在渲染
-            try {
-              lgWarn('AM 歌单详情：' + id + ' ' + tracksCat.length + ' 首 · ' + (Date.now() - tDetCat) + 'ms' +
-                (cachedCat ? (catFromDisk ? '（落盘）' : '（内存）') : '（网络）'));
-            } catch (eDT) { }
+            // 1.5.9：一行时耗，方便核对「外区歌单点开」到底慢在取数还是慢在渲染。
+            // 5.0.7：改成末尾一次性输出分段（取数 / 锁名 / 艺人后台），只留一行不刷屏。
+            var tDetData = Date.now();
+            var srcTag = cachedCat ? (catFromDisk ? '落盘' : '内存') : '网络';
             var totalDur = 0;
             for (var ti = 0; ti < tracksCat.length; ti++) {
               var dm = tracksCat[ti].attributes && tracksCat[ti].attributes.durationInMillis;
@@ -15867,20 +15929,25 @@ module.exports.activate = function (coda) {
             //   ③ 锁完若真学到新名字，再重建一次歌曲（100 条 <1ms，艺人 id 走 artMemo 记忆，不再请求）。
             try { zhApplyRowNames(tracksCat); } catch (eZn0) { }
             var songsCat = tracksCat.map(song);
-            var hydP = hydrateArtistIds(songsCat).catch(function () { return null; });
             var favP = favNow ? Promise.resolve(favNow) : raceMs(favoriteIds(), 300, null).catch(function () { return null; });
             var lockP = Promise.all([
               catLocked ? null : libTracksLock(tracksCat).catch(function () { return null; }),
               libTitleLock(plOut, itemCat).catch(function () { return null; }),
             ]).catch(function () { return null; });
-            try { await Promise.all([lockP, hydP]); } catch (eLk) { }
-            if (!catLocked) {
-              songsCat = tracksCat.map(song);
-              try { await hydrateArtistIds(songsCat); } catch (eHy2) { }
-            }
+            try { await lockP; } catch (eLk) { }
+            if (!catLocked) songsCat = tracksCat.map(song);   // 锁完重建一次，名字立刻是国区写法
+            var tDetLock = Date.now();
+            // 5.0.7 提速：艺人 id 补全挪到后台。行的歌手名本来就有，id 只影响「点歌手名」
+            // 能不能跳；后台补完写进 artMemo（内存 30 分钟 / 落盘 7 天），下次点开直接命中。
+            // 以前这里 await 一整轮，外区歌单白白多等 300~420ms。
+            try { hydrateArtistIds(songsCat).catch(function () { return null; }); } catch (eHy2) { }
             var favCat = null;
             try { favCat = await favP; } catch (e) { favCat = null; }
             await markLiked(songsCat, favCat);
+            try {
+              lgWarn('AM 歌单详情：' + id + ' ' + tracksCat.length + ' 首 · 总 ' + (Date.now() - tDetCat) + 'ms（' + srcTag + '）' +
+                '｜取数 ' + (tDetData - tDetCat) + ' · 锁名 ' + (tDetLock - tDetData) + ' · 艺人后台');
+            } catch (eDT) { }
             // 1.6.7：宿主的歌单详情星标读的是**结果顶层**的 isLiked（网易云 / QQ / 汽水 / 酷狗
             // 都是这么返回的）。以前只写 playlist.isLiked，宿主拿到 nil 就把那颗星画成灰色不可点，
             // 点了也不发 subscribePlaylist —— 真机上「按钮都是灰的、点了没反应」就是这么来的。
