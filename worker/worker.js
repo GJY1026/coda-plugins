@@ -22,11 +22,12 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
 const BOT_USERNAME = 'codaxiaozhulibot';
 
-// 音源列表：群友每发一条新音源，只在这个数组里加一行，面板会自动多一个「音源 N」按钮，
-// 主面板、私聊回复、群内问句的安静回复、后台预览都用这同一份，不用到处改。
+// 音源卡只挂「最新的一条」，不再编号排队：群友不用在一堆 ①②③ 里挑哪个能用。
+// 谁最新由 msgId 说了算 —— 群里发的新音源会自动进 KV（audioAutoList），比这两个写死的更新；
+// 写死的这两条只是 KV 空掉时的兜底，正常轮不到它们出场。
 const AUDIO_SOURCES = [
-  { label: '① 早前合集', url: 'https://t.me/c/5717500651/26612' },
-  { label: '② 最新上传', url: 'https://t.me/c/5717500651/28430' },
+  { label: '最新上传', url: 'https://t.me/c/5717500651/28430', msgId: 28430 },
+  { label: '早前合集', url: 'https://t.me/c/5717500651/26612', msgId: 26612 },
 ];
 
 // 群内消息直达：统一用 t.me/c/ 链接（tg://openmessage 实测在手机上打不开，别再用）。
@@ -120,30 +121,21 @@ const ISLAND_TEXT = `📢关于灵动岛：
 
 （感谢群友zhay 分享的方法👏）`;
 
-// 音源卡：编号按钮由 AUDIO_SOURCES 生成，源多了自动换行，加源只管改那个数组
+// 音源卡：按钮只有一个，永远指向群里最新那条；文案只留「点哪、怎么装、装不上怎么办」
 const AUDIO_TEXT = `🎵 音源文件
 
-点编号跳到对应群消息
-① 早前合集：源多但老，个别失效
-② 最新上传：优先试这个
-③ 起是之后群里发的单条源，自动加进来
-
-装法：下载后先解压 zip，再 Coda → 设置 → 自定义源管理 → 本地导入，选解压出来的 .js
-一个包里多个源就逐个导入；某个源没声音、搜不到歌，换个再试。
-
-提示登录或打不开：得用群里那个账号打开，这些是群内消息。
-新音源会往后加编号，这张卡自己多按钮，不用重新找。`;
+下面按钮直达群里最新的一条，点开就下。
+装法：Coda → 设置 → 自定义源管理 → 本地导入，选 .js（拿到 zip 先解压）
+一个包里多个源就逐个导入；没声音、搜不到歌就换一个。
+这些是群内消息，要用群里的账号才打得开。`;
 
 // ---------------- 群里发的音源，自动进卡 ----------------
 // 以前加一条音源得改代码重发版；现在群里有人发 .js（音源本体）或名字带「源」的 zip，
-// 记一条进 KV，音源卡自己多一个编号按钮。只认真文件：文本里贴 .js 链接不算，
+// 记一条进 KV，音源卡上的那一个按钮自动跟到最新。只认真文件：文本里贴 .js 链接不算，
 // 否则谁都能拿一句话蹭一个按钮上去。
-const CIRCLE = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',
-  '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱', '⑲', '⑳'];
 const AUDIO_AUTO_KEY = 'meta:audio_auto';
-const AUDIO_AUTO_MAX = 12;   // 卡上最多挂这么多自动项，再多按钮就翻不动了
-
-function circleNum(n) { return CIRCLE[n - 1] || String(n); }
+// 卡上只挂最新一条，这里仍留一截历史：新传的那条万一有问题，管理员撤掉就自动回退到上一条
+const AUDIO_AUTO_MAX = 12;
 
 async function audioAutoList(env) {
   if (!env || !env.STATS) return [];
@@ -196,22 +188,28 @@ async function audioAutoAdd(env, message, item) {
   return (await audioAutoSave(env, list)) ? rec : null;
 }
 
+const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
+
 async function audioListKeyboard(env) {
   const fixed = (AUDIO_SOURCES || []).filter((item) => item && item.url);
-  const buttons = fixed.map((item, i) => ({ text: item.label || `音源 ${i + 1}`, url: item.url }));
   const auto = await audioAutoList(env);
-  auto.forEach((item, i) => {
-    const n = fixed.length + i + 1;
-    const bare = String(item.name || '').replace(/\.(js|zip)$/i, '');
-    buttons.push({ text: `${circleNum(n)} ${bare}${item.kind === 'zip' ? '（包）' : ''}`.slice(0, 60), url: item.url });
+  // 写死的和自动收录的一起比 msgId，谁大谁就是「最新」——群友只看这一个按钮
+  let latest = null;
+  fixed.concat(auto).forEach((item) => {
+    const id = Number(item.msgId) || 0;
+    if (item.url && (!latest || id > latest.id)) latest = { id, item };
   });
-  const rows = [];
-  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
-  rows.push([{ text: '⬅️ 回菜单', callback_data: 'p:help' }]);
-  return { inline_keyboard: rows };
+  if (!latest) return { inline_keyboard: [BACK_ROW] };
+  const zip = latest.item.kind === 'zip';
+  return {
+    inline_keyboard: [[{
+      text: zip ? '📦 最新音源 · 点开解压' : '🎵 最新音源 · 点开导入',
+      url: latest.item.url,
+    }], BACK_ROW],
+  };
 }
 
-/** 群里发来音源：入卡、告诉他进了几号、给管理员一个撤回按钮 */
+/** 群里发来音源：入卡（自动成为卡上最新那条）、告诉他一声、给管理员一个撤回按钮 */
 async function maybeTrackAudioSource(message, env) {
   const chat = message.chat || {};
   if (!chat.id || chat.type === 'private') return false;
@@ -222,10 +220,9 @@ async function maybeTrackAudioSource(message, env) {
   const rec = await audioAutoAdd(env, message, item);
   if (!rec) return false;
 
-  const n = (AUDIO_SOURCES || []).length + (await audioAutoList(env)).length;
   await sendEphemeral(
     env, chat.id, from.id,
-    `🎵 收到了，「${rec.name}」已经是音源卡第 ${circleNum(n)} 号。\n点「🎵 音源」就能跳回这条。`,
+    `🎵 收到了，「${rec.name}」已经放到音源卡最新一条。\n点「🎵 音源」就能跳回这条。`,
   );
   if (env.ADMIN_CHAT_ID && String(from.id) !== String(env.ADMIN_CHAT_ID)) {
     await sendMessage(
@@ -234,7 +231,7 @@ async function maybeTrackAudioSource(message, env) {
         '🎵 群里有人发音源，已自动加进音源卡',
         `谁：${rec.fromName || rec.fromId}`,
         `文件：${rec.name}`,
-        `现在第 ${circleNum(n)} 号`,
+        '音源卡上现在只挂最新这一条',
       ].join('\n'),
       false, null,
       { inline_keyboard: [[{ text: '🗑 从音源卡撤掉', callback_data: `ao:del:${rec.msgId}` }]] },
@@ -3583,7 +3580,7 @@ async function handleCallback(cq, env) {
       if ((cq.message || {}).chat && (cq.message || {}).message_id) {
         await editCard(
           env, cq.message.chat.id, cq.message.message_id,
-          done ? '🗑 已经从音源卡撤掉了，其他人再点音源就看不到这条。' : '⚠️ 没写进 KV，再点一次试试。',
+          done ? '🗑 已从音源卡撤掉，音源卡自动退回上一条。' : '⚠️ 没写进 KV，再点一次试试。',
           { inline_keyboard: [] },
         );
       }
