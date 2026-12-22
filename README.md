@@ -1,6 +1,8 @@
 # Coda 个人插件源
 
-为音乐 App **Coda** 提供的个人插件源，托管在 GitHub；同时提供 GitHub 直链与自建镜像两条入口，内容同源、最多滞后 5 分钟。
+为音乐 App **Coda** 维护的个人插件源，托管在 GitHub。这个仓库不只是"一堆插件包"：除了插件本身，还跑着两套配套服务——GitHub Actions 管收件、巡检、出包和部署，Cloudflare Worker 管镜像加速、群机器人和音频中转。
+
+插件源两条入口，内容同源：GitHub 直链实时最新，自建镜像走边缘缓存、最多滞后 5 分钟。
 **只要不删除本仓库，插件源地址永久有效。**
 
 ## 插件源地址（在 App「添加插件源」中填写）
@@ -17,32 +19,55 @@ https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json
 https://coda-plugins-bot.2849846457.workers.dev/index.json
 ```
 
-当前包含：Apple Music、波点音乐、酷狗音乐、酷我音乐、网易云音乐、汽水音乐、QQ 音乐、Spotify、YouTube Music。
+## 当前收录（14 个）
+
+| 插件 | id | 版本 | 来源 | 说明 |
+| --- | --- | --- | --- | --- |
+| Apple Music | `applemusic` | 5.1.5 | 锅小洋 | 换区播放、四档音质、跨区收藏同步，本仓库主线插件 |
+| 映匣 | `aloha-channels` | 2.4.0 | Aloha | 六通道聚合取流，跨平台歌曲先认录音再换源 |
+| YouTube | `youtube` | 1.3.30 | Aloha | YouTube 音轨取流 |
+| YouTube Music | `youtube-music` | 1.2.9 | FeoEarth | 自带 `updateURL`，上游出新版可自更新 |
+| Bilibili | `bilibili` | 1.2.6 | FeoEarth | 音乐区、热歌、合集与多 P 视频 |
+| Emby | `emby` | 1.0.6 | FeoEarth | 连自己的 Emby 服务器 |
+| 酷我音乐 | `kuwo` | 1.20.6 | coda-plugins | 搜索、歌单、取流 |
+| 汽水音乐 | `qishui` | 1.1.1 | coda-plugins | 搜索、歌单、取流 |
+| 网易云音乐 | `netease` | 1.1.0 | coda-plugins | 搜索、歌单、取流 |
+| 酷狗音乐 | `kugou` | 1.1.0 | coda-plugins | 搜索、歌单、取流（另带酷狗歌词源） |
+| QQ 音乐 | `qq` | 1.1.0 | coda-plugins | 搜索、歌单、取流，支持加密格式下载 |
+| 波点音乐 | `bodian` | 1.0.2 | coda-plugins | 搜索、歌单、取流 |
+| Spotify | `spotify` | 1.0.0 | coda-plugins | 搜索与元数据 |
+| 咪咕音乐 | `migu` | 0.9.7 | coda-plugins | 搜索、取流（音质标记不可全信，虚标会退回上一档） |
+
+版本、描述、SHA256 都以 `index.json` 为准；上表只是方便人看的快照。
 
 ## 目录结构
 
 ```
 coda-plugins/
-├── index.json              # 插件源清单（由脚本自动生成，勿手动改）
-├── plugins/                # 所有插件放这里（.codaplugin）
-│   ├── applemusic.codaplugin
-│   ├── bodian.codaplugin
-│   ├── kugou.codaplugin
-│   ├── kuwo.codaplugin
-│   ├── netease.codaplugin
-│   ├── qishui.codaplugin
-│   ├── qq.codaplugin
-│   ├── spotify.codaplugin
-│   └── youtube-music.codaplugin
-├── state/                  # 记忆：收到哪条消息、哪些来源要定期跟、日志发到哪个私聊
-└── tools/
-    ├── build_index.py      # 扫描插件、计算 SHA256、生成 index.json
-    ├── tg_ingest.py        # 从群里收插件、收链接
-    ├── source_sync.py      # 按来源核对并下载新版
-    ├── sync_upstream.py    # 定时巡检上游
-    ├── notify.py           # 把运行日志推到 Telegram 私聊
-    └── 一键更新.command      # 双击即可完成全部更新
+├── index.json              # 插件源清单（build_index.py 生成，勿手改）
+├── plugins/                # 插件包本体（.codaplugin，本质是 ZIP）
+├── updates/                # 各插件的更新提示文件（version / url / sha256）
+├── worker/worker.js        # Cloudflare Worker：镜像反代、群机器人、音频中转
+├── relay/                  # B 站中转脚本（SCF / Workers 两种入口 + README）
+├── src/applemusic/         # Apple Music 插件源码与 plugin.json
+├── tools/                  # 收件、巡检、出包、部署、统计脚本
+├── .github/workflows/      # 6 条流水线，见「自动化流水线」
+└── state/                  # 记忆：收到哪条消息、跟哪些来源、日志发到哪个私聊
 ```
+
+`tools/` 里各管一段，互不耦合：
+
+| 脚本 | 做什么 |
+| --- | --- |
+| `build_index.py` | 扫描 `plugins/`，读包内 `plugin.json`，算 SHA256，生成 `index.json` 与 `updates/` |
+| `tg_ingest.py` | 从群里收 `.codaplugin` 和插件链接，比版本后落盘 |
+| `source_sync.py` | 按 `state/sources.json` 回访来源，有新版本就换包 |
+| `sync_upstream.py` | 巡检上游 `update.json`（6 小时一轮） |
+| `am_pack.py` / `am_check.js` | Apple Music 插件的打包与静态门禁 |
+| `deploy_worker.py` | 把 `worker/worker.js` 部署到 Cloudflare，读回线上 bindings 后只改有值的 secrets |
+| `cf_kv.py` / `kv_usage.py` | Worker 的 KV 读写与用量统计 |
+| `notify.py` | 把运行日志推到 Telegram 私聊 |
+| `一键更新.command` | 双击跑完「重建清单 + 推送」 |
 
 ## 日常管理（无需懂代码）
 
@@ -110,7 +135,7 @@ YouTube Music 这类插件自带 `updateURL`（自更新），上游一放新版
    - `TG_CHAT_ID`：只接受这个群的消息，例如 `-1001234567890`（必填，防止别的群投稿）
    - `TG_ALLOWED_USERS`：可选，逗号分隔的发送者 user id，填了就只认这些人
    - `TG_ALLOW_NEW_IDS`：可选，设为 `1` 才允许引入仓库里还没有的插件 id
-4. 之后 `.github/workflows/tg-ingest.yml` 每 10 分钟拉一次消息。
+4. 之后 `.github/workflows/tg-ingest.yml` 每 5 分钟轮询一次；群里由 Worker 机器人接到的投稿会走 `repository_dispatch`（`tg_update`）立刻插队，不用等下一轮。
 
 **收件规则（都会在 Actions 日志里写明原因）**
 
@@ -167,6 +192,34 @@ python3 tools/source_sync.py --check <地址>        # 只看有没有新版，�
 
 > Bot API 的下载上限是 20 MB，本仓库这些插件包都在几十 KB，不受影响。
 > 机器人只能拿到它入群之后的消息，历史文件需要重新发一次。
+
+## 群里的「Coda 小助理」（`worker/worker.js`）
+
+另一个机器人 **[@codaxiaozhulibot](https://t.me/codaxiaozhulibot)** 跑在 Cloudflare Worker 上，走 Telegram webhook，状态存在 KV（绑定名 `STATS`）。它负责群里那半边：
+
+- **群友面板**：群里发「菜单」或 `/菜单`，回一张可点面板——插件源、音源、文件使用说明、怎么装 Coda、CarPlay、灵动岛、原版、群友二改版、赞助作者。点按钮就等于发对应指令。
+- **音源面板**：一条音源一个按钮，标题用完整文件名，越往下越新，新发的自动接在最后，最多挂 8 条；管理员删掉那条消息，按钮跟着撤。
+- **投稿入口**：群里发 `.codaplugin` 或插件链接，机器人先判断要不要收录（`.zip` 得带"源"字样、`.js` 一律认），再 `repository_dispatch` 触发收件流水线；带审批白名单，别人的包不会自己进源。
+- **群管**：广告与刷屏按同一套规则累计，同一个号累计到阈值就踢（30 天不犯自动清零，误删可在卡片上撤销一次）；广告规则可 `/广告开`、`/广告关`、`/广告` 查状态，`/测` 自测。
+- **私聊**：`/start` 出私聊面板，赞助收款码也从这里领。
+- **镜像**：`/index.json`、`/plugins/index.json` 反代 GitHub raw，边缘缓存 5 分钟，就是上面那条「自建镜像」地址。
+
+另外两条给机器用的路由：`/__am_audio_7d3f` 是音频中转（B 站直链不带 Referer 就 403，宿主机又加不了请求头，只能过一手），`/__health_9c4f2b7e` 是健康检查。
+
+改完 `worker/worker.js` 提交后**不会自动部署**——部署流水线的 push 触发只监听它自己和 `tools/deploy_worker.py`，否则「部署成功回填 worker.js」的提交会再触发一轮、自己套自己。要上线就在 Actions 页手动触发 `deploy-worker.yml`：不填参数就从仓库 raw 取这份 `worker/worker.js`，也可以填一个别的 `worker_src` 覆盖。部署脚本会先读回线上 bindings，只在 secrets 有值时才写，不会把绑定的 KV 冲掉。
+
+## 自动化流水线
+
+| 流水线 | 触发 | 做什么 |
+| --- | --- | --- |
+| `tg-ingest.yml` | 每 5 分钟 / `repository_dispatch` / 手动 | 收群里和投稿来的插件，比版本、校验、落盘、重建清单、推送 |
+| `sync-upstream.yml` | 每 6 小时 / 手动 | 回访 `state/sources.json` 里的来源和 `UPSTREAMS`，有新版本就换包 |
+| `deploy-worker.yml` | 改 `worker/worker.js` 或本流水线 / 手动 | 部署 Worker，成功后把线上那份回填仓库 |
+| `am-pack-check.yml` | 改 `src/applemusic` | Apple Music 插件打包与静态检查 |
+| `am-source-check.yml` | 每周一 10:00 / 手动 | 把仓库里的音源与插件内置的七档逐字节比，再加真网络探针；值得换就开 issue，不值得只留报告 |
+| `kv-usage.yml` | 每小时 / 手动 | 取 Cloudflare 官方计数写进 KV 的 `meta:kv_usage`，机器人自检读这个键 |
+
+失败时部署流水线会把日志写进仓库根目录的 `deploy-error.log`（`run` 号和账号长度都在里面），下次翻这一个文件就知道挂在哪一步。
 
 ## 工作原理
 
