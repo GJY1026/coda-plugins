@@ -2339,6 +2339,74 @@ function spamExemptAuthor(message) {
   return MODIFIED_SLOTS.some((slot) => slot.hint && slot.hint.test(name));
 }
 
+// 白名单：群主、管理员、二改作者、主人自己发的东西一律不判。
+// 名字匹配容易被蹭（改个昵称就豁免），所以真正管用的是 id 名单：
+// 管理员从 Telegram 现拉（缓存 10 分钟），二改作者从面板登记里取，另加一份手写 KV 名单。
+const SPAM_EXEMPT_KEY = 'meta:spam_exempt';
+const TG_GROUP_ANON = '1087968824'; // 匿名管理员（GroupAnonymousBot）
+const TG_SERVICE_ID = '777000';     // 频道转发/系统消息
+const SPAM_ADMIN_TTL = 600;
+
+/** 要读返回体的 Telegram 调用（tgCall 只回成功与否） */
+async function tgCallJson(env, method, payload) {
+  if (!env.TG_BOT_TOKEN) return null;
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      console.error(method, '失败', response.status, (await response.text()).slice(0, 200));
+      return null;
+    }
+    return await response.json();
+  } catch (error) {
+    console.error(method, '异常', error && error.message);
+    return null;
+  }
+}
+
+/** 群主 + 管理员 id（含 creator）。缓存 10 分钟，失败只缓存 60 秒，别每条消息都去撞 API */
+async function spamAdminIds(env, chatId) {
+  const cacheKey = `spam-admins:${chatId}`;
+  const cached = await recall(cacheKey);
+  if (cached !== null) return cached ? cached.split(',').filter(Boolean) : [];
+  const data = await tgCallJson(env, 'getChatAdministrators', { chat_id: chatId });
+  if (!data || !data.ok || !Array.isArray(data.result)) {
+    await rememberValue(cacheKey, '', 60);
+    return [];
+  }
+  const ids = data.result.map((item) => String((item.user || {}).id || '')).filter(Boolean);
+  await rememberValue(cacheKey, ids.join(','), SPAM_ADMIN_TTL);
+  return ids;
+}
+
+/** 白名单 id：面板里登记的二改作者 + KV 手写名单（逗号/空格/换行分隔） */
+async function spamExemptIds(env) {
+  const authorIds = MODIFIED_SLOTS
+    .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
+    .filter(Boolean)
+    .map((hit) => hit[1]);
+  let manual = [];
+  try {
+    const raw = await env.STATS.get(SPAM_EXEMPT_KEY);
+    if (raw) manual = String(raw).split(/[\s,，]+/).filter(Boolean);
+  } catch {
+    // 读不到就只按作者名单走
+  }
+  return [...authorIds, ...manual];
+}
+
+async function spamExemptId(env, chatId, uid) {
+  const id = String(uid || '');
+  if (!id) return false;
+  if (id === TG_GROUP_ANON || id === TG_SERVICE_ID) return true;
+  if (env.ADMIN_CHAT_ID && id === String(env.ADMIN_CHAT_ID)) return true;
+  if ((await spamExemptIds(env)).includes(id)) return true;
+  return (await spamAdminIds(env, chatId)).includes(id);
+}
+
 function spamHash(text) {
   let hash = 0;
   for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
@@ -2850,15 +2918,19 @@ async function guardGroupSpam(message, env) {
   if (!env.TG_BOT_TOKEN) return false;
   // 带文件的走投稿收件，这里一个都不碰
   if (message.document || message.video || message.audio || message.voice || message.animation) return false;
-  if (spamExemptAuthor(message)) return false;
   const from = message.from || {};
-  if (env.ADMIN_CHAT_ID && String(from.id) === String(env.ADMIN_CHAT_ID)) return false;
-  if (await spamOff(env)) return false;
+  // 黑名单优先：已经被人手动拉黑的号，改个昵称蹭作者名也没用
+  const blocked = (await spamBlockList(env)).includes(String(from.id));
+  if (!blocked) {
+    // 白名单：二改作者（id 名单 + 昵称兜底）、群主与管理员、匿名管理员、主人自己
+    if (spamExemptAuthor(message)) return false;
+    if (await spamExemptId(env, chat.id, from.id)) return false;
+    if (await spamOff(env)) return false;
+  }
 
   const text = spamText(message);
   if (!text) return false;
 
-  const blocked = (await spamBlockList(env)).includes(String(from.id));
   if (blocked) {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
