@@ -2217,8 +2217,12 @@ const SPAM_HARD = [
 // 兑换类广告既不写「日赚」也没有链接，硬词表一条都没碰到。
 const SPAM_CRYPTO = /(?:usdt|泰达币|trc20|erc20|u商|u卡|场外|otc|上分|下分|上下分|走u|收u|出u|币圈|虚拟币|btc|eth)/i;
 const SPAM_MONEY = /(?:\d+|[零一二两三四五六七八九十百千万]+)\s*[来多]?\s*(?:块|元|刀|u|usdt|人民币|rmb|cny|万)/i;
-const SPAM_GROW = /(?:滚雪球|翻倍|回本|保本|稳赚|包赚|日结|周结|返水|返利|彩金|首存|高佣|佣金|分成|收益)/;
+const SPAM_GROW = /(?:滚雪球|翻倍|回本|保本|稳赚|包赚|日结|周结|返水|返利|彩金|首存|高佣|佣金|分成|收益|日入|月入|年入|日进|躺赚)/;
 const SPAM_AT = /@[A-Za-z0-9_]{4,}/;
+// 「介绍日入20oo」这类：收益词后面直接跟一个钱数，但故意不写「元/块」单位，
+// 好绕开 SPAM_MONEY。所以单独认一次「收益词 + 数字」，字母 O 当 0 后再比。
+// 2026-12-23 漏网案例：同一个人 20 分钟里连发 4 条「介绍日入20oo」，三层规则一条都没碰到。
+const SPAM_EARN_PAY = /(?:日入|月入|年入|日进|日赚|日结|周结|提成|介绍费|佣金|分红)\s*[:：]?\s*[¥￥$]?\s*\d[\d.,]*\s*(?:k|w|万|千)?/i;
 
 // 昵称/用户名里的广告。引流号最省事的做法：文案干净得像路人，广告全写在名字上
 // （「USDT 兑换 +v xxxx」「BC 兑换」），或者名字就是掩码（3Ooo、yitian8000）。
@@ -2310,6 +2314,7 @@ function spamScore(text) {
   if (SPAM_CRYPTO.test(flat)) { score += 2; why.push('币圈话术'); }
   if (SPAM_GROW.test(flat)) { score += 2; why.push('收益诱导'); }
   if (SPAM_MONEY.test(flat)) { score += 1; why.push('金额'); }
+  if (SPAM_EARN_PAY.test(spamSkeleton(flat))) { score += 2; why.push('收益承诺'); }
   if (text.length <= 80) { score += 1; why.push('短消息'); }
   if (SPAM_TOPIC_OK.test(text)) { score -= 2; why.push('本群主题'); }
   if (SPAM_ASK_WORD.test(text)) { score -= 3; why.push('在提问'); }
@@ -2318,7 +2323,8 @@ function spamScore(text) {
 
 // 正常语境里本来就有的域名，带这些就不算「可疑外链」
 // 特别注意 t.me/c/：群内消息深链，插件源和二改面板天天在用，绝不能当广告
-const SPAM_HOST_OK = /(?:github\.com|githubusercontent\.com|gitee\.com|doubao\.com|doubaocdn\.com|bilibili\.com|youtube\.com|pan\.baidu\.com|aliyundrive\.com|123pan\.com|lanzou[a-z]?\.com|quark\.cn|weiyun\.com|icloud\.com|t\.me\/c\/)/i;
+// 抖音分享链接（v.douyin.com/xxx）也是群里的日常，别当外链删
+const SPAM_HOST_OK = /(?:github\.com|githubusercontent\.com|gitee\.com|doubao\.com|doubaocdn\.com|bilibili\.com|youtube\.com|douyin\.com|iesdouyin\.com|pan\.baidu\.com|aliyundrive\.com|123pan\.com|lanzou[a-z]?\.com|quark\.cn|weiyun\.com|icloud\.com|t\.me\/c\/)/i;
 
 function spamText(message) {
   const text = String(message.text || message.caption || '').trim();
@@ -2683,6 +2689,11 @@ function spamRules(text, newbie, nameHit = '') {
   if (spamProbeShape(text) || spamProbeCode(text)) {
     if (newbie) return { level: 'hard', reason: '新人发纯数字/随机串试探', escalate: true };
     return { level: 'soft', reason: '纯数字/随机串短消息' };
+  }
+  // 收益词 + 没写单位的钱数（介绍日入20oo）：新人直接删，老号先让模型读一遍再定
+  if (SPAM_EARN_PAY.test(spamSkeleton(flat))) {
+    if (newbie) return { level: 'hard', reason: '新人 + 收益承诺（没写单位的钱数）' };
+    return { level: 'soft', reason: '收益承诺 + 数字' };
   }
   for (const [re, why] of SPAM_SOFT) {
     if (!re.test(text)) continue;
