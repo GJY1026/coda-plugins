@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.2.7';
+var PLUGIN_VERSION = '5.2.9';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3511,6 +3511,52 @@ module.exports.activate = function (coda) {
       coda.storage.set(artMemoPersistKey(), JSON.stringify({ at: Date.now(), m: artMemo }));
     } catch (e) { /* 落不了盘不影响本次会话 */ }
   }
+  // 5.2.8：曲目 id → 专辑 id 的记忆（落盘 90 天）。
+  // 宿主播放页判断「封面能不能点」只看 track.album.id 是不是 0（NowPlayingView.tappableArtwork），
+  // 而歌单/榜单/资料库的 tracks 关系里只有 albumName、没有 albums 关系，
+  // song() 只能给 {name}，宿主拿到 AlbumRef.id = 0 —— 表现就是点封面不跳专辑页。
+  // 这里按目录曲目 id 记下专辑 id（目录 id 跨区一致），补全一次就永久复用。
+  var albumById = {};
+  var ALBUM_PERSIST_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+  var ALBUM_PERSIST_MAX = 4000;
+  var albumMemoLoaded = false;
+  var albumMemoSavedAt = 0;
+  function albumPersistKey() { return 'am-salbum:' + SESSION_SLOT; }
+  function albumMemoLoadSaved() {
+    if (albumMemoLoaded) return;
+    albumMemoLoaded = true;
+    try {
+      var saved = JSON.parse(coda.storage.get(albumPersistKey(), 'null'));
+      if (saved && saved.m && Date.now() - (saved.at || 0) < ALBUM_PERSIST_TTL_MS) albumById = saved.m;
+    } catch (e) { /* 存坏了当没有 */ }
+  }
+  function albumMemoSave(force) {
+    try {
+      if (!force && Date.now() - albumMemoSavedAt < 10 * 1000) return;
+      albumMemoSavedAt = Date.now();
+      var keys = Object.keys(albumById);
+      if (keys.length > ALBUM_PERSIST_MAX) {
+        var trimmed = {};
+        for (var i = keys.length - ALBUM_PERSIST_MAX; i < keys.length; i++) trimmed[keys[i]] = albumById[keys[i]];
+        albumById = trimmed;
+      }
+      coda.storage.set(albumPersistKey(), JSON.stringify({ at: Date.now(), m: albumById }));
+    } catch (e) { /* 落不了盘不影响本次会话 */ }
+  }
+  function albumHasId(s) {
+    return !!(s && s.album && typeof s.album === 'object' && String(s.album.id || ''));
+  }
+  /** 把专辑 id 写进这首歌：宿主只认 album.id（字符串/数字）；名字缺了就补上 */
+  function albumFillSong(s, id, name) {
+    if (!s || !id) return false;
+    if (albumHasId(s) && String(s.album.id) === String(id)) return false;
+    var alb = s.album && typeof s.album === 'object' ? s.album : { id: '', name: String(s.album || '') };
+    alb.id = String(id);
+    if (!alb.name && name) alb.name = String(name);
+    s.album = alb;
+    return true;
+  }
+
   /** 4.9.5：别的请求顺手带回来的艺人关系直接记进记忆。
    *  曲目索要名字那一发（libNameResolve，include=artists）和「补艺人 id」那一发
    *  问的是同一批 id：先记下，后面这批发不出去就省了。 */
@@ -3539,18 +3585,28 @@ module.exports.activate = function (coda) {
   async function artistIdsByCid(need, list) {
     // 先看记忆里有没有（内存 30 分钟；重启后先用落盘那份 7 天的）
     artMemoLoadSaved();
+    albumMemoLoadSaved();
     var nowMemo = Date.now();
     if (!artMemoAt || nowMemo - artMemoAt > ARMEMO_TTL_MS) { artMemo = {}; artMemoAt = nowMemo; }
     var rest = [];
     for (var n0 = 0; n0 < need.length; n0++) {
-      var known = artMemo[need[n0].cid];
-      if (known && known.length && catalogArtistId(known[0] && known[0].id)) need[n0].song.artists = artKeepHan(need[n0].song.artists, known);
-      else rest.push(need[n0]);
+      var cid0 = need[n0].cid;
+      var known = artMemo[cid0];
+      var okA = false;
+      if (known && known.length && catalogArtistId(known[0] && known[0].id)) { need[n0].song.artists = artKeepHan(need[n0].song.artists, known); okA = true; }
+      // 5.2.8：专辑 id 也一并看记忆；两边都齐的行不用再发请求
+      var alb0 = albumById[cid0];
+      if (alb0 && alb0.id) albumFillSong(need[n0].song, alb0.id, alb0.name);
+      if (okA && albumHasId(need[n0].song)) continue;
+      rest.push(need[n0]);
     }
     need = rest;
     if (!need.length) return true;
     var sf = await storefront();
     var byCid = {};
+    // 5.2.8：同一发请求里把 albums 关系也带回来——歌 → 专辑 id 是播放页封面
+    // 能不能点开专辑页的唯一依据，之前这一发只要 artists，专辑 id 永远补不上。
+    var albSeen = {};
     // 5.1.9：一批 id 在当前店面查不到，多半是这首来自别的店面（外区歌单/跨区收藏）。
     // Apple 的曲目 id 是跨区一致的，换个店面再问一次就能拿到 artists 关系——
     // 以前只问当前店面，外区很多歌的艺人名于是永远没有 id，点了不跳。
@@ -3558,15 +3614,22 @@ module.exports.activate = function (coda) {
       try {
         var json = await api('/v1/catalog/' + storeSf + '/songs', {
           quiet: true,
-          query: { ids: ids.join(','), include: 'artists' },
+          query: { ids: ids.join(','), include: 'artists,albums' },
         });
         dataList(json).forEach(function (row) {
+          var rid = String(row.id);
           var rel = row.relationships && row.relationships.artists && row.relationships.artists.data;
-          if (!rel || !rel.length) return;
-          byCid[String(row.id)] = rel.map(function (a) {
-            return { id: String(a.id), name: (a.attributes && a.attributes.name) || '' };
-          });
-          artMemo[String(row.id)] = byCid[String(row.id)];
+          if (rel && rel.length) {
+            byCid[rid] = rel.map(function (a) {
+              return { id: String(a.id), name: (a.attributes && a.attributes.name) || '' };
+            });
+            artMemo[rid] = byCid[rid];
+          }
+          var albRel = row.relationships && row.relationships.albums && row.relationships.albums.data;
+          if (albRel && albRel.length && albRel[0].id) {
+            albumById[rid] = { id: String(albRel[0].id), name: (albRel[0].attributes && albRel[0].attributes.name) || '' };
+            albSeen[rid] = 1;
+          }
         });
       } catch (e) { /* 补不上不影响播放与歌词 */ }
     };
@@ -3579,20 +3642,23 @@ module.exports.activate = function (coda) {
       }
       if (!ids.length) continue;
       await askSongs(sf, ids);
-      var miss = ids.filter(function (x) { return !byCid[x]; });
+      var miss = ids.filter(function (x) { return !byCid[x] && !albSeen[x]; });
       // 最多再问两个店面（国区 → 美区），没命中的那批才补，别把整批重发一遍
       var ALT_SF = sf === CN_SF ? ['us'] : [CN_SF, 'us'];
       for (var alt = 0; alt < ALT_SF.length && miss.length; alt++) {
         var before = miss.length;
         await askSongs(ALT_SF[alt], miss);
-        miss = miss.filter(function (x) { return !byCid[x]; });
+        miss = miss.filter(function (x) { return !byCid[x] && !albSeen[x]; });
         if (miss.length === before) continue;
       }
     }
     artMemoSave();
+    try { albumMemoSave(); } catch (eAlbSave) { }
     for (var k = 0; k < need.length; k++) {
       var fixed = byCid[need[k].cid];
       if (fixed && fixed.length && fixed[0].id) need[k].song.artists = artKeepHan(need[k].song.artists, fixed);
+      var albF = albumById[need[k].cid];
+      if (albF && albF.id) albumFillSong(need[k].song, albF.id, albF.name);
     }
     return true;
   }
@@ -3602,6 +3668,9 @@ module.exports.activate = function (coda) {
   // 就被丢弃，于是歌曲行的艺人名全成了死文字（点了不跳）。这里放到 1500ms —— 这是上限不是固定等待，
   // 网快时真实耗时仍是一次请求的时间。
   var HYDRATE_BUDGET_MS = 2500;
+  // 5.2.8：列表页（榜单/歌单/首页歌架）等专辑 id 的上限。专辑 id 决定播放页封面能不能点开
+  // 专辑页，命中记忆是 0ms；没命中就等一发批量请求，最多 900ms，超时的部分继续在后台补、下次秒开。
+  var ALBUM_AWAIT_MS = 900;
 
   async function hydrateArtistIds(songs) {
     var list = songs || [];
@@ -3610,7 +3679,9 @@ module.exports.activate = function (coda) {
       var s = list[i];
       if (!s) continue;
       var hasId = s.artists && s.artists.length && s.artists[0] && catalogArtistId(s.artists[0].id);
-      if (hasId) continue;
+      // 5.2.8：专辑 id 和艺人 id 一起补——只缺专辑 id 的行同样要进这一批，
+      // 否则歌单/榜单里点开播放页时封面永远不可点（跳不了专辑页）。
+      if (hasId && albumHasId(s)) continue;
       var cid = (s.data && s.data.catalogId) || '';
       if (!cid) {
         var raw = String(s.id || '');
@@ -4070,11 +4141,22 @@ module.exports.activate = function (coda) {
     if (sIsrc && !/^i\./.test(String(item.id || ''))) {
       try { isrcCatLearn(sIsrc, sfNowSync(), data.catalogId || songId); } catch (e) { }
     }
+    // 5.2.8：专辑关系只有专辑/搜索接口带，歌单、榜单、资料库都没有。
+    // 见到 id 就记进记忆；缺 id 的按记忆同步补上（命中缓存零请求），
+    // 这样宿主拿到的 track.album.id 不为 0，播放页的封面才是可点的。
+    var albRef = relAlbum(item);
+    try { albumMemoLoadSaved(); } catch (eAlbL) { }
+    var albCid = /^\d+$/.test(String(songId)) ? String(songId) : (data.catalogId || '');
+    if (albRef && albRef.id) {
+      if (albCid) { albumById[albCid] = { id: String(albRef.id), name: albRef.name || '' }; try { albumMemoSave(); } catch (eAlbS) { } }
+    } else if (albCid && albumById[albCid] && albumById[albCid].id) {
+      albRef = { id: String(albumById[albCid].id), name: (albRef && albRef.name) || albumById[albCid].name || '' };
+    }
     return zhLocalize({
       id: songId,
       title: a.name || '',
       artists: relArtists(item),
-      album: relAlbum(item),
+      album: albRef,
       durationMs: a.durationInMillis || undefined,
       isrc: sIsrc,
       // 列表行/封面流：400 比 600 少一半流量（97KB→48KB 一张），100 行 9.7MB→4.8MB；
@@ -16277,13 +16359,16 @@ module.exports.activate = function (coda) {
           var feed = { playlists: merged };
           // 原版「现在就听」下面是横向的歌曲/新专辑货架，这里一起给宿主
           var songsOut = got[2] || [];
+          // 5.2.8：推荐歌曲一直是裸映射，专辑/艺人关系都没有——播放页点封面点不动，
+          // 歌手名也是死文字。这里补一轮（12 首一次批量，命中记忆零请求）。
+          if (songsOut.length) { try { await raceMs(hydrateArtistIds(songsOut), ALBUM_AWAIT_MS, null); } catch (eHF) { } }
           if (songsOut.length) feed.songs = songsOut;
           return feed;
         },
 
         /** 首页歌曲位：推荐歌曲 + 编辑货架歌曲，去重后按原顺序取前 N 首 */
         async getHomeSongs(limit) {
-          return await homeSongs(numOr(limit, 12));
+          return await hydrateArtistIds(await homeSongs(numOr(limit, 12)));
         },
       },
 
@@ -16380,11 +16465,11 @@ module.exports.activate = function (coda) {
             // 5.0.7 提速：艺人 id 补全【不再挡住首屏】。行上的歌手名是榜单数据自带的，
             // 首屏不缺字；id 只决定歌手名点不点得动，后台补完落进 artMemo/名字缓存，下次进来就有。
             // 以前这里 await 一整轮（真机蜂窝上就是 300~420ms 干等）。
-            try { hydrateArtistIds(songsC).catch(function () { return null; }); } catch (eHyC) { }
+            try { await raceMs(hydrateArtistIds(songsC), ALBUM_AWAIT_MS, null); } catch (eHyC) { }
             try { markLiked(songsC, null); } catch (eC) { }
             try {
               lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' +
-                (chartFresh ? '（落盘秒开·后台换新）' : (savedC ? '（落盘兜底可用）' : '')) + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 艺人后台');
+                (chartFresh ? '（落盘秒开·后台换新）' : (savedC ? '（落盘兜底可用）' : '')) + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 补全');
             } catch (eCt) { }
             return { playlist: pvC, songs: songsC, isLiked: false, isSubscribed: false, isOwned: false };
           }
@@ -16491,7 +16576,7 @@ module.exports.activate = function (coda) {
             // 5.0.7 提速：艺人 id 补全挪到后台。行的歌手名本来就有，id 只影响「点歌手名」
             // 能不能跳；后台补完写进 artMemo（内存 30 分钟 / 落盘 7 天），下次点开直接命中。
             // 以前这里 await 一整轮，外区歌单白白多等 300~420ms。
-            try { hydrateArtistIds(songsCat).catch(function () { return null; }); } catch (eHy2) { }
+            try { await raceMs(hydrateArtistIds(songsCat), ALBUM_AWAIT_MS, null); } catch (eHy2) { }
             var favCat = null;
             try { favCat = await favP; } catch (e) { favCat = null; }
             await markLiked(songsCat, favCat);
@@ -16689,6 +16774,9 @@ module.exports.activate = function (coda) {
           var out = album(rich);
           if (isLib) out.id = id;            // 宿主拿资料库 id 回来收藏/取消
           out.trackCount = tracks.length || out.trackCount;
+          // 5.2.8：专辑详情里的曲目关系同样不带 albums，宿主拿到的专辑 id 是 0，
+          // 从这些曲目进播放页后点封面回不到专辑页。这一页的专辑 id 是确定的，直接补齐。
+          for (var iAlb = 0; iAlb < songsOut.length; iAlb++) albumFillSong(songsOut[iAlb], id, out.title || out.name);
           try { out.isLiked = await pLiked; } catch (e3) { }
           return { album: out, songs: songsOut };
         },
