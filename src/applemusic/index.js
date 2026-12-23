@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.1.5';
+var PLUGIN_VERSION = '5.2.0';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2690,6 +2690,7 @@ module.exports.activate = function (coda) {
         var json = await catalogFetch('artists/' + id + '/songs', '', {
           limit: String(page),
           offset: String(pOff),
+          include: 'artists',
         });
         batch = dataList(json);
         if (Object.keys(artistPageCache).length > 120) artistPageCache = {};
@@ -3393,6 +3394,26 @@ module.exports.activate = function (coda) {
         if (artCjkMissAt[key] && Date.now() - artCjkMissAt[key] < 10 * 60 * 1000) return '';
         var hitCjk = await cjkArtistIdByName(key);
         if (hitCjk) { artistIdByName[key] = hitCjk; artNameSave(); return hitCjk; }
+        // 5.2.0：国区/港区都没认出来时，再拿汉字名直接问当前店面一次。有些名字在当前
+        // 店面本身就按汉字收录（中文歌为主的外区账号很常见），漏掉这一路就一直是
+        // 「点了没反应」，还要被下面 10 分钟的负缓存继续挡着。
+        try {
+          var jq = await api('/v1/catalog/' + sf + '/search', {
+            quiet: true, timeout: 1800,
+            query: { term: key, types: 'artists', limit: '5' },
+          });
+          var rq = (jq.results && jq.results.artists && jq.results.artists.data) || [];
+          var wq = relayToSimplified(key);
+          for (var iq = 0; iq < rq.length; iq++) {
+            var nq = relayToSimplified((rq[iq].attributes && rq[iq].attributes.name) || '');
+            if (nq && wq && (nq === wq || nq.indexOf(wq) === 0 || wq.indexOf(nq) === 0)) {
+              var idq = String(rq[iq].id);
+              artistIdByName[key] = idq;
+              artNameSave();
+              return idq;
+            }
+          }
+        } catch (eq) { }
         artCjkMissAt[key] = Date.now();
         if (!artMissLogged[key]) artMissNote(key, sf);
         return '';
@@ -3419,6 +3440,12 @@ module.exports.activate = function (coda) {
         var head = want.slice(0, 2);
         if (loose) hit = loose;
         else if (head && firstNm && firstNm.indexOf(head) >= 0) hit = String(rows[0].id);
+      }
+      // 5.1.9：当前店面整条没搜到（外区常见：这首歌只上架在别的区）——再去国区/港区按名字认一次。
+      // Apple 的艺人 id 跨区一致，认出来照样能在当前店面打开。
+      if (!hit && !rows.length) {
+        var altId = await cjkArtistIdByName(key);
+        if (altId) hit = altId;
       }
       if (hit) artistIdByName[key] = hit;
       // 3.4.2：查不到不再静默——「点了没反应」时日志里得能看出是名字没认出来
@@ -3506,16 +3533,12 @@ module.exports.activate = function (coda) {
     if (!need.length) return true;
     var sf = await storefront();
     var byCid = {};
-    for (var start = 0; start < need.length; start += 100) {
-      var slice = need.slice(start, start + 100);
-      var seenIds = {};
-      var ids = [];
-      for (var j = 0; j < slice.length; j++) {
-        if (!seenIds[slice[j].cid]) { seenIds[slice[j].cid] = 1; ids.push(slice[j].cid); }
-      }
-      if (!ids.length) continue;
+    // 5.1.9：一批 id 在当前店面查不到，多半是这首来自别的店面（外区歌单/跨区收藏）。
+    // Apple 的曲目 id 是跨区一致的，换个店面再问一次就能拿到 artists 关系——
+    // 以前只问当前店面，外区很多歌的艺人名于是永远没有 id，点了不跳。
+    var askSongs = async function (storeSf, ids) {
       try {
-        var json = await api('/v1/catalog/' + sf + '/songs', {
+        var json = await api('/v1/catalog/' + storeSf + '/songs', {
           quiet: true,
           query: { ids: ids.join(','), include: 'artists' },
         });
@@ -3528,6 +3551,25 @@ module.exports.activate = function (coda) {
           artMemo[String(row.id)] = byCid[String(row.id)];
         });
       } catch (e) { /* 补不上不影响播放与歌词 */ }
+    };
+    for (var start = 0; start < need.length; start += 100) {
+      var slice = need.slice(start, start + 100);
+      var seenIds = {};
+      var ids = [];
+      for (var j = 0; j < slice.length; j++) {
+        if (!seenIds[slice[j].cid]) { seenIds[slice[j].cid] = 1; ids.push(slice[j].cid); }
+      }
+      if (!ids.length) continue;
+      await askSongs(sf, ids);
+      var miss = ids.filter(function (x) { return !byCid[x]; });
+      // 最多再问两个店面（国区 → 美区），没命中的那批才补，别把整批重发一遍
+      var ALT_SF = sf === CN_SF ? ['us'] : [CN_SF, 'us'];
+      for (var alt = 0; alt < ALT_SF.length && miss.length; alt++) {
+        var before = miss.length;
+        await askSongs(ALT_SF[alt], miss);
+        miss = miss.filter(function (x) { return !byCid[x]; });
+        if (miss.length === before) continue;
+      }
     }
     artMemoSave();
     for (var k = 0; k < need.length; k++) {
@@ -3538,7 +3580,10 @@ module.exports.activate = function (coda) {
   }
 
   // 5.0.3：艺人补全的软预算。补全是「锦上添花」，不能让它把整页卡住。
-  var HYDRATE_BUDGET_MS = 420;
+  // 5.1.8：420ms 在蜂窝网/冷缓存下几乎等于「不等」，一批 100 个 id 的 include=artists 常常刚发出
+  // 就被丢弃，于是歌曲行的艺人名全成了死文字（点了不跳）。这里放到 1500ms —— 这是上限不是固定等待，
+  // 网快时真实耗时仍是一次请求的时间。
+  var HYDRATE_BUDGET_MS = 1500;
 
   async function hydrateArtistIds(songs) {
     var list = songs || [];
@@ -3562,16 +3607,21 @@ module.exports.activate = function (coda) {
       if (need.length) {
         try { await artistIdsByCid(need, list); } catch (eCid) { /* 补不上不影响下面按名字补 */ }
       }
+      // 5.2.0：这一层以前只看 artists[0]、只认前 32 个名字，而且认到之后把整
+      // artists 数组替换成单条——合唱曲的第二位歌手于是永远没有 id（点了不跳），
+      // 44 首以上的列表后半截也全漏。现在逐个歌手补齐、原地写 id、上限放到 240：
+      // 只补缺的那几条，已经带 id 的原样不动，合唱结构保持不变。
       var names = [];
       for (var m = 0; m < list.length; m++) {
         var s2 = list[m];
-        if (!s2) continue;
-        var has2 = s2.artists && s2.artists.length && s2.artists[0] && catalogArtistId(s2.artists[0].id);
-        if (has2) continue;
-        var nm0 = s2.artists && s2.artists[0] && s2.artists[0].name;
-        if (!nm0) continue;
-        if (names.indexOf(nm0) < 0) names.push(nm0);
-        if (names.length >= 16) break;
+        if (!s2 || !s2.artists || !s2.artists.length) continue;
+        for (var q2 = 0; q2 < s2.artists.length; q2++) {
+          var a2 = s2.artists[q2];
+          if (!a2 || !a2.name || catalogArtistId(a2.id)) continue;
+          if (names.indexOf(a2.name) < 0) names.push(a2.name);
+          if (names.length >= 240) break;
+        }
+        if (names.length >= 240) break;
       }
       for (var n = 0; n < names.length; n += 8) {
         var group = names.slice(n, n + 8);
@@ -3582,9 +3632,9 @@ module.exports.activate = function (coda) {
           for (var p2 = 0; p2 < list.length; p2++) {
             var s3 = list[p2];
             if (!s3 || !s3.artists || !s3.artists.length) continue;
-            if (s3.artists[0] && catalogArtistId(s3.artists[0].id)) continue;
-            if (s3.artists[0] && s3.artists[0].name === group[g]) {
-              s3.artists = [{ id: aid, name: group[g] }];
+            for (var z3 = 0; z3 < s3.artists.length; z3++) {
+              var a3 = s3.artists[z3];
+              if (a3 && a3.name === group[g] && !catalogArtistId(a3.id)) a3.id = aid;
             }
           }
         }
@@ -5636,14 +5686,47 @@ module.exports.activate = function (coda) {
     return out;
   }
 
+  /** 5.1.6：艺人官方字标（透明底白色 PNG）。要 .png，.jpg 会把透明底压成白底白字全看不见。 */
+  function artistLogo(a) {
+    var ea = a && a.editorialArtwork;
+    if (!ea) return '';
+    var pick = ea.musicContentColorLogoTrimmed || ea.musicContentLogoTrimmed || ea.musicContentLogo;
+    var url = pick && pick.url;
+    if (!url) return '';
+    var u = String(url).split('?')[0];
+    u = u.replace('{w}x{h}', '1200x1200').replace('{w}', '1200').replace('{h}', '1200').replace('{f}', 'png');
+    if (/\.jpe?g$/.test(u)) u = u.replace(/\.jpe?g$/, '.png');
+    return u;
+  }
+
+  // 字标地址随照片 URL 一起带给宿主（base64url，仅 ASCII 安全字符）：
+  // 0.1.8-beta2 这类没有字标字段的宿主，由注入件在图片下载层把字标合成进照片。
+  function b64url(s) {
+    var t = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', o = '', i, n, c;
+    var src = unescape(encodeURIComponent(s));
+    for (i = 0; i < src.length; i += 3) {
+      n = (src.charCodeAt(i) << 16) | ((src.charCodeAt(i + 1) || 0) << 8) | (src.charCodeAt(i + 2) || 0);
+      c = ((i + 1 < src.length) ? 3 : (i + 2 < src.length ? 2 : 1));
+      o += t.charAt((n >> 18) & 63) + t.charAt((n >> 12) & 63) + (c > 1 ? t.charAt((n >> 6) & 63) : '') + (c > 2 ? t.charAt(n & 63) : '');
+    }
+    return o;
+  }
+
   function artist(item) {
     var a = item.attributes || {};
     var out = {
       id: String(item.id),
       name: a.name || '',
-      coverUrl: resolveArtwork(a.artwork),
+      coverUrl: resolveArtwork(a.artwork, 1200),
       data: { kind: kindOf(item) },
     };
+    // 官方字标（brand wordmark）：只有带 extend=editorialArtwork 才返回，
+    // musicContentColorLogoTrimmed 是透明底白色 PNG。
+    var lg = artistLogo(a);
+    if (lg) {
+      out.logoUrl = lg;
+      if (out.coverUrl) out.coverUrl += (out.coverUrl.indexOf('?') >= 0 ? '&' : '?') + 'coda-logo=' + b64url(lg);
+    }
     if (a.genreNames && a.genreNames.length) out.genreNames = a.genreNames.slice(0, 3);
     var desc = descriptionOf(a.editorialNotes);
     if (desc) out.description = desc;
@@ -16481,7 +16564,8 @@ module.exports.activate = function (coda) {
           var json;
           try {
             // 艺人资源默认只带 albums 关系，songs 要显式 include，否则艺人页一首歌都没有
-            json = await catalogFetch('artists', id, { include: 'songs,albums' });
+            // 5.1.6：extend=editorialArtwork 才返回官方字标（透明底 PNG）
+            json = await catalogFetch('artists', id, { include: 'songs,albums', extend: 'editorialArtwork' });
           } catch (e) {
             lgWarn('AM 艺人页：' + id + ' 取详情失败 ' + (e && e.message));
             if (e && /404/.test(String(e.message))) {
