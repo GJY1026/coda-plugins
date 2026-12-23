@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.2.0';
+var PLUGIN_VERSION = '5.2.7';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3273,12 +3273,30 @@ module.exports.activate = function (coda) {
   function relArtists(item) {
     var rel = item.relationships && item.relationships.artists && item.relationships.artists.data;
     if (rel && rel.length) {
-      return rel.map(function (a) {
+      return artFillNames(rel.map(function (a) {
         return { id: catalogArtistId(a.id), name: (a.attributes && a.attributes.name) || '' };
-      });
+      }));
     }
     var name = item.attributes && item.attributes.artistName;
-    return name ? [{ id: '', name: name }] : [];
+    return artFillNames(name ? [{ id: '', name: name }] : []);
+  }
+
+  /** 5.2.1：艺人名→目录 id 的缓存（30 天落盘）在 relArtists 这里就用上。
+   *  以前只有 hydrateArtistIds 会用缓存补 id，而「喜爱歌曲」「歌单页」这些
+   *  根本不走补全的列表，行里的 artists 全是空 id —— 宿主拿不到 id 就不渲染
+   *  可点的歌手名，一点反应都没有。放在最底层构造处补齐，任何列表都受益，
+   *  且命中缓存是同步的，不花一次请求。 */
+  function artFillNames(list) {
+    var arr = list || [];
+    if (!arr.length) return arr;
+    try { artNameLoadSaved(); } catch (eLd) { /* 读不到就按原样 */ }
+    for (var i = 0; i < arr.length; i++) {
+      var a = arr[i];
+      if (!a || catalogArtistId(a.id) || !a.name) continue;
+      var hit = artistIdByName[a.name];
+      if (hit) a.id = String(hit);
+    }
+    return arr;
   }
 
   /** 宿主点歌手名跳艺人页，靠的是 song.artists[].id。AM 的 search 结果、
@@ -3583,7 +3601,7 @@ module.exports.activate = function (coda) {
   // 5.1.8：420ms 在蜂窝网/冷缓存下几乎等于「不等」，一批 100 个 id 的 include=artists 常常刚发出
   // 就被丢弃，于是歌曲行的艺人名全成了死文字（点了不跳）。这里放到 1500ms —— 这是上限不是固定等待，
   // 网快时真实耗时仍是一次请求的时间。
-  var HYDRATE_BUDGET_MS = 1500;
+  var HYDRATE_BUDGET_MS = 2500;
 
   async function hydrateArtistIds(songs) {
     var list = songs || [];
@@ -3641,6 +3659,21 @@ module.exports.activate = function (coda) {
       }
     })();
     await raceMs(fill, HYDRATE_BUDGET_MS, null);
+    // 5.2.1：这一批还有多少行没拿到艺人 id，一次一行报出来（真机日志能直接看出
+    // 「点了不跳」的名单），别一条一行刷屏。
+    try {
+      var missRows = 0, missNames = [];
+      for (var qm = 0; qm < list.length; qm++) {
+        var sm = list[qm];
+        if (!sm || !sm.artists || !sm.artists.length) continue;
+        var bad = false;
+        for (var qa = 0; qa < sm.artists.length; qa++) {
+          if (sm.artists[qa] && sm.artists[qa].name && !catalogArtistId(sm.artists[qa].id)) { bad = true; if (missNames.length < 6 && missNames.indexOf(sm.artists[qa].name) < 0) missNames.push(sm.artists[qa].name); }
+        }
+        if (bad) missRows++;
+      }
+      if (missRows) lgWarn('AM 艺人：' + missRows + '/' + list.length + ' 首没补到歌手 id（点歌手名不会跳）：' + missNames.join('、'));
+    } catch (eLM) { }
     // 3.4.2 / 5.0.3：不管有没有超时，剩下的名字都在后台慢慢认——认到就落进 30 天缓存，
     // 再让宿主重取一次列表。表现上是「刚点没反应，过几秒再点能跳了」，不再让整页干等。
     fill.then(function () {
@@ -5687,6 +5720,12 @@ module.exports.activate = function (coda) {
   }
 
   /** 5.1.6：艺人官方字标（透明底白色 PNG）。要 .png，.jpg 会把透明底压成白底白字全看不见。 */
+  // 宿主按整条 URL 当图片缓存键：一旦某次拿到的是没合成的原图，就会被永久复用。
+  // 加一个机制版本号，换版即换键，逼宿主重新走一次网络请求。
+  var LOGO_CACHE_V = '3';
+  // 5.2.4：宿主 0.1.8-beta2 没有画字标的代码，只能让图本身带字标。
+  // 下面是官方字标（musicContentColorLogoTrimmed）+ 官方艺人照片预先合好的 1200 方图。
+
   function artistLogo(a) {
     var ea = a && a.editorialArtwork;
     if (!ea) return '';
@@ -5697,6 +5736,112 @@ module.exports.activate = function (coda) {
     u = u.replace('{w}x{h}', '1200x1200').replace('{w}', '1200').replace('{h}', '1200').replace('{f}', 'png');
     if (/\.jpe?g$/.test(u)) u = u.replace(/\.jpe?g$/, '.png');
     return u;
+  }
+
+  // 5.2.2：字标兜底。Apple 会间歇性不返回 editorialArtwork（真机实测同一个艺人
+  // 隔半分钟重开又有、第一次就是空的），一没拿到宿主那一页就整块没有字标。
+  // 三件套：落盘记住见过的字标地址 → 这次没给就用记下的 → 连记下的都没有才补请求。
+  var ARTLOGO_KEY = 'am-artlogo:' + SESSION_SLOT;
+  var artLogoMap = null, artLogoSavedAt = 0, artLogoDirty = false;
+  function artLogoLoad() {
+    if (artLogoMap) return artLogoMap;
+    artLogoMap = {};
+    try {
+      var saved = JSON.parse(coda.storage.get(ARTLOGO_KEY, 'null'));
+      if (saved && saved.m) for (var kLg in saved.m) if (saved.m[kLg]) artLogoMap[kLg] = saved.m[kLg];
+    } catch (e) { }
+    return artLogoMap;
+  }
+  function artLogoSave() {
+    try {
+      if (!artLogoDirty || Date.now() - artLogoSavedAt < 3000) return;
+      artLogoSavedAt = Date.now();
+      artLogoDirty = false;
+      coda.storage.set(ARTLOGO_KEY, JSON.stringify({ at: Date.now(), m: artLogoMap }));
+    } catch (e) { }
+  }
+  function artLogoRemember(id, url) {
+    if (!id || !url) return;
+    artLogoLoad();
+    if (artLogoMap[id] === url) return;
+    artLogoMap[id] = url;
+    artLogoDirty = true;
+    artLogoSave();
+  }
+  // 5.2.2：字标兜底。Apple 只对部分艺人、部分区服给 editorialArtwork，
+  // 详情从国区取的时候常常整块没有字标（同一个艺人换区就有），宿主那一页就光秃秃。
+  // 拿到过就落盘记住地址，之后零请求；确认六区都没有的艺人记 7 天，不再白问。
+  var ARTLOGO_MISS_KEY = 'am-artlogo-miss:' + SESSION_SLOT;
+  var artLogoMiss = null, artLogoMissSavedAt = 0, artLogoMissDirty = false;
+  function artLogoMissLoad() {
+    if (artLogoMiss) return artLogoMiss;
+    artLogoMiss = {};
+    try {
+      var saved = JSON.parse(coda.storage.get(ARTLOGO_MISS_KEY, 'null'));
+      if (saved && saved.m) for (var kM in saved.m) if (saved.m[kM]) artLogoMiss[kM] = saved.m[kM];
+    } catch (e) { }
+    return artLogoMiss;
+  }
+  function artLogoMissSave(force) {
+    try {
+      if (!artLogoMissDirty) return;
+      if (!force && Date.now() - artLogoMissSavedAt < 3000) return;
+      artLogoMissSavedAt = Date.now();
+      artLogoMissDirty = false;
+      coda.storage.set(ARTLOGO_MISS_KEY, JSON.stringify({ at: Date.now(), m: artLogoMiss }));
+    } catch (e) { }
+  }
+  function artLogoMissRemember(id) {
+    if (!id) return;
+    artLogoMissLoad();
+    artLogoMiss[id] = Date.now();
+    artLogoMissDirty = true;
+    artLogoMissSave(true);
+  }
+  /** 没字标就把 item.attributes.editorialArtwork 补上：落盘地址优先，其次六区并发问一次 */
+  async function artLogoEnsure(id, item) {
+    var a = item && item.attributes;
+    if (!a || !id) return;
+    var got = artistLogo(a);
+    if (got) { artLogoRemember(id, got); return; }
+    var cached = artLogoLoad()[id];
+    if (cached) { a.editorialArtwork = { musicContentColorLogoTrimmed: { url: cached } }; return; }
+    var misses = artLogoMissLoad();
+    if (misses[id] && Date.now() - misses[id] < 7 * 864e5) return;
+    var cur = '';
+    try { cur = await storefront(); } catch (eSf) { cur = ''; }
+    var sfs = [], cand = [cur, 'us', 'hk', 'kr', 'jp', 'gb'];
+    for (var iSf = 0; iSf < cand.length; iSf++) {
+      if (cand[iSf] && sfs.indexOf(cand[iSf]) < 0) sfs.push(cand[iSf]);
+    }
+    // 六个区并发问，取列表里靠前且真有字标的那个：比挨个串行快六倍，
+    // 没有字标的艺人最坏也就多花「一次请求」的时间。
+    var jobs = sfs.map(function (sfOne) {
+      return apiRaw('/v1/catalog/' + sfOne + '/artists/' + id, { query: { extend: 'editorialArtwork' } })
+        .then(function (r) { return r && r.ok ? r.text() : ''; })
+        .then(function (t) {
+          var j = t ? JSON.parse(t) : null;
+          var it = j && dataList(j)[0];
+          return { sf: sfOne, lg: (it && artistLogo(it.attributes || {})) || '' };
+        })
+        .catch(function () { return { sf: sfOne, lg: '' }; });
+    });
+    var res = null;
+    try {
+      res = await Promise.race([Promise.all(jobs), new Promise(function (r) { setTimeout(function () { r(null); }, 4000); })]);
+    } catch (eAll) { res = null; }
+    if (res) {
+      for (var iRes = 0; iRes < res.length; iRes++) {
+        if (res[iRes] && res[iRes].lg) {
+          artLogoRemember(id, res[iRes].lg);
+          a.editorialArtwork = { musicContentColorLogoTrimmed: { url: res[iRes].lg } };
+          try { lgWarn('AM 字标：' + id + ' 由 ' + res[iRes].sf + ' 补回'); } catch (eLgl) { }
+          return;
+        }
+      }
+    }
+    if (res) artLogoMissRemember(id);
+    try { lgWarn('AM 字标：' + id + ' 六个区都没有字标，这一页按无字标渲染（记 7 天）'); } catch (eLg2) { }
   }
 
   // 字标地址随照片 URL 一起带给宿主（base64url，仅 ASCII 安全字符）：
@@ -5725,7 +5870,7 @@ module.exports.activate = function (coda) {
     var lg = artistLogo(a);
     if (lg) {
       out.logoUrl = lg;
-      if (out.coverUrl) out.coverUrl += (out.coverUrl.indexOf('?') >= 0 ? '&' : '?') + 'coda-logo=' + b64url(lg);
+      if (out.coverUrl) out.coverUrl += (out.coverUrl.indexOf('?') >= 0 ? '&' : '?') + 'coda-logo=' + b64url(lg) + '&coda-lv=' + LOGO_CACHE_V;
     }
     if (a.genreNames && a.genreNames.length) out.genreNames = a.genreNames.slice(0, 3);
     var desc = descriptionOf(a.editorialNotes);
@@ -15954,6 +16099,9 @@ module.exports.activate = function (coda) {
                 : await libraryPlaylistTracks(info.id);
               if (rows.length) {
                 var mapped = favRemapRows(rows.map(song));
+                // 5.2.1：这条列表以前完全不做补全，行里的艺人全是空 id——播放页、
+                // 歌单页的歌手名于是永远点不动。这里补一次，补到就随列表一起落盘。
+                try { await hydrateArtistIds(mapped); } catch (eHY) { }
                 var fixedCount = 0;
                 try { fixedCount = await watchGuard(mapped) || 0; } catch (e) { }
                 // 1.3.2 起不再附加 i.xxx：宿主 id 是目录 id 的哈希，同一首歌本来就对得上，
@@ -16617,6 +16765,8 @@ module.exports.activate = function (coda) {
               tracks = mine.length ? mine : srows;
             } catch (eS2) { /* 搜不到就算了 */ }
           }
+          // 5.2.2：字标兜底（Apple 偶尔不回 editorialArtwork，缺了整页没字标）
+          try { await artLogoEnsure(id, item); } catch (eLGe) { }
           var out = artist(item);
           // 1.5.6：艺人关注已整体移除，艺人页不再报关注态
           var albumsRel = item.relationships && item.relationships.albums && item.relationships.albums.data || [];
@@ -16631,6 +16781,7 @@ module.exports.activate = function (coda) {
           if (tracks.length >= 10) {
             try { artistSongs(id, 20, 0).catch(function () { return []; }); } catch (ePf) { }
           }
+          try { lgWarn('AM 艺人页字标：' + (out.name || id) + (out.logoUrl ? (' 带字标 · 照片地址' + (out.coverUrl.indexOf('coda-logo') >= 0 ? '含字标参数' : '缺字标参数')) : ' 无字标（这个艺人没有官方字标）')); } catch (eLg3) { }
           return { artist: out, songs: (await hydrateArtistIds(tracks.slice(0, 20).map(song))) };
         },
 
