@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.5.1';
+var PLUGIN_VERSION = '5.5.2';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3468,14 +3468,94 @@ module.exports.activate = function (coda) {
     var s = String(v || '');
     return catalogArtistId(s) || (s.indexOf(SYNTH_ARTIST) === 0 ? s : '');
   }
+  /* 5.5.1：合唱合名的拆分结果（整串名字 → 拆出来的歌手名数组），落盘 7 天。
+   *  ☆ 为什么要在构造行的时候就拆（同步），而不是等补全跑完：宿主把队列里的曲目做成
+   *  快照后不再重读 catalog，用户点歌那一刻行里是几歌手，播放页就永远只认几个。
+   *  拆名若靠异步补全，慢几百毫秒就赶不上快照 —— 真机上就出现「前往歌手只有一个、
+   *  名字还是整串」。这里先按缓存判断（认得两个及以上才拆），命中就是 0 耗时。 */
+  var JOINSPLIT_KEY = 'am-artsplit:' + SESSION_SLOT;
+  var JOINSPLIT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  var joinSplitMap = {};
+  var joinSplitLoaded = false;
+  var joinSplitSavedAt = 0;
+  function joinSplitLoad() {
+    if (joinSplitLoaded) return;
+    joinSplitLoaded = true;
+    try {
+      var saved = JSON.parse(coda.storage.get(JOINSPLIT_KEY, 'null'));
+      if (saved && saved.m && Date.now() - (saved.at || 0) < JOINSPLIT_TTL_MS) {
+        var ks = Object.keys(saved.m);
+        for (var i = 0; i < ks.length; i++) if (saved.m[ks[i]] && saved.m[ks[i]].length) joinSplitMap[ks[i]] = saved.m[ks[i]];
+      }
+    } catch (e) { /* 存坏了当没有 */ }
+  }
+  function joinSplitSave(force) {
+    try {
+      if (!force && Date.now() - joinSplitSavedAt < 5 * 1000) return;
+      joinSplitSavedAt = Date.now();
+      var keys = Object.keys(joinSplitMap);
+      if (keys.length > 400) {
+        var cut = {};
+        for (var i = 0; i < keys.length && i < 400; i++) cut[keys[i]] = joinSplitMap[keys[i]];
+        joinSplitMap = cut;
+      }
+      coda.storage.set(JOINSPLIT_KEY, JSON.stringify({ at: Date.now(), m: joinSplitMap }));
+    } catch (e) { }
+  }
+  /** 记一条拆名结果（只存名字，id 每次按当前缓存现取，认到真 id 就自动升级） */
+  function joinSplitRemember(name, parts) {
+    var nm = String(name || '').trim();
+    if (!nm || !parts || parts.length < 2) return;
+    joinSplitLoad();
+    joinSplitMap[nm] = parts.slice(0, 6);
+    joinSplitSave(true);
+  }
+  /** 同步取拆名结果：缓存命中直接用；没命中就看缓存里已经认得几个 ——
+   *  拆开后有两个以上名字认得（有目录 id）才拆，避免把「伍佰 & China Blue」
+   *  「Earth, Wind & Fire」这种正常名字拆坏。 */
+  function joinSplitGet(name) {
+    var nm = String(name || '').trim();
+    if (!nm) return null;
+    joinSplitLoad();
+    var parts = joinSplitMap[nm];
+    if (!parts) {
+      // 5.5.2：不再要求「先认得两个歌手」——这条门槛在真机上几乎永远不满足（新装、
+      // 换号、缓存过期），于是首播那一刻行里还是整串，播放页就只能列出一个歌手。
+      // 名字兜底这条路径本来就只服务「没有 relationships、也就没有真 id」的行，
+      // 而真组合（伍佰 & China Blue、Earth, Wind & Fire 这些）在目录里是有条目的，
+      // 关系里带真 id 时压根不会走到这里，所以直接拆是安全的。
+      var cand = splitArtistNames(nm);
+      if (cand.length < 2) return null;
+      parts = cand;
+      joinSplitRemember(nm, parts);
+    }
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = String(parts[i] || '').trim();
+      if (!p) continue;
+      out.push({ id: artistIdByName[p] || synthArtistId(p), name: p });
+    }
+    return out.length > 1 ? out : null;
+  }
   function nameFallbackArtists(list) {
     var arr = list || [];
+    var out = [];
     for (var i = 0; i < arr.length; i++) {
       var a = arr[i];
-      if (!a || !a.name || anyArtistId(a.id)) continue;
-      a.id = synthArtistId(a.name);
+      if (!a) continue;
+      if (a.name && !anyArtistId(a.id)) {
+        // 只有「没有真 id、只剩一串名字」的行才拆：关系里带真 id 的组合乐队
+        // （Chase & Status、伍佰 & China Blue）原样保留，不会被拆成两半
+        var sp = joinSplitGet(a.name);
+        if (sp) { for (var j = 0; j < sp.length; j++) out.push(sp[j]); continue; }
+      }
+      if (!a.name || !anyArtistId(a.id)) {
+        if (!a.name) { out.push(a); continue; }
+        a.id = synthArtistId(a.name);
+      }
+      out.push(a);
     }
-    return arr;
+    return out;
   }
 
   function relArtists(item) {
@@ -3501,6 +3581,9 @@ module.exports.activate = function (coda) {
     for (var i = 0; i < arr.length; i++) {
       var a = arr[i];
       if (!a || catalogArtistId(a.id) || !a.name) continue;
+      // 5.5.1：合名串不填整串 id——老缓存里可能存着「整串 → 第一个歌手」的错误映射，
+      // 填上去这行就永远拆不开了（真机「前往歌手只有一个」就是这么来的）
+      if (splitArtistNames(a.name).length > 1) continue;
       var hit = artistIdByName[a.name];
       if (hit) a.id = String(hit);
     }
@@ -3607,8 +3690,15 @@ module.exports.activate = function (coda) {
   async function resolveArtistIdByName(name) {
     var key = String(name || '').trim();
     if (!key) return '';
+    // 5.5.1：合名串不整串认。以前这里会拆出第一个歌手去认，于是「周杰伦, 言承旭 &
+    // 五月天 阿信」被认成周杰伦的 id —— 行里明明写着五个人，点进去却是周杰伦一个人，
+    // 还挡掉了后面的「拆成五个歌手」。合名的处理统一走 joinSplitGet / 补全里的拆名。
+    if (splitArtistNames(key).length > 1) return '';
     artNameLoadSaved();
     if (artistIdByName[key]) return artistIdByName[key];
+    // 5.5.1：认不出来的名字 10 分钟内不再重问（以前只有拉丁店面有这条负缓存，
+    // 国区店面每打开一次列表就把同一批名字重问一遍：一份真机日志里同名 3~4 跳）
+    if (artCjkMissAt[key] && Date.now() - artCjkMissAt[key] < 10 * 60 * 1000) return '';
     try {
       var sf = await storefront();
       if (hanNameOnLatinSf(key, sf)) {
@@ -3679,7 +3769,10 @@ module.exports.activate = function (coda) {
       }
       if (hit) artistIdByName[key] = hit;
       // 3.4.2：查不到不再静默——「点了没反应」时日志里得能看出是名字没认出来
-      else if (!artMissLogged[key]) artMissNote(key, sf);
+      else {
+        artCjkMissAt[key] = Date.now();
+        if (!artMissLogged[key]) artMissNote(key, sf);
+      }
       artNameSave();
       return hit;
     } catch (e) {
@@ -3954,6 +4047,7 @@ module.exports.activate = function (coda) {
       // 只认出一个就不拆，保留整串（整串有名字兜底 id，照样可点，打开时按名字现查）。
       // 这样「伍佰 & China Blue」「Earth, Wind & Fire」这类正常名字不会被拆坏：
       // 拆开认不出来，一个都不采用。
+      var didSplit = false;
       try {
         var joinRows = [];
         for (var jr = 0; jr < list.length && joinRows.length < 12; jr++) {
@@ -3962,7 +4056,7 @@ module.exports.activate = function (coda) {
           var aj0 = sj.artists[0];
           if (!aj0 || !aj0.name || catalogArtistId(aj0.id)) continue;
           var partsJ = splitArtistNames(aj0.name);
-          if (partsJ.length > 1) joinRows.push({ song: sj, parts: partsJ });
+          if (partsJ.length > 1) joinRows.push({ song: sj, parts: partsJ, full: aj0.name });
         }
         for (var jb = 0; jb < joinRows.length; jb += 4) {
           var sliceJ = joinRows.slice(jb, jb + 4);
@@ -3977,10 +4071,19 @@ module.exports.activate = function (coda) {
               rowJ.song.artists = rowJ.parts.map(function (pJ, ixJ) {
                 return { id: idsJ[ixJ] || synthArtistId(pJ), name: pJ };
               });
+              // 记下来：之后再构造任何列表都是同步拆好的（播放队列快照也能拿到五个歌手）
+              joinSplitRemember(rowJ.full, rowJ.parts);
+              // 刚认过一轮：没认出来的先记 10 分钟静默，别让后面的补全再为同一批名字
+              // 各发一次搜索（真机上一个 50 首歌单能省十几跳）
+              for (var zM = 0; zM < idsJ.length; zM++) {
+                if (!idsJ[zM] && !artCjkMissAt[rowJ.parts[zM]]) artCjkMissAt[rowJ.parts[zM]] = Date.now();
+              }
+              didSplit = true;
             } catch (eRowJ) { /* 单行拆不动就保持整串 */ }
           }));
         }
       } catch (eJoin) { /* 拆名是锦上添花，失败不影响整页 */ }
+      if (didSplit) { try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eChJ) { } }
       var names = [];
       for (var m = 0; m < list.length; m++) {
         var s2 = list[m];
