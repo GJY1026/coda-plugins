@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.5.0';
+var PLUGIN_VERSION = '5.5.1';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3409,15 +3409,84 @@ module.exports.activate = function (coda) {
     return /^\d+$/.test(t) ? t : '';
   }
 
+  /* ===== 5.5.1：名字兜底 id（跳转的最后一道保险）=========================
+   * 宿主的规则是硬的：歌手名要带一个非 0 的艺人 id 才渲染成可点，专辑要带一个非 0 的
+   * 专辑 id 才让封面/专辑名可点。而 AM 有一整类曲目（跨区独占、外区歌单里的曲目、
+   * 多艺人合名、资料库旧条目）无论补多少次都拿不到目录 id —— 那些行的歌手名和封面
+   * 于是永远是死文字，用户在播放页只能看到「前往专辑」，没有「前往歌手」。
+   * 这里给「只有名字」的歌手/专辑发一个**名字 id**：宿主照常跳，插件在打开这一页时
+   * 按名字现查目录；查得到就走真实艺人页/专辑页，查不到就按名字搜歌拼一页
+   * （有歌可听、能播），从此不存在「点了没反应」。 */
+  var SYNTH_ARTIST = 'am-an:';
+  var SYNTH_ALBUM = 'am-al:';
+  var SYNTH_SEP = '\u0001';
+  function synthArtistId(name) {
+    var n = String(name || '').trim();
+    return n ? SYNTH_ARTIST + n : '';
+  }
+  function synthArtistName(id) {
+    var s = String(id || '');
+    return s.indexOf(SYNTH_ARTIST) === 0 ? s.slice(SYNTH_ARTIST.length) : '';
+  }
+  function synthAlbumId(name, artistName) {
+    var n = String(name || '').trim();
+    return n ? SYNTH_ALBUM + n + SYNTH_SEP + String(artistName || '').trim() : '';
+  }
+  function synthAlbumParts(id) {
+    var s = String(id || '');
+    if (s.indexOf(SYNTH_ALBUM) !== 0) return null;
+    var rest = s.slice(SYNTH_ALBUM.length);
+    var i = rest.indexOf(SYNTH_SEP);
+    return i < 0 ? { name: rest, artist: '' } : { name: rest.slice(0, i), artist: rest.slice(i + 1) };
+  }
+  /** 5.5.1：合唱曲的艺人名是「周杰伦, 言承旭 & 五月天 阿信」这种合并串，整串既不是一个
+   *  真人也不是一个真名，拿去目录认必然空手（表现就是点了没反应）。这里只按最稳的几个
+   *  分隔符拆（逗号、顿号、&、feat./ft.、with、×），空格和「x」不拆（"五月天 阿信"、
+   *  "Charli xcx" 不能被拆坏）；拆出来 2~6 段才算候选，真正是否采用由调用方验证。 */
+  function splitArtistNames(nm) {
+    var s = String(nm || '').trim();
+    if (!s) return [];
+    var parts = s.split(/\s*,\s*|\s*、\s*|\s*&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+with\s+|\s*×\s*/i);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = String(parts[i] || '').trim();
+      if (!p || p.length < 2 || p === '&' || p === '·') continue;
+      if (p.length > 40) return [];
+      if (out.indexOf(p) < 0) out.push(p);
+    }
+    return out.length > 1 && out.length <= 6 ? out : [];
+  }
+  /** 5.5.1：专辑名尾部的「 - Single / - EP / - Live」这些是 Apple 自己加的后缀，
+   *  换个区服可能就没有（或者写成别的写法），认专辑时再拿去掉后缀的名字兜一次。 */
+  function albumNameCore(nm) {
+    var s = String(nm || '').trim();
+    var core = s.replace(/\s+-\s+(Single|EP|Live|Deluxe( Edition)?|Remaster(ed)?|Bonus Track(s)?)\s*$/i, '').trim();
+    return core && core !== s ? core : '';
+  }
+  /** 名字 id 也算「有 id」（宿主眼里可点），但补全逻辑只认纯数字，抓到真 id 就替换掉 */
+  function anyArtistId(v) {
+    var s = String(v || '');
+    return catalogArtistId(s) || (s.indexOf(SYNTH_ARTIST) === 0 ? s : '');
+  }
+  function nameFallbackArtists(list) {
+    var arr = list || [];
+    for (var i = 0; i < arr.length; i++) {
+      var a = arr[i];
+      if (!a || !a.name || anyArtistId(a.id)) continue;
+      a.id = synthArtistId(a.name);
+    }
+    return arr;
+  }
+
   function relArtists(item) {
     var rel = item.relationships && item.relationships.artists && item.relationships.artists.data;
     if (rel && rel.length) {
-      return artFillNames(rel.map(function (a) {
+      return nameFallbackArtists(artFillNames(rel.map(function (a) {
         return { id: catalogArtistId(a.id), name: (a.attributes && a.attributes.name) || '' };
-      }));
+      })));
     }
     var name = item.attributes && item.attributes.artistName;
-    return artFillNames(name ? [{ id: '', name: name }] : []);
+    return nameFallbackArtists(artFillNames(name ? [{ id: '', name: name }] : []));
   }
 
   /** 5.2.1：艺人名→目录 id 的缓存（30 天落盘）在 relArtists 这里就用上。
@@ -3592,7 +3661,11 @@ module.exports.activate = function (coda) {
       }
       // 1.6.1：完全同名找不到就用包含匹配的第一条；再没有就认搜索结果第一条。
       // 以前这里直接判空并永久缓存，那些歌手在列表里就一直点不动。
-      if (!hit && rows.length) {
+      // 5.5.1：但「周杰伦, 言承旭 & 五月天 阿信」这种合名串不能走这条宽松匹配——
+      // 整串被认成搜索结果第一条（也就是「周杰伦」），点开就跳到一个名字完全不同的
+      // 艺人页，比跳不动更糟。合名串只认完全同名，剩下的交给拆名逻辑逐个认。
+      var isJoinName = splitArtistNames(key).length > 1;
+      if (!hit && rows.length && !isJoinName) {
         var firstNm = relayToSimplified((rows[0].attributes && rows[0].attributes.name) || '');
         var head = want.slice(0, 2);
         if (loose) hit = loose;
@@ -3619,6 +3692,9 @@ module.exports.activate = function (coda) {
   var artMemo = {};
   var artMemoAt = 0;
   var ARMEMO_TTL_MS = 30 * 60 * 1000;
+  // 5.5.1：整首歌在所有店面都查不到关系（跨区独占、下架、外区曲目）时记一笔，
+  // 20 分钟内不再重复发批量请求——否则每次打开同一个歌单都要为这几首白等一次网络。
+  var artNegCid = {};
   // 1.9.2：歌手 id 是不变的事实，落盘存 7 天。以前只在内存里记 30 分钟，
   // 每次重启后的第一个歌单都要为这一批 id 多等一次 /v1/catalog/*/songs（实测 1.1 秒）。
   var ARMEMO_PERSIST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -3683,7 +3759,10 @@ module.exports.activate = function (coda) {
     } catch (e) { /* 落不了盘不影响本次会话 */ }
   }
   function albumHasId(s) {
-    return !!(s && s.album && typeof s.album === 'object' && String(s.album.id || ''));
+    // 5.5.1：只认真 id（目录纯数字 / 资料库 l.xxx）。名字兜底 id（am-al:…）不算 ——
+    // 它只是让宿主把封面渲染成可点，补全逻辑还得继续找真 id 把它换掉。
+    var id = s && s.album && typeof s.album === 'object' ? String(s.album.id || '') : '';
+    return /^\d+$/.test(id) || /^l\./.test(id);
   }
   /** 把专辑 id 写进这首歌：宿主只认 album.id（字符串/数字）；名字缺了就补上 */
   function albumFillSong(s, id, name) {
@@ -3750,6 +3829,9 @@ module.exports.activate = function (coda) {
     var rest = [];
     for (var n0 = 0; n0 < need.length; n0++) {
       var cid0 = need[n0].cid;
+      // 5.5.1：这首歌在哪个店面都查不到关系（跨区独占/下架/外区曲目），20 分钟内不再重复问；
+      // 行里已经有名字兜底 id，宿主照常可点，不补也不会变成死文字。
+      if (artNegCid[cid0] && nowMemo - artNegCid[cid0] < 20 * 60 * 1000) continue;
       var known = artMemo[cid0];
       var okA = false;
       if (known && known.length && catalogArtistId(known[0] && known[0].id)) { need[n0].song.artists = artKeepHan(need[n0].song.artists, known); okA = true; }
@@ -3818,6 +3900,14 @@ module.exports.activate = function (coda) {
       if (fixed && fixed.length && fixed[0].id) need[k].song.artists = artKeepHan(need[k].song.artists, fixed);
       var albF = albumById[need[k].cid];
       if (albF && albF.id) albumFillSong(need[k].song, albF.id, albF.name);
+      // 5.5.1：两个店面都没给出任何关系 → 记负缓存，20 分钟内别再问
+      if (!fixed && !(albF && albF.id)) {
+        try {
+          var negKeys = Object.keys(artNegCid);
+          if (negKeys.length > 2000) artNegCid = {};
+          artNegCid[need[k].cid] = Date.now();
+        } catch (eNeg) { /* 记不上不影响正确性 */ }
+      }
     }
     return true;
   }
@@ -3859,6 +3949,38 @@ module.exports.activate = function (coda) {
       // artists 数组替换成单条——合唱曲的第二位歌手于是永远没有 id（点了不跳），
       // 44 首以上的列表后半截也全漏。现在逐个歌手补齐、原地写 id、上限放到 240：
       // 只补缺的那几条，已经带 id 的原样不动，合唱结构保持不变。
+      // 5.5.1：合名歌手（合唱曲只给了一串名字）——整串认不出来，就先拆开逐个认：
+      // 拆开后能认回两个及以上真歌手，才把这一行换成拆开后的歌手（各带真 id）；
+      // 只认出一个就不拆，保留整串（整串有名字兜底 id，照样可点，打开时按名字现查）。
+      // 这样「伍佰 & China Blue」「Earth, Wind & Fire」这类正常名字不会被拆坏：
+      // 拆开认不出来，一个都不采用。
+      try {
+        var joinRows = [];
+        for (var jr = 0; jr < list.length && joinRows.length < 12; jr++) {
+          var sj = list[jr];
+          if (!sj || !sj.artists || sj.artists.length !== 1) continue;
+          var aj0 = sj.artists[0];
+          if (!aj0 || !aj0.name || catalogArtistId(aj0.id)) continue;
+          var partsJ = splitArtistNames(aj0.name);
+          if (partsJ.length > 1) joinRows.push({ song: sj, parts: partsJ });
+        }
+        for (var jb = 0; jb < joinRows.length; jb += 4) {
+          var sliceJ = joinRows.slice(jb, jb + 4);
+          await Promise.all(sliceJ.map(async function (rowJ) {
+            try {
+              var idsJ = await Promise.all(rowJ.parts.map(function (pJ) {
+                return resolveArtistIdByName(pJ).catch(function () { return ''; });
+              }));
+              var gotJ = 0;
+              for (var zJ = 0; zJ < idsJ.length; zJ++) if (idsJ[zJ]) gotJ++;
+              if (gotJ < 2) return;
+              rowJ.song.artists = rowJ.parts.map(function (pJ, ixJ) {
+                return { id: idsJ[ixJ] || synthArtistId(pJ), name: pJ };
+              });
+            } catch (eRowJ) { /* 单行拆不动就保持整串 */ }
+          }));
+        }
+      } catch (eJoin) { /* 拆名是锦上添花，失败不影响整页 */ }
       var names = [];
       for (var m = 0; m < list.length; m++) {
         var s2 = list[m];
@@ -3891,18 +4013,27 @@ module.exports.activate = function (coda) {
     await raceMs(fill, HYDRATE_BUDGET_MS, null);
     // 5.2.1：这一批还有多少行没拿到艺人 id，一次一行报出来（真机日志能直接看出
     // 「点了不跳」的名单），别一条一行刷屏。
+    // 5.5.1：名字兜底 id 上线后，只有「连名字都没有」才算真的补不到；
+    // 只有名字的那些行已经可点（打开时按名字现查），单独报一行看看占比就行。
     try {
-      var missRows = 0, missNames = [];
+      var missRows = 0, fallbackRows = 0, missNames = [];
       for (var qm = 0; qm < list.length; qm++) {
         var sm = list[qm];
         if (!sm || !sm.artists || !sm.artists.length) continue;
-        var bad = false;
+        var bad = false, fbRow = false;
         for (var qa = 0; qa < sm.artists.length; qa++) {
-          if (sm.artists[qa] && sm.artists[qa].name && !catalogArtistId(sm.artists[qa].id)) { bad = true; if (missNames.length < 6 && missNames.indexOf(sm.artists[qa].name) < 0) missNames.push(sm.artists[qa].name); }
+          var aa = sm.artists[qa];
+          if (!aa || !aa.name) continue;
+          if (!aa.id) bad = true;
+          else if (String(aa.id).indexOf(SYNTH_ARTIST) === 0) fbRow = true;
+          else continue;
+          if (missNames.length < 6 && missNames.indexOf(aa.name) < 0) missNames.push(aa.name);
         }
         if (bad) missRows++;
+        if (fbRow) fallbackRows++;
       }
       if (missRows) lgWarn('AM 艺人：' + missRows + '/' + list.length + ' 首没补到歌手 id（点歌手名不会跳）：' + missNames.join('、'));
+      else if (fallbackRows) lgWarn('AM 艺人：' + fallbackRows + '/' + list.length + ' 首用名字兜底 id（照样可点，打开时按名字现查）：' + missNames.slice(0, 4).join('、'));
     } catch (eLM) { }
     // 3.4.2 / 5.0.3：不管有没有超时，剩下的名字都在后台慢慢认——认到就落进 30 天缓存，
     // 再让宿主重取一次列表。表现上是「刚点没反应，过几秒再点能跳了」，不再让整页干等。
@@ -3960,9 +4091,155 @@ module.exports.activate = function (coda) {
     return name ? { name: name } : undefined;
   }
 
+  /* ===== 5.5.1：名字兜底 id 的解码端 =====================================
+   * 名字 id（am-an:名字 / am-al:专辑名+艺人名）不是一个真目录 id，插件在打开
+   * 艺人页/专辑页时按名字现查目录：查到就换成真 id 走正常流程，查不到就按名字
+   * 搜一批歌拼一页，保证「点了有东西看、有歌能播」，绝不空页。 */
+  function nameQuery(name, extra) {
+    var nm = String(name || '').trim();
+    var ex = String(extra || '').trim();
+    if (!nm) return '';
+    return ex ? nm + ' ' + ex : nm;
+  }
+
+  /** 目录里按名字认艺人：当前店面先认，认不到再问国区（艺人 id 跨区一致） */
+  async function findCatalogArtistByName(name) {
+    var nm = String(name || '').trim();
+    if (!nm) return null;
+    var want = relayToSimplified(nm);
+    var sfs = [];
+    try { sfs.push(await storefront()); } catch (e) { }
+    if (CN_SF && sfs.indexOf(CN_SF) < 0) sfs.push(CN_SF);
+    for (var i = 0; i < sfs.length; i++) {
+      try {
+        var j = await api('/v1/catalog/' + sfs[i] + '/search', {
+          quiet: true, timeout: 2000,
+          query: { term: nm, types: 'artists', limit: '8' },
+        });
+        var rows = (j.results && j.results.artists && j.results.artists.data) || [];
+        for (var r = 0; r < rows.length; r++) {
+          var rn = relayToSimplified((rows[r].attributes && rows[r].attributes.name) || '');
+          if (rn && want && rn === want) return rows[r];
+        }
+      } catch (e2) { /* 换个店面继续 */ }
+    }
+    return null;
+  }
+
+  /** 目录里按「专辑名 + 艺人名」认专辑 id */
+  async function resolveAlbumIdByName(name, artistName) {
+    var nm = String(name || '').trim();
+    if (!nm) return '';
+    try {
+      var hit = albIdxGet(nm, artistName);
+      if (hit && /^\d+$/.test(String(hit.id || ''))) return String(hit.id);
+    } catch (eIdx) { /* 倒排表没命中就现查 */ }
+    var sfs = [];
+    try { sfs.push(await storefront()); } catch (e) { }
+    if (CN_SF && sfs.indexOf(CN_SF) < 0) sfs.push(CN_SF);
+    var want = relayToSimplified(nm);
+    // 5.5.1：先拿完整名字搜，搜不到再拿去掉「 - Single/- EP」这种 Apple 自加后缀的名字搜
+    var terms = [nameQuery(nm, artistName)];
+    var core = albumNameCore(nm);
+    if (core) terms.push(nameQuery(core, artistName));
+    for (var i = 0; i < sfs.length; i++) {
+      for (var t = 0; t < terms.length; t++) {
+        try {
+          var j = await api('/v1/catalog/' + sfs[i] + '/search', {
+            quiet: true, timeout: 2200,
+            query: { term: terms[t], types: 'albums', limit: '10' },
+          });
+          var rows = (j.results && j.results.albums && j.results.albums.data) || [];
+          for (var r = 0; r < rows.length; r++) {
+            var rn = relayToSimplified((rows[r].attributes && rows[r].attributes.name) || '');
+            if (!rn || !want) continue;
+            // 后缀有无都算同一张：完整名互相包含即视为命中
+            if (rn === want || rn.indexOf(want) === 0 || want.indexOf(rn) === 0) {
+              var got = String(rows[r].id);
+              try { albIdxSet(nm, artistName, got); albMemoSave(); albSfSet(got, sfs[i]); } catch (eSet) { }
+              return got;
+            }
+          }
+        } catch (e2) { /* 换个词/换个店面继续 */ }
+      }
+    }
+    return '';
+  }
+
+  /** 艺人页兜底：目录里确实没有这个艺人时，按名字搜歌拼一页 */
+  async function artistFallbackPage(name) {
+    var nm = String(name || '').trim();
+    if (!nm) return null;
+    var rows = [];
+    try {
+      var sf = await storefront();
+      var j = await api('/v1/catalog/' + sf + '/search', {
+        quiet: true, timeout: 2500,
+        query: { term: nm, types: 'songs', limit: '30' },
+      });
+      rows = (j.results && j.results.songs && j.results.songs.data) || [];
+    } catch (e) { rows = []; }
+    var want = relayToSimplified(nm);
+    var mine = rows.filter(function (r) {
+      var an = String((r.attributes && r.attributes.artistName) || '');
+      return an && want && relayToSimplified(an).indexOf(want) >= 0;
+    });
+    var list = (mine.length ? mine : rows).map(song);
+    if (!list.length) return null;
+    try { await hydrateArtistIds(list); } catch (eH) { /* 补不上也照样出一页 */ }
+    try {
+      lgWarn('AM 艺人页：' + nm + ' 目录里没有这个艺人 → 按名字拼了 ' + list.length + ' 首');
+    } catch (eL) { }
+    return {
+      artist: { id: synthArtistId(nm), name: nm, songCount: list.length, data: { kind: 'artists' } },
+      songs: list,
+    };
+  }
+
+  /** 专辑页兜底：目录里确实没有这张专辑时，按「专辑名 + 艺人名」搜歌拼一页 */
+  async function albumFallbackPage(name, artistName, idStr) {
+    var nm = String(name || '').trim();
+    if (!nm) return null;
+    var want = relayToSimplified(nm);
+    var terms = [nameQuery(nm, artistName)];
+    var core = albumNameCore(nm);
+    if (core) terms.push(nameQuery(core, artistName));
+    var rows = [];
+    for (var t = 0; t < terms.length && !rows.length; t++) {
+      try {
+        var sf = await storefront();
+        var j = await api('/v1/catalog/' + sf + '/search', {
+          quiet: true, timeout: 2500,
+          query: { term: terms[t], types: 'songs', limit: '50' },
+        });
+        rows = (j.results && j.results.songs && j.results.songs.data) || [];
+      } catch (e) { rows = []; }
+    }
+    var mine = rows.filter(function (r) {
+      var an = relayToSimplified((r.attributes && r.attributes.albumName) || '');
+      return an && want && (an === want || an.indexOf(want) === 0 || want.indexOf(an) === 0);
+    });
+    if (!mine.length) return null;
+    var songsOut = mine.map(song);
+    for (var i = 0; i < songsOut.length; i++) albumFillSong(songsOut[i], idStr, nm);
+    try { await hydrateArtistIds(songsOut); } catch (eH) { /* 补不上不影响这一页 */ }
+    try {
+      lgWarn('AM 专辑页：' + nm + ' 目录里没有这张 → 按名字拼了 ' + songsOut.length + ' 首');
+    } catch (eL) { }
+    return {
+      album: {
+        id: idStr,
+        title: nm,
+        artists: artistName ? nameFallbackArtists([{ id: '', name: String(artistName) }]) : [],
+        trackCount: songsOut.length,
+        data: { kind: 'albums' },
+      },
+      songs: songsOut,
+    };
+  }
+
   // 资料库对象的 type 是 library-songs / library-albums，宿主的 kind 只认基础四类
-  var KIND_MAP = {
-    'library-songs': 'songs',
+  var KIND_MAP = {    'library-songs': 'songs',
     'library-albums': 'albums',
     'library-playlists': 'playlists',
     'library-artists': 'artists',
@@ -4253,10 +4530,19 @@ module.exports.activate = function (coda) {
         // e.a 为空时也一律不动，原来这里会把艺人清成空数组，下游就没法认人了。
         if (e.a && out.artists && out.artists.length) {
           var first = out.artists[0] || {};
-          out.artists = [{ id: first.id || '', name: e.a }].concat(out.artists.slice(1));
+          var firstId = first.id || '';
+          // 5.5.1：名字兜底 id 是按旧名字生成的，名字换成国区写法后要跟着换
+          if (String(firstId).indexOf(SYNTH_ARTIST) === 0) firstId = synthArtistId(e.a);
+          out.artists = [{ id: firstId, name: e.a }].concat(out.artists.slice(1));
         }
         // 2.4.22：专辑名一起换成国区写法（列表第二行是「艺人 - 专辑」）
-        if (e.l && out.album && !zhHasHan(out.album.name || '')) out.album = { id: out.album.id, name: e.l };
+        if (e.l && out.album && !zhHasHan(out.album.name || '')) {
+          var albId = out.album.id;
+          if (String(albId || '').indexOf(SYNTH_ALBUM) === 0) {
+            albId = synthAlbumId(e.l, (out.artists && out.artists[0] && out.artists[0].name) || '');
+          }
+          out.album = { id: albId, name: e.l };
+        }
       }
       return out;
     } catch (err) { return out; }
@@ -4323,6 +4609,11 @@ module.exports.activate = function (coda) {
         var vHit = albIdxGet(albRef.name, a.artistName);
         if (vHit && vHit.id) albRef = { id: String(vHit.id), name: albRef.name };
       } catch (eAlbV) { }
+    }
+    if (albRef && albRef.name && !/^\d+$/.test(String(albRef.id || '')) && !/^l\./.test(String(albRef.id || ''))) {
+      // 5.5.1：名字有、目录 id 怎么都拿不到（跨区独占/外区歌单/资料库旧条目）——
+      // 给一个名字兜底 id，宿主那一行的封面和专辑名才能点；打开时按名字现查。
+      albRef = { id: synthAlbumId(albRef.name, a.artistName), name: albRef.name };
     }
     return zhLocalize({
       id: songId,
@@ -17059,6 +17350,24 @@ module.exports.activate = function (coda) {
         async getAlbumDetail(al) {
           // 资料库专辑是 l.xxx，目录专辑是纯数字，两个端点不能混着问
           var id = keyOf(al);
+          // 5.5.1：名字兜底 id（am-al:专辑名␁艺人名）—— 先按名字在目录里认真身，
+          // 认到就换成真 id 走正常流程；认不到就按名字搜歌拼一页（封面可点、
+          // 专辑里的歌能听），绝不把「点了没反应」留给用户。
+          var sParts = synthAlbumParts(id);
+          if (sParts) {
+            var fallbackId = id;
+            var realAlbId = '';
+            try {
+              realAlbId = await resolveAlbumIdByName(sParts.name, sParts.artist || String((al && al.artistName) || ''));
+            } catch (eRA) { realAlbId = ''; }
+            if (realAlbId) {
+              id = realAlbId;
+            } else {
+              var fbAlb = await albumFallbackPage(sParts.name, sParts.artist || String((al && al.artistName) || ''), fallbackId);
+              if (fbAlb) return fbAlb;
+              throw coda.sources.error('unsupported', '这张专辑在当前地区不可用');
+            }
+          }
           if (!id) throw coda.sources.error('unsupported', '缺少专辑 id');
           var isLib = id.indexOf('l.') === 0;
           var json;
@@ -17119,15 +17428,34 @@ module.exports.activate = function (coda) {
           var arName = String((ar && (ar.name || (ar.data && (ar.data.name || ar.data.artistName)))) || '').trim();
           // 1.6.1：r.xxx 这类资料库 id 在目录里查不到，先按名字换回目录 id，
           // 别拿它把七个区服挨个试一遍 404（真机感受就是点了要愣两秒）。
-          if (id && !catalogArtistId(id)) id = '';
+          if (id && !catalogArtistId(id)) {
+            // 5.5.1：名字兜底 id（am-an:名字）→ 把名字捞出来，走下面「按名字认 id」
+            var sArtName = synthArtistName(id);
+            if (sArtName && !arName) arName = sArtName;
+            id = '';
+          }
           // 1.6.1：宿主偶尔只传来名字（列表里 id 没补上），以前直接「缺少艺人 id」判失败，
           // 表现就是点歌手名没反应。这里先按名字把 id 找回来。
           if (!id && arName) {
             try { id = await resolveArtistIdByName(arName); } catch (eN) { id = ''; }
           }
+          // 5.5.1：名字反查 + 记忆都没认出来时，再直接问一次目录里有没有同名艺人，
+          // 认到就用真 id（这一步以前没有，名字 id 到这就成了死路）。
+          if (!id && arName) {
+            try {
+              var hitArt = await findCatalogArtistByName(arName);
+              if (hitArt && hitArt.id) id = String(hitArt.id);
+            } catch (eHit) { /* 认不出就走下面的兜底页 */ }
+          }
           if (!id) {
+            // 5.5.1：目录里确实没有这个艺人 → 按名字搜歌拼一页，别给用户一个死页面
+            var fbArt = null;
+            try { fbArt = await artistFallbackPage(arName); } catch (eFb) { fbArt = null; }
+            if (fbArt) return fbArt;
             try { lgWarn('AM 艺人页：没有可用的艺人 id（名字：' + (arName || '空') + '）'); } catch (eL3) { }
-            throw coda.sources.error('unsupported', '缺少艺人 id');
+            // 5.5.1：名字都在目录里搜不到作品时，报「搜不到」而不是「缺少艺人 id」——
+            // 后者对用户是黑话，也看不出到底是哪一步断了
+            throw coda.sources.error('unsupported', arName ? ('这个艺人在当前地区搜不到任何作品：' + arName) : '缺少艺人 id');
           }
           var json;
           try {
@@ -17230,13 +17558,42 @@ module.exports.activate = function (coda) {
         },
 
         async getArtistAlbums(ar, limit, offset) {
-          var id = catalogArtistId(keyOf(ar));
+          var rawIdA = keyOf(ar);
+          var id = catalogArtistId(rawIdA);
+          var nmA = String((ar && ((ar.attributes && ar.attributes.name) || ar.name || (ar.data && ar.data.name))) || '');
+          // 5.5.1：名字兜底 id 或「id 认不出」时都先拿名字认一次
           if (!id) {
-            var nmA = String((ar && ((ar.attributes && ar.attributes.name) || ar.name || (ar.data && ar.data.name))) || '');
-            if (nmA) { try { id = await resolveArtistIdByName(nmA); } catch (eA3) { id = ''; } }
+            var sNmA = synthArtistName(rawIdA);
+            if (sNmA && !nmA) nmA = sNmA;
           }
-          if (!id) return { items: [], hasMore: false };
+          if (!id && nmA) { try { id = await resolveArtistIdByName(nmA); } catch (eA3) { id = ''; } }
+          if (!id && nmA) {
+            try {
+              var hitA = await findCatalogArtistByName(nmA);
+              if (hitA && hitA.id) id = String(hitA.id);
+            } catch (eA4) { /* 下面走按名字搜专辑 */ }
+          }
+          if (!id && !nmA) return { items: [], hasMore: false };
           limit = numOr(limit, 50);
+          if (!id) {
+            // 5.5.1：艺人真身认不出来 → 按艺人名搜专辑顶上，艺人页不再是空的白板
+            var outA = [];
+            try {
+              var sfA = await storefront();
+              var jA = await api('/v1/catalog/' + sfA + '/search', {
+                quiet: true, timeout: 2500,
+                query: { term: nmA, types: 'albums', limit: String(limit) },
+              });
+              var rowsA = (jA.results && jA.results.albums && jA.results.albums.data) || [];
+              var wantA = relayToSimplified(nmA);
+              outA = rowsA.filter(function (r) {
+                var an = relayToSimplified((r.attributes && r.attributes.artistName) || '');
+                return !wantA || (an && an.indexOf(wantA) >= 0);
+              }).map(album);
+            } catch (eA5) { outA = []; }
+            outA.sort(function (x, y) { return (y.releaseDate || 0) - (x.releaseDate || 0); });
+            return { items: outA, hasMore: false };
+          }
           var json = await catalogFetch('artists/' + id + '/albums', '', {
             limit: String(limit), offset: String(numOr(offset, 0)),
           });
