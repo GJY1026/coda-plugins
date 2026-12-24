@@ -1321,7 +1321,7 @@ async function handlePrivate(message, env) {
       : '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
   } else if (command === '/广告' || command === '/广告状态' || command === '/spam') {
     await sendMessage(env, chatId, await spamStatusText(env), false, null, ADMIN_KEYBOARD);
-  } else if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板'].includes(command)) {
+  } else if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板', '小助手'].includes(command)) {
     // 面板 + 按钮一起发；万一按钮被 Telegram 拒了，退回纯文字也得让他看见东西
     const panel = await adminPanelText(env);
     const sentOk = await sendMessage(env, chatId, panel, false, null, adminKeyboard(await intakePaused(env)));
@@ -2017,8 +2017,16 @@ const CARPLAY_WORDS = ['carplay', '/carplay', 'car play', '关于carplay', 'carp
 const ISLAND_WORDS = ['灵动岛', '/island', '关于灵动岛', '灵动岛说明', 'dynamic island'];
 const MODIFIED_WORDS = ['二改版', '群友二改版', 'coda二改版', '/modified', '7obu', '7obu修改版'];
 
-/** 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话 */
-function groupCommand(text) {
+/**
+ * 触发词命中：返回 { kind, strong }。
+ *   strong=true  —— 整条消息就是这个词本身（「菜单」「插件源」「/装法@机器人」这种，
+ *                   允许前面点名、后面挂一个 @机器人，但不许夹带别的话）；
+ *   strong=false —— 弱匹配：靠「取第一个词去比」「被点名后再按包含找」这类沾上的，
+ *                   比如「@机器人 怎么装插件」「菜单 一下」。弱匹配一律不删人家原话。
+ * 只认「整条就是这个词」或 slash 命令，绝不吃正常聊天里的半句话。
+ */
+function commandMatch(text) {
+  const hit = (kind, strong = true) => ({ kind, strong });
   // 先把开头点名的 @机器人 去掉：「@Bot /help」和「/help」一样对待
   const value = String(text || '')
     .trim()
@@ -2028,31 +2036,42 @@ function groupCommand(text) {
   if (!value) return null;
   // 「@我 广告 原文」= 试判一条消息。必须「广告」单独成词（后面跟空白/冒号，或者就到头），
   // 「广告词」「这个广告怎么样」这类正常说话不能误伤
-  if (value === '广告' || /^广告[\s,，:：]/.test(value)) return 'probe';
-  if (SOURCE_WORDS.includes(value)) return 'source';
-  if (LIST_WORDS.includes(value)) return 'source';
-  if (INSTALL_WORDS.includes(value)) return 'install';
-  if (START_WORDS.includes(value)) return 'menu';
-  if (DONATE_WORDS.includes(value)) return 'donate';
-  if (WELCOME_WORDS.includes(value)) return 'welcome';
-  if (CARPLAY_WORDS.includes(value.toLowerCase())) return 'carplay';
-  if (ISLAND_WORDS.includes(value.toLowerCase())) return 'island';
-  if (MODIFIED_WORDS.includes(value.toLowerCase())) return 'modified';
-  if (AUDIO_WORDS.includes(value.toLowerCase())) return 'audio';
-  // "/start@GuoXiaoYangCodaBot"、"/source@GuoXiaoYangCodaBot" 这种带 @ 的也认
-  const head = value.split(/[\s@]+/)[0].toLowerCase();
+  if (value === '广告') return hit('probe');
+  if (/^广告[\s,，:：]/.test(value)) {
+    // 「广告 原文」= 明确让我判这一条；后面还挂着一串词的当正常说话，不撤他的消息
+    const parts = value.split(/[\s,，:：]+/).filter(Boolean);
+    return hit('probe', parts.length === 2);
+  }
+  // 「小助手」三个字也是叫面板的口令：整条就这三个字（允许末尾一个标点），
+  // 不跟着别的字走 —— 「小助手 怎么装插件」这类正常提问不能被它劫走
+  if (/^小助手[!！。.，,~～]?$/.test(value)) return hit('menu');
+  if (SOURCE_WORDS.includes(value)) return hit('source');
+  if (LIST_WORDS.includes(value)) return hit('source');
+  if (INSTALL_WORDS.includes(value)) return hit('install');
+  if (START_WORDS.includes(value)) return hit('menu');
+  if (DONATE_WORDS.includes(value)) return hit('donate');
+  if (WELCOME_WORDS.includes(value)) return hit('welcome');
+  if (CARPLAY_WORDS.includes(value.toLowerCase())) return hit('carplay');
+  if (ISLAND_WORDS.includes(value.toLowerCase())) return hit('island');
+  if (MODIFIED_WORDS.includes(value.toLowerCase())) return hit('modified');
+  if (AUDIO_WORDS.includes(value.toLowerCase())) return hit('audio');
+  // 从这里往下都是弱匹配的范畴：只看第一个词、或者按包含找。
+  // 只有「整条就一个词」（「/装法」「菜单@机器人」这种剥完只剩一个 token）才算强命中
+  const tokens = value.split(/[\s@]+/).filter(Boolean);
+  const whole = tokens.length === 1;
+  const head = tokens[0].toLowerCase();
   const bare = head.replace(/^\//, '');   // 「/菜单」「/帮助」和「菜单」「帮助」一样处理
-  if (bare === 'source') return 'source';
-  if (bare === 'plugins' || bare === 'list') return 'source';   // 清单已并进插件源卡
-  if (bare === 'install') return 'install';
+  if (bare === 'source') return hit('source', whole);
+  if (bare === 'plugins' || bare === 'list') return hit('source', whole);   // 清单已并进插件源卡
+  if (bare === 'install') return hit('install', whole);
   // 「/测 原文」：试判一条消息，只回管理员
-  if (bare === '测' || bare === '测广告' || bare === 'test' || bare === 'spamtest') return 'probe';
-  if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'menu';
-  if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'donate';
-  if (WELCOME_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return 'welcome';
-  if (bare === 'carplay') return 'carplay';
-  if (bare === 'island' || bare === '灵动岛') return 'island';
-  if (bare === 'audio' || bare === '音源') return 'audio';
+  if (bare === '测' || bare === '测广告' || bare === 'test' || bare === 'spamtest') return hit('probe', whole);
+  if (START_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return hit('menu', whole);
+  if (DONATE_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return hit('donate', whole);
+  if (WELCOME_WORDS.map((w) => w.replace(/^\//, '').toLowerCase()).includes(bare)) return hit('welcome', whole);
+  if (bare === 'carplay') return hit('carplay', whole);
+  if (bare === 'island' || bare === '灵动岛') return hit('island', whole);
+  if (bare === 'audio' || bare === '音源') return hit('audio', whole);
 
   // 点名了（@机器人）或者写了斜杠命令，就当他是在问这件事：
   // 「@机器人 怎么装插件」「/菜单 一下」这种不再因为多了几个字被无视
@@ -2066,14 +2085,20 @@ function groupCommand(text) {
     ];
     const lower = value.toLowerCase();
     for (const [kind, words] of groups) {
-      const hit = words.some((w) => {
+      const found = words.some((w) => {
         const t = String(w).toLowerCase();
         return lower.includes(t) || lower.includes(t.replace(/^\//, ''));
       });
-      if (hit) return kind;
+      if (found) return hit(kind, false);
     }
   }
   return null;
+}
+
+/** 只要命中类型的老接口：私聊/群里判断「这条要不要交给命令处理」都是它 */
+function groupCommand(text) {
+  const m = commandMatch(text);
+  return m ? m.kind : null;
 }
 
 /**
@@ -2090,7 +2115,11 @@ async function handleGroupCommand(message, env, ctx) {
   const userId = from.id;
   if (!userId) return;
 
-  const kind = groupCommand(message.text);
+  const match = commandMatch(message.text);
+  const kind = match ? match.kind : null;
+  // 强命中（整条就是那个词）才配撤掉他自己发的那条；弱匹配是「沾上的」，
+  // 人家可能正在正常说话，原话一个字都不动
+  const strong = Boolean(match && match.strong);
 
   // 试判：群里 @我 发「/测 原文」，结论只给管理员一个人看，他那条指令也撤掉，不在群里刷屏
   if (kind === 'probe') {
@@ -2120,7 +2149,7 @@ async function handleGroupCommand(message, env, ctx) {
         '· 或者把原文跟在我后面：@我 广告 原文',
       ].join('\n'));
     }
-    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    if (strong && message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
 
@@ -2136,14 +2165,15 @@ async function handleGroupCommand(message, env, ctx) {
     } else {
       await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, DONATE_KB);
     }
-    if (message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    if (strong && message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
   // 顺手记下群 id：ephemeral 的按钮回调可能不带 message，兜底要用
   await rememberGroup(env, chat.id);
-  // 走到这儿说明是明确的触发词（菜单/插件源/清单/装法/帮助 或 slash 命令），
-  // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话，一律撤掉
-  const removable = Boolean(message.message_id);
+  // 强命中的触发词（整条就是「菜单/插件源/装法」或纯 slash 命令）才撤掉他那条：
+  // 卡片已经只发给他一个人了，群里那条留着就是一句没人接的话。
+  // 弱匹配（「@机器人 怎么装插件」「菜单 一下」）是他自己的话，留着不动
+  const removable = strong && Boolean(message.message_id);
   const privateBody = card.text;
 
   // 1) 首选：群内只有他可见的临时消息
