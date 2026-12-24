@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.4.2';
+var PLUGIN_VERSION = '5.5.0';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2690,6 +2690,9 @@ module.exports.activate = function (coda) {
         var json = await catalogFetch('artists/' + id + '/songs', '', {
           limit: String(page),
           offset: String(pOff),
+          // 这一发保持只带 artists：艺人页的曲目列表是「视图」端点，多塞关系一旦被
+          // 网关判 400 整页就空了。专辑 id 交给后面的 hydrate（走 /songs?ids= 批量，
+          // 已验证支持 include=artists,albums）和专辑名倒排表补，也能补上。
           include: 'artists',
         });
         batch = dataList(json);
@@ -2806,6 +2809,78 @@ module.exports.activate = function (coda) {
   // 艺人页兜底的区服顺序：美区曲库最全，其次常见区
   var ART_SF_FALLBACK = ['us', 'gb', 'jp', 'kr', 'tw', 'hk', 'cn'];
 
+  // 5.5.0：专辑也有同样的毛病——日区/港区独占的专辑，用本区 id 去 cn/us 只会 404，
+  // 宿主就报「这张专辑在当前地区不可用」或者干脆不跳。记一份「专辑 id → 在哪个区服
+  // 取到过」，下次直接冲那个区，和歌单/艺人一个待遇。
+  var albSfMap = null;
+  var ALB_SF_KEY = 'am-albsf:' + SESSION_SLOT;
+  function albSfLoad() {
+    if (albSfMap) return;
+    try { albSfMap = JSON.parse(coda.storage.get(ALB_SF_KEY, '{}')) || {}; }
+    catch (e) { albSfMap = {}; }
+    if (typeof albSfMap !== 'object' || !albSfMap) albSfMap = {};
+  }
+  function albSfGet(id) {
+    albSfLoad();
+    var v = albSfMap[String(id || '')];
+    return v && /^[a-z]{2}$/.test(v) ? v : '';
+  }
+  var albSfSavedAt = 0;
+  function albSfSet(id, sf) {
+    id = String(id || '');
+    sf = String(sf || '');
+    if (!id || !/^[a-z]{2}$/.test(sf)) return;
+    albSfLoad();
+    if (albSfMap[id] === sf) return;
+    albSfMap[id] = sf;
+    if (Date.now() - albSfSavedAt < 1500) return;   // 批量补 id 时别一条一落盘
+    albSfSavedAt = Date.now();
+    try { coda.storage.set(ALB_SF_KEY, JSON.stringify(albSfMap)); } catch (e) { }
+    if (Object.keys(albSfMap).length > 800) { albSfMap = {}; }
+  }
+
+  // 5.5.0：「专辑名 + 艺人名 → 专辑 id」的倒排表。歌单/榜单/资料库这些列表接口
+  // 只给 attributes.albumName，不给 albums 关系；可只要以前在哪次专辑页/搜索里
+  // 见过这张专辑，这里就有 id，可以同步补上、零请求。真机宿主库里 70% 的 AM 曲目
+  // 卡在「有艺人 id、没专辑 id」上，光靠发请求补永远追不上专辑页的浏览速度。
+  var albIdxMap = null;
+  var ALBIDX_KEY = 'am-albidx:' + SESSION_SLOT;
+  var albIdxAt = 0;
+  function albIdxNorm(v) {
+    return String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+  function albIdxLoad() {
+    if (albIdxMap) return;
+    try { albIdxMap = JSON.parse(coda.storage.get(ALBIDX_KEY, '{}')) || {}; }
+    catch (e) { albIdxMap = {}; }
+    if (typeof albIdxMap !== 'object' || !albIdxMap) albIdxMap = {};
+  }
+  function albIdxSet(name, artist, id) {
+    name = String(name || '');
+    id = String(id || '');
+    if (!name || !/^\d+$/.test(id)) return;
+    var key = albIdxNorm(name) + '|' + albIdxNorm(artist);
+    albIdxLoad();
+    var cur = albIdxMap[key];
+    if (cur && cur.id === id) return;
+    albIdxMap[key] = { id: id, n: name };
+    if (Date.now() - albIdxAt < 4000) return;   // 一页几十首歌时别每条都整表落盘
+    albIdxAt = Date.now();
+    var keys = Object.keys(albIdxMap);
+    if (keys.length > 1200) {
+      var trimmed = {};
+      for (var i = keys.length - 1000; i < keys.length; i++) trimmed[keys[i]] = albIdxMap[keys[i]];
+      albIdxMap = trimmed;
+    }
+    try { coda.storage.set(ALBIDX_KEY, JSON.stringify(albIdxMap)); } catch (e) { }
+  }
+  function albIdxGet(name, artist) {
+    name = String(name || '');
+    if (!name) return null;
+    albIdxLoad();
+    return albIdxMap[albIdxNorm(name) + '|' + albIdxNorm(artist)] || null;
+  }
+
   async function catalogFetch(kindSegment, id, query, prefer) {
     var sf = await storefront();
     // 已知归属区服的歌单，优先去它自己的区服取（一次就中，少两次 404 往返）
@@ -2817,6 +2892,9 @@ module.exports.activate = function (coda) {
     }
     var hint = kindSegment === 'playlists' && id ? catSfGet(id) : '';
     if (isArtist && artId) hint = artSfGet(artId);
+    // 5.5.0：外区独占的专辑按「它在哪个区取到过」先问那个区，别从 cn 一路 404 过来
+    var isAlbum = /^albums(\/|$)/.test(String(kindSegment || ''));
+    if (isAlbum && id) hint = albSfGet(id) || hint;
     var order = [];
     // 2.4.21：收藏页来的请求只用国区（用户要求统一国区，不再港区兜底）
     if (prefer && prefer.length) {
@@ -2846,6 +2924,22 @@ module.exports.activate = function (coda) {
       for (var af = 0; af < ART_SF_FALLBACK.length; af++) {
         var one = ART_SF_FALLBACK[af];
         if (order.indexOf(one) < 0) order.push(one);
+      }
+    }
+    // 5.5.0：专辑跟艺人一个待遇——外区独占的专辑（日区/港区/台区）用国区 id 一路
+    // 404，宿主就报「这张专辑在当前地区不可用」。已知归属区服的直接插到最前面
+    // （连「锁国区」也不抢它），不认识的再按常见区兜底；问过 404 的区会被负缓存
+    // 排到队尾，所以最坏只在第一次多跳一两下。
+    if (isAlbum && id) {
+      if (hint && order.indexOf(hint) >= 0) {
+        order = [hint].concat(order.filter(function (x) { return x !== hint; }));
+      } else if (hint) {
+        order.unshift(hint);
+      }
+      var ALB_SF_FALLBACK = ['us', 'jp', 'hk', 'tw', 'gb'];
+      for (var ab = 0; ab < ALB_SF_FALLBACK.length; ab++) {
+        var abOne = ALB_SF_FALLBACK[ab];
+        if (order.indexOf(abOne) < 0) order.push(abOne);
       }
     }
     // 4.9.5：这条 id 在某个区服明确 404 过，就别每跳都拿它打头。
@@ -2885,6 +2979,8 @@ module.exports.activate = function (coda) {
           // 否则一次空响应就把归属区服记成当前内容区，之后一直按错的区服去查。
           if (kindSegment === 'playlists' && id && dataList(parsed).length) catSfSet(id, order[i]);
           if (isArtist && artId && dataList(parsed).length) artSfSet(artId, order[i]);
+          // 5.5.0：专辑取到了就记住它在哪个区，外区独占的那批下次一次就中
+          if (isAlbum && id && dataList(parsed).length) albSfSet(id, order[i]);
           // 4.9.5：艺人详情在别的区取到，说明国区没有这个艺人——它的歌曲/专辑子列表
           // 在国区同样是 404（真机实测同一秒里连撞三发）。一并记上，省掉后面两次白等。
           if (kindSegment === 'artists' && artId && order[i] !== CN_SF && dataList(parsed).length) {
@@ -3253,17 +3349,30 @@ module.exports.activate = function (coda) {
      症状），想清晰只能按播放页的尺寸给。
      反过来说，全站统一成同一个尺寸还有个好处——同一张封面在列表里下过一次，播放页、
      锁屏、详情页全部直接命中图片缓存，不再各下一份。
-     代价是列表流量：1200 一张约 190~340KB（400 是 21~48KB）。所以给三档，「封面」指令随时切。 */
+     5.5.0 提速：尺寸既然是硬指标（播放页必须够大），就从**编码**上省——mzstatic 同一个
+     路径把 .jpg 换成 .webp 就是同一张 1200px 图的 WebP 编码（实测 385KB → 145KB，-62%，
+     像素与画质肉眼无差；宿主走 ImageIO 解码，iOS 16 起原生支持 WebP）。列表一屏 20 张
+     从 7.7MB 降到 2.9MB，出图明显更快，播放页仍然是 1200 不糊。
+     实测各档（webp / 旧 jpg）：400 = 29KB/75KB、600 = 57KB/149KB、700 = 74KB/196KB、
+     1000 = 116KB/303KB、1200 = 145KB/386KB、1400（母版上限）= 176KB。 */
   var COVER_KEY = 'am-cover-px';
-  var COVER_MODES = [1200, 700, 400];
+  var COVER_MODES = [1400, 1200, 700, 400];
   function coverModeName(px) {
-    return px >= 1200 ? '高清' : (px >= 700 ? '标准' : '省流');
+    return px >= 1400 ? '原画' : (px >= 1200 ? '高清' : (px >= 700 ? '标准' : '省流'));
   }
   function coverPx() {
     var v = 0;
     try { v = parseInt(coda.storage.get(COVER_KEY, ''), 10) || 0; } catch (e) { v = 0; }
     if (COVER_MODES.indexOf(v) < 0) v = 1200;
     return v;
+  }
+
+  /** 5.5.0：mzstatic 的同一路径支持 .webp 编码，体积约为 jpg 的 38%，像素不变。
+   *  只对 mzstatic 换扩展名——别的图床未必认 .webp，换了就是 404。 */
+  function artworkWebp(u) {
+    if (!/mzstatic\.com/i.test(u)) return u;
+    if (/\.webp(\?|$)/i.test(u)) return u;
+    return u.replace(/\.(jpe?g|png)(\?|$)/i, '.webp$2');
   }
 
   // Resolve an AM artwork object. The URL template carries {w}x{h} size, an
@@ -3282,13 +3391,15 @@ module.exports.activate = function (coda) {
     var crop = aw.cropStyle || 'bb';
     var n = coverPx();
     var sz = String(n) + 'x' + String(n);
+    var ext = /mzstatic\.com/i.test(u) ? 'webp' : 'jpg';
     if (/SC\.[A-Za-z0-9_]+/.test(u)) {
       // SC 裁切配方已经在路径里，尺寸之外还要把残留的 {c} 补掉，否则地址里会留一个字面占位符
-      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
+      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, ext);
     } else {
-      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
+      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, ext);
     }
-    return u;
+    // 模板里已经写死 400x400bb.jpg 的那种（艺人头像、编辑头像常见），只换扩展名不换尺寸
+    return artworkWebp(u);
   }
 
   /** 1.6.1：只有纯数字才是目录艺人 id。资料库那套 r.xxx 在艺人页一律查不到，
@@ -3583,6 +3694,26 @@ module.exports.activate = function (coda) {
     if (!alb.name && name) alb.name = String(name);
     s.album = alb;
     return true;
+  }
+
+  /** 5.5.0：任何一发请求只要顺手带回了 albums 关系，就记进「曲目 id → 专辑 id/名」记忆，
+   *  并记下这张专辑在哪个区服取到过。5.4.2 之前只有「补艺人 id」那一发记，其余几发虽然
+   *  也带 include（艺人页曲目、isrc 认 id、名字锁、搜索补 id）却把专辑关系丢在地上，
+   *  宿主那边就是一批「有艺人 id、没有专辑 id」的曲目——点封面/专辑名毫无反应。 */
+  function albMemoSeed(cat, item, sf) {
+    cat = String(cat || '');
+    if (!cat) return;
+    var rel = item && item.relationships && item.relationships.albums && item.relationships.albums.data;
+    if (!rel || !rel.length) return;
+    var id = String(rel[0].id || '');
+    if (!/^\d+$/.test(id)) return;
+    var name = (rel[0].attributes && rel[0].attributes.name) || '';
+    var cur = albumById[cat];
+    if (cur && cur.id === id && (cur.name || !name)) return;
+    albumById[cat] = { id: id, name: name || (cur && cur.name) || '' };
+    try { albumMemoSave(); } catch (e) { /* 落不了盘不影响本次 */ }
+    try { albIdxSet(name || (cur && cur.name), item && item.attributes && item.attributes.artistName, id); } catch (eN) { }
+    if (sf) { try { albSfSet(id, sf); } catch (e2) { } }
   }
 
   /** 4.9.5：别的请求顺手带回来的艺人关系直接记进记忆。
@@ -3947,7 +4078,9 @@ module.exports.activate = function (coda) {
         // 4.9.5：认 id 的这一发顺手把艺人关系带回来（不额外计价）。
         // 进专辑时「补中文名」和「补艺人 id」问的是同一批 id，以前各发一次，
         // 真机两次各 1.2~1.3 秒；现在后一发能直接在记忆里命中。
-        query: { 'filter[isrc]': miss.join(','), limit: '50', include: 'artists' },
+        // 5.5.0：连 albums 一起要回来——这批 id 之后就是详情页的曲目，缺专辑 id
+        // 宿主那行「点专辑名/封面进专辑页」就是死文字。
+        query: { 'filter[isrc]': miss.join(','), limit: '50', include: 'artists,albums' },
       });
       var rows = dataList(j);
       for (var r = 0; r < rows.length; r++) {
@@ -3965,6 +4098,8 @@ module.exports.activate = function (coda) {
               }));
             } catch (eRa) { }
           }
+          // 5.5.0：专辑关系也记进记忆（并记住它属于哪个区服），后面外区点进来就不用盲试
+          try { albMemoSeed(cat, rows[r], sf); } catch (eAb) { }
           got++;
         }
       }
@@ -4177,8 +4312,17 @@ module.exports.activate = function (coda) {
     var albCid = /^\d+$/.test(String(songId)) ? String(songId) : (data.catalogId || '');
     if (albRef && albRef.id) {
       if (albCid) { albumById[albCid] = { id: String(albRef.id), name: albRef.name || '' }; try { albumMemoSave(); } catch (eAlbS) { } }
+      // 顺手把「专辑名 + 艺人名 → id」记进倒排表，下次同样的列表接口（不带 albums 关系）也能同步补
+      try { albIdxSet(albRef.name, a.artistName, albRef.id); } catch (eAlbI) { }
     } else if (albCid && albumById[albCid] && albumById[albCid].id) {
       albRef = { id: String(albumById[albCid].id), name: (albRef && albRef.name) || albumById[albCid].name || '' };
+    } else if (albRef && albRef.name) {
+      // 5.5.0：只有专辑名（歌单/榜单/资料库都不给 albums 关系）→ 翻倒排表拿 id，
+      // 命中就当场补，宿主那一行的封面/专辑名立刻可点，零请求。
+      try {
+        var vHit = albIdxGet(albRef.name, a.artistName);
+        if (vHit && vHit.id) albRef = { id: String(vHit.id), name: albRef.name };
+      } catch (eAlbV) { }
     }
     return zhLocalize({
       id: songId,
@@ -5029,12 +5173,14 @@ module.exports.activate = function (coda) {
         // 以前名字这一发和紧接着「补艺人 id」那一发是同一批 id 的两次往返：
         // 真机进专辑 14 首，两次各 1.2~1.3 秒，等于每开一张碟白等一整跳。
         var j = await api('/v1/catalog/' + LIB_SF + '/songs', {
-          quiet: true, timeout: 4000, query: { ids: chunk.join(','), include: 'artists' },
+          quiet: true, timeout: 4000, query: { ids: chunk.join(','), include: 'artists,albums' },
         });
         var rr = dataList(j);
         for (var x = 0; x < rr.length; x++) {
           var a = rr[x].attributes || {};
           var cat = String(rr[x].id || '');
+          // 5.5.0：资料库/歌单曲目的专辑 id 就是靠这一发带回来的（include=albums 不额外计价）
+          try { albMemoSeed(cat, rr[x], LIB_SF); } catch (eAlbN) { }
           var own = idOwner[cat];
           if (!own) continue;
           zhLearn(own, cat, a.name, a.artistName, a.albumName);
@@ -5816,6 +5962,9 @@ module.exports.activate = function (coda) {
       data: { kind: kindOf(item) },
     };
     if (a.dateAdded) out.data.dateAdded = a.dateAdded;
+    // 5.5.0：见过的专辑就记进「专辑名 + 艺人名 → id」倒排表，之后歌单/榜单里
+    // 同专辑的曲目不用发请求就能补上 album.id（点封面可跳专辑页）
+    try { albIdxSet(a.name, a.artistName, item.id); } catch (eAL) { }
     // 原版专辑页会写「2001年9月14日 · 10 首 · 国语流行」和版权行，
     // 这些字段接口一直有，只是以前没往上带。
     if (a.copyright) out.copyright = a.copyright;
@@ -7166,11 +7315,16 @@ module.exports.activate = function (coda) {
     var artist = (item.subtitleLinks && item.subtitleLinks[0] && item.subtitleLinks[0].title) || item.artistName || '';
     // 时长对跨源匹配很关键，SSR 里可能挂在 item 或 contentDescriptor 上
     var dur = Number(item.duration || cd.duration || 0);
+    // 5.5.0：探索页货架是网页 SSR 抓来的，只有艺人**名字**、没有 id，宿主那行歌手名
+    // 点了没反应。先按名字记忆（30 天落盘）同步补一次，命中就零请求；
+    // 专辑 id 同理，能用记忆里的就补上。
+    var albHit = null;
+    try { albumMemoLoadSaved(); albHit = albumById[String(id)] || null; } catch (eBm) { }
     return {
       id: String(id),
       title: item.title || '',
-      artists: artist ? [{ id: '', name: artist }] : [],
-      album: undefined,
+      artists: artFillNames(artist ? [{ id: '', name: artist }] : []),
+      album: albHit && albHit.id ? { id: String(albHit.id), name: albHit.name || '' } : undefined,
       durationMs: dur > 0 ? dur : undefined,
       coverUrl: resolveArtwork(item.artwork),
       data: { kind: 'songs' },
@@ -7217,7 +7371,7 @@ module.exports.activate = function (coda) {
     return {
       id: String(id),
       title: (item.titleLinks && item.titleLinks[0] && item.titleLinks[0].title) || item.title || '',
-      artists: artist ? [{ id: '', name: artist }] : [],
+      artists: artFillNames(artist ? [{ id: '', name: artist }] : []),
       coverUrl: resolveArtwork(item.artwork),
       trackCount: undefined,
     };
@@ -15548,7 +15702,8 @@ module.exports.activate = function (coda) {
             try {
               var fill = await api('/v1/catalog/' + sf + '/songs', {
                 quiet: true,
-                query: { ids: ids.join(','), include: 'artists' },
+                // 5.5.0：搜索结果的曲目也带上 albums 关系，宿主那边点封面/专辑名要能进专辑页
+                query: { ids: ids.join(','), include: 'artists,albums' },
               });
               var byId = {};
               // 3.0.0：补回来的艺人关系同时写进艺人记忆。以前这一步只用于本次结果，
@@ -15704,7 +15859,8 @@ module.exports.activate = function (coda) {
                   try {
                     json = await api('/v1/catalog/' + sfChain[sc] + '/songs', {
                       quiet: true,
-                      query: { ids: wantIds.join(','), include: 'artists', extend: 'audioTraits' },
+                      // 5.5.0：队列刷新这一发也带 albums，播放页点封面/专辑名才有 id 可跳
+                      query: { ids: wantIds.join(','), include: 'artists,albums', extend: 'audioTraits' },
                     });
                   } catch (eInc) {
                     if (!lastHop) throw eInc;   // 还有下一跳，留给下一跳换关系重试
@@ -16736,6 +16892,11 @@ module.exports.activate = function (coda) {
             //   ③ 锁完若真学到新名字，再重建一次歌曲（100 条 <1ms，艺人 id 走 artMemo 记忆，不再请求）。
             try { zhApplyRowNames(tracksCat); } catch (eZn0) { }
             var songsCat = tracksCat.map(song);
+            // 5.5.0：补全这一发**先发出去**，用这一版映射当种子——补到的东西会落进
+            // artMemo / albumById / 专辑名倒排表；等锁名回来重建歌曲时，`song()` 直接
+            // 从记忆里拿到专辑 id 和艺人 id，宿主那行的封面/专辑名/歌手名才可点。
+            // 以前是锁完全部再补，900ms 的等待窗被锁名的两发批量请求吃掉一大半。
+            var pHydCat = hydrateArtistIds(songsCat);
             var favP = favNow ? Promise.resolve(favNow) : raceMs(favoriteIds(), 300, null).catch(function () { return null; });
             var lockP = Promise.all([
               catLocked ? null : libTracksLock(tracksCat).catch(function () { return null; }),
@@ -16747,7 +16908,7 @@ module.exports.activate = function (coda) {
             // 5.0.7 提速：艺人 id 补全挪到后台。行的歌手名本来就有，id 只影响「点歌手名」
             // 能不能跳；后台补完写进 artMemo（内存 30 分钟 / 落盘 7 天），下次点开直接命中。
             // 以前这里 await 一整轮，外区歌单白白多等 300~420ms。
-            try { await raceMs(hydrateArtistIds(songsCat), ALBUM_AWAIT_MS, null); } catch (eHy2) { }
+            try { await raceMs(pHydCat, ALBUM_AWAIT_MS, null); } catch (eHy2) { }
             var favCat = null;
             try { favCat = await favP; } catch (e) { favCat = null; }
             await markLiked(songsCat, favCat);
@@ -18801,24 +18962,27 @@ module.exports.activate = function (coda) {
   }
 
   var coverCmdAt = 0;
-  /** 5.3.0 搜索框「封面」：封面取图尺寸。写「封面」在三档里轮换，写「高清封面」「封面省流」
-   *  直接指定。宿主取图只会在 URL 后拼 ?param=N，mzstatic 不认，所以尺寸完全由这里决定；
-   *  播放页（1536）和列表行（96/160）用的是同一个 URL，档位调低一定会在播放页被放大糊掉。 */
+  /** 5.3.0 搜索框「封面」：封面取图尺寸。写「封面」在档位里轮换，写「原画封面」「高清封面」
+   *  「封面省流」直接指定。宿主取图只会在 URL 后拼 ?param=N，mzstatic 不认，所以尺寸完全
+   *  由这里决定；播放页（1536）和列表行（96/160）用的是同一个 URL，档位调低一定会在播放页
+   *  被放大糊掉。5.5.0 起一律走 WebP 编码，同样 1200px 从 386KB 降到 145KB。 */
   function coverTake(keyword) {
     var raw = cmdStrip(keyword);
-    if (!/^(封面|封面画质|封面清晰度|封面大小|高清封面|封面高清|封面标准|封面省流)$/.test(raw)) return false;
+    if (!/^(封面|封面画质|封面清晰度|封面大小|高清封面|封面高清|封面标准|封面省流|原画封面|封面原画)$/.test(raw)) return false;
     if (Date.now() - coverCmdAt < 2000) return true;
     coverCmdAt = Date.now();
     var cur = coverPx();
     var want;
-    if (/高清/.test(raw)) want = 1200;
+    if (/原画/.test(raw)) want = 1400;
+    else if (/高清/.test(raw)) want = 1200;
     else if (/标准/.test(raw)) want = 700;
     else if (/省流/.test(raw)) want = 400;
-    else want = cur >= 1200 ? 700 : (cur >= 700 ? 400 : 1200);
+    else want = cur >= 1400 ? 1200 : (cur >= 1200 ? 700 : (cur >= 700 ? 400 : 1400));
     try { coda.storage.set(COVER_KEY, String(want)); } catch (e) { }
     var name = coverModeName(want);
-    var tail = want >= 1200 ? '（播放页、锁屏铺满 3x 屏不糊；列表封面约 0.2~0.35MB 一张）'
-      : (want >= 700 ? '（省一半流量，播放页大图略软）' : '（列表最快，播放页会明显发虚）');
+    var tail = want >= 1400 ? '（母版全分辨率，约 176KB 一张）'
+      : (want >= 1200 ? '（播放页、锁屏铺满 3x 屏不糊；列表封面约 145KB 一张）'
+        : (want >= 700 ? '（省一半流量，播放页大图略软）' : '（列表最快，播放页会明显发虚）'));
     try { lgWarn('封面：' + name + ' ' + want + 'px' + tail); } catch (e2) { }
     try { coda.ui.toast('封面：' + name + ' ' + want + 'px'); } catch (e3) { }
     // 已经映射过的行还带着旧尺寸的地址，让宿主重取一次列表/页面
