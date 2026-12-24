@@ -135,7 +135,9 @@ const plats = new Set(pairs.map(p => p[0]));
 ['qq', 'kg', 'netease', 'kuwo', 'migu'].forEach(p => {
   if (!plats.has(p)) warn('没有 ' + p + ' 的链路');
 });
-const badLinks = pairs.filter(([, id]) => !ids.has(id));
+// 5.4.0：'kw' 是酷我 antiserver 直连腿（不走 LX 脚本），单独放行。
+const DIRECT_LEGS = new Set(['kw']);
+const badLinks = pairs.filter(([, id]) => !ids.has(id) && !DIRECT_LEGS.has(id));
 badLinks.forEach(([plat, id]) => bad(plat + ' 链路引用了不存在的 id：' + id));
 if (!badLinks.length) ok(pairs.length + ' 条链路（' + [...plats].join('/') + '），id 全部有效');
 const labels = js.slice(js.indexOf('var LX_LABEL = {'), js.indexOf('};', js.indexOf('var LX_LABEL = {')));

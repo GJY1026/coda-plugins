@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.2.9';
+var PLUGIN_VERSION = '5.4.2';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3103,7 +3103,7 @@ module.exports.activate = function (coda) {
     return out;
   }
   // 纯指令词：四个搜索入口都返回空，页面不会在最后挂一堆无关的专辑 / 歌单 / 艺人
-  var CMD_ONLY_RE = /^(菜单|教程|菜单\s*[1-9]|教程\s*[1-9]|指令|命令|指令列表|命令列表|菜单列表|帮助菜单|玩法|帮助|换区|区服|区服列表|换区列表|换区帮助|区服帮助|换区命令|切区|区名|跟随|开狂暴|关狂暴|狂暴开关|狂暴模式|开翻唱|关翻唱|翻唱开关|翻唱兜底|开模糊|关模糊|模糊开关|模糊匹配|翻唱模糊|同步资料库|资料库同步|重建资料库|刷新资料库|同步歌单|重建歌单|缓存|缓存占用|占用|容量|本地收藏|本地缓存|本地容量|存储占用|本地占用|容量占用|qq登录|登录qq|qq音乐登录|qq扫码登录|扫码登录qq|登录qq音乐|qq登录页|qq状态|qq登录状态|qq账号|qqid|退出qq|qq退出|qq登出|清除qq|qq清除|qq注销)$/;
+  var CMD_ONLY_RE = /^(菜单|教程|菜单\s*[1-9]|教程\s*[1-9]|指令|命令|指令列表|命令列表|菜单列表|帮助菜单|玩法|帮助|换区|区服|区服列表|换区列表|换区帮助|区服帮助|换区命令|切区|区名|跟随|开狂暴|关狂暴|狂暴开关|狂暴模式|封面|封面画质|封面清晰度|封面大小|高清封面|封面高清|封面标准|封面省流|开翻唱|关翻唱|翻唱开关|翻唱兜底|开模糊|关模糊|模糊开关|模糊匹配|翻唱模糊|同步资料库|资料库同步|重建资料库|刷新资料库|同步歌单|重建歌单|缓存|缓存占用|占用|容量|本地收藏|本地缓存|本地容量|存储占用|本地占用|容量占用|qq登录|登录qq|qq音乐登录|qq扫码登录|扫码登录qq|登录qq音乐|qq登录页|qq状态|qq登录状态|qq账号|qqid|退出qq|qq退出|qq登出|清除qq|qq清除|qq注销)$/;
   // 3.10.0：YouTube 登录（把登录态存进钥匙串，取流带着走）
   var YTM_CMD_FLAT_RE = /^(youtube登录|登录youtube|yt登录|登录yt|ytmusic登录|登录ytmusic|youtubemusic登录|登录youtubemusic|ytm登录|登录ytm)$/;
   // 3.8.3：匹配自检（真机上「候选 0」到底是平台没有，还是被门挡了）
@@ -3239,24 +3239,52 @@ module.exports.activate = function (coda) {
 
   // ---- mapping -------------------------------------------------------------
 
+  /* 5.3.0 封面取图：一个尺寸，全站共用。
+     宿主（Coda 0.1.8-beta2）取图只做一件事——在 URL 后面拼 ?param=NxN，mzstatic 完全
+     不认这个参数，所以「宿主想要多大的图」根本传不进来，插件写进路径里的 {w}x{h} 才是
+     真实下载尺寸。而宿主判断这个 N 的方式是「这块 UI 多宽」：
+       · 播放页 / 正在播放大封面 NowPlayingArtworkStore → 1536
+       · 锁屏、车机                                      → 1024
+       · 列表行 TrackList                                → 96 / 160
+       · 封面流、详情页头图                              → 768 / 384
+     播放页那张就是 Track.album.picUrl，而 album.picUrl 就是这首歌的 coverUrl 原样搬过去
+     （PlatformCatalogStore.register），**和列表行是同一个字符串，宿主没有任何一个「播放页
+     专用封面」字段**。所以：给 400/600 就一定在播放页被放大 2~3.8 倍糊掉（5.2.x 的实际
+     症状），想清晰只能按播放页的尺寸给。
+     反过来说，全站统一成同一个尺寸还有个好处——同一张封面在列表里下过一次，播放页、
+     锁屏、详情页全部直接命中图片缓存，不再各下一份。
+     代价是列表流量：1200 一张约 190~340KB（400 是 21~48KB）。所以给三档，「封面」指令随时切。 */
+  var COVER_KEY = 'am-cover-px';
+  var COVER_MODES = [1200, 700, 400];
+  function coverModeName(px) {
+    return px >= 1200 ? '高清' : (px >= 700 ? '标准' : '省流');
+  }
+  function coverPx() {
+    var v = 0;
+    try { v = parseInt(coda.storage.get(COVER_KEY, ''), 10) || 0; } catch (e) { v = 0; }
+    if (COVER_MODES.indexOf(v) < 0) v = 1200;
+    return v;
+  }
+
   // Resolve an AM artwork object. The URL template carries {w}x{h} size, an
   // optional literal SC.<CODE>. server-crop recipe, {c} crop style (read from
   // the artwork's own cropStyle, e.g. sr) and {f} extension. Substituting the
   // wrong crop (bb) makes mzstatic return a thin 150px banner instead of a
   // square; the SC recipe segment must be preserved, not stripped.
-  function resolveArtwork(aw, px) {
+  // px 参数只为兼容旧调用点，实际尺寸一律取 coverPx()：尺寸不一致会让同一张封面
+  // 在列表和播放页各存一份，还会让播放页拿到小图。
+  function resolveArtwork(aw) {
     if (!aw) return undefined;
     var dict = aw.dictionary || aw;
     var url = dict && dict.url;
     if (!url) return undefined;
     var u = url.split('?')[0];
     var crop = aw.cropStyle || 'bb';
-    // 5.0.3：尺寸按用途给。宿主给 mzstatic 的图只会在后面拼 ?param=N，Apple 不认这个参数，
-    // 所以这里写多少就真下载多少。以前一律 600x600——一个 100 首的歌单光封面就是 9.7MB，
-    // 蜂窝网上「进歌单非常非常慢」一大半是这批图。
-    var sz = String(px || 600) + 'x' + String(px || 600);
+    var n = coverPx();
+    var sz = String(n) + 'x' + String(n);
     if (/SC\.[A-Za-z0-9_]+/.test(u)) {
-      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{f\}/g, 'jpg');
+      // SC 裁切配方已经在路径里，尺寸之外还要把残留的 {c} 补掉，否则地址里会留一个字面占位符
+      u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
     } else {
       u = u.replace(/\{w\}x\{h\}/, sz).replace(/\{c\}/g, crop).replace(/\{f\}/g, 'jpg');
     }
@@ -4159,9 +4187,8 @@ module.exports.activate = function (coda) {
       album: albRef,
       durationMs: a.durationInMillis || undefined,
       isrc: sIsrc,
-      // 列表行/封面流：400 比 600 少一半流量（97KB→48KB 一张），100 行 9.7MB→4.8MB；
-      // 播放页大图走的是专辑封面（album.picUrl），仍是 600，不受影响。
-      coverUrl: resolveArtwork(a.artwork, 400),
+      // 5.3.0：尺寸交给 coverPx() 统一定，播放页和列表行拿到的是同一张图。
+      coverUrl: resolveArtwork(a.artwork),
       data: data,
     }, songId, sIsrc);
   }
@@ -5944,7 +5971,7 @@ module.exports.activate = function (coda) {
     var out = {
       id: String(item.id),
       name: a.name || '',
-      coverUrl: resolveArtwork(a.artwork, 1200),
+      coverUrl: resolveArtwork(a.artwork),
       data: { kind: kindOf(item) },
     };
     // 官方字标（brand wordmark）：只有带 extend=editorialArtwork 才返回，
@@ -9242,6 +9269,14 @@ module.exports.activate = function (coda) {
 
     // 艺人命中是第一道门：同名不同人的翻唱、beat、钢琴版一律不要
     var theirArtists = relayArtistKeys((cand.artists || []).concat(cand.artistAliases || []));
+    // 5.4.0：低音质档「放到伴奏」的另一个入口——网易的用户上传同名条会把一堆大牌塞进
+    // 艺人别名（真机实测：《稻香》id 3441643322，署名叫「Jay」，别名却是
+    // 周杰伦/林俊杰/权志龙/章若楠 四个，音频根本不是这条录音，时长也差 25 秒）。
+    // 两道闸：① 别名堆到 3 个以上，别名一律不算署名；② 只能靠别名才认上的候选，
+    // 时长差必须 ≤5 秒（真正跨语言的同一首歌都是秒级吻合）。
+    var aliasN = (cand.artistAliases || []).length;
+    if (aliasN >= 3) theirArtists = relayArtistKeys(cand.artists || []);
+    var aliasOnly = !relayArtistHit(want.artists, relayArtistKeys(cand.artists || []));
     // AM 这条曲目自己没带艺人（合辑 / 用户上传 / 部分单曲条目）：没有第一凭证，
     // 就不许开宽口径——只认「歌名完全相同 + 时长 2.5 秒内 + 版本一致」。
     if (!want.artists.length) {
@@ -9312,6 +9347,8 @@ module.exports.activate = function (coda) {
     // 上架（27s/112s），串烧/megamix 也常套同名前缀。这种一律不接——放出去就是
     // 听半分钟自动跳下一首，比不给更糟。
     if (diff > 40000) return -1;
+    // 5.4.0：署名只能靠别名/译名才对上的，时长差 >5 秒一律不认（见上面别名堆叠那段注释）
+    if (aliasOnly && diff > 5000) return -1;
     // AM 没给时长（偶发）：这时「差多少秒」这条尺子用不了，只剩歌名 + 艺人两道凭证，
     // 先用绝对时长把片段（<45s）和整段混音/串烧（>15min）筛掉。
     if (diff < 0 && cand.ms > 0 && (cand.ms < 45000 || cand.ms > 900000)) return -1;
@@ -11036,7 +11073,7 @@ module.exports.activate = function (coda) {
     ['qq', 'yuzhou'], ['qq', 'anny'], ['qq', 'shiguang'], ['qq', 'xingchen'],
     ['kg', 'yuzhou'], ['kg', 'anny'], ['kg', 'xinghai'], ['kg', 'xingchen'],
     ['netease', 'yuzhou'], ['netease', 'xinghai'], ['netease', 'anny'], ['netease', 'shiguang'], ['netease', 'xingchen'],
-    ['kuwo', 'feichangdao'], ['kuwo', 'hyw'], ['kuwo', 'yuzhou'], ['kuwo', 'anny'],
+    ['kuwo', 'kw'], ['kuwo', 'feichangdao'], ['kuwo', 'hyw'], ['kuwo', 'yuzhou'], ['kuwo', 'anny'],
     // 4.6.4：咪咕原来只有 4 条。实测（真网探针）能给咪咕 flac 的只有星海(≈300ms)和拾光(≈870ms)，
     // 星尘给无效地址、宇宙无链接、HYW 调度 502、非常刀全失败 —— 好用的排前面，
     // 剩下的留在尾部当廉价兜底（失败也就几十毫秒）。
@@ -11158,7 +11195,7 @@ module.exports.activate = function (coda) {
     var speed = p.ok ? (Math.max(0, p.ms) - 600) : 0;   // 600ms 视作「跟静态表一样快」
     return base + speed + p.fail * LX_PERF_PENALTY;
   }
-  var LX_LABEL = { xinghai: '星海', hyw: 'HYW', anny: '安妮', yuzhou: '宇宙', shiguang: '拾光', xingchen: '星尘', feichangdao: '非常刀' };
+  var LX_LABEL = { xinghai: '星海', hyw: 'HYW', anny: '安妮', yuzhou: '宇宙', shiguang: '拾光', xingchen: '星尘', feichangdao: '非常刀', kw: '酷我直连' };
   var LX_NAME = { netease: 'wy', qq: 'tx', kg: 'kg', kuwo: 'kw', migu: 'mg', qs: 'qs' };
   var LX_TIMEOUT_MS = 5600;      // 单通道预算：酷我无损要 3 秒，别再卡在 4.2s
   var LX_PROBE_MS = 2600;        // 拿到地址后验一下能不能播、有多重
@@ -11926,6 +11963,60 @@ module.exports.activate = function (coda) {
     return msg.slice(0, 28);
   }
 
+  // ---- 酷我直连（5.4.0 第九个内置源）--------------------------------------
+  // 5.4.0：低档位（128k/320k）最容易踩的坑不是「没源」，而是**源太快但不能听**——
+  // 网易云直连 0.6 秒就回一条艺人不同的同名录音（替代版，听着就是伴奏），抢在
+  // 有正版曲库的 LX 通道（1.1~1.8 秒）前面定案。所以低档要补一条**又快又是原版**
+  // 的腿：酷我 antiserver 免登录、免 Referer、免中转，一次请求就回整曲 mp3。
+  // 真网实测（2026-12）：URL 秒回（0.2~0.5s），HEAD 200、128kbps、5.6MB/352s，
+  // 播放器原生取流直接能播；同一个 rid 问 128k / 320k 都给对应档，无损档不给（快失败，
+  // 交给 LX 通道）。它只在平台是酷我时才有意义（要 rid）。
+  var KW_ANTI = 'https://antiserver.kuwo.cn/anti.s';
+  var KW_HEADERS = { 'User-Agent': RELAY_UA_WEB, 'Referer': 'https://www.kuwo.cn/' };
+  async function kwDirectUrl(rid, br, tmo) {
+    var budget = Math.max(900, Math.min(Number(tmo) || 2200, 2600));
+    var u = KW_ANTI + '?type=convert_url&format=mp3&response=url&br=' +
+      (br >= 320000 ? '320kmp3' : '128kmp3') + '&rid=MUSIC_' + encodeURIComponent(String(rid));
+    var r = await relayFetch(u, { timeout: budget, headers: KW_HEADERS });
+    if (!r || r.status < 200 || r.status >= 400) return '';
+    var txt = String((r && (r.text || r.body)) || '').trim();
+    if (!/^https?:\/\/[^\s"'<>]+$/i.test(txt)) return '';
+    return altUrlOf(txt);
+  }
+  /** 酷我直连这一条腿：type 只吃 128k / 320k，flac 类直接快失败省一次请求 */
+  async function kwDirectAsk(cand, type, tmo, durSec) {
+    var rid = String((cand && cand.id) || '');
+    if (!/^\d+$/.test(rid)) throw new Error('酷我直连缺 id');
+    // 实测：同一个 rid 问 320k 只回一个 4KB 的壳（要登录），问 128k 才是整曲。
+    // 所以这条腿只做低档，别的档位当场收手，不发请求、不占预算。
+    if (type !== '128k') throw new Error('酷我直连只做 128k');
+    var want = type === '128k' ? '128k' : '320k';
+    var raw = await kwDirectUrl(rid, want === '128k' ? 128000 : 320000, tmo);
+    if (!raw) throw new Error('酷我直连没地址');
+    var pick = await lxPickPlayableDetail(raw, Math.min(Math.max(900, Number(tmo) || 2200), LX_PROBE_MS));
+    var url = (pick && pick.ok) ? pick.url : '';
+    var st = (pick && pick.status) || 0;
+    if (!url && (st === -1 || st === 400 || st === 404 || st === 410 || st === 451)) {
+      throw new Error('酷我直连地址被拒 ' + st);
+    }
+    if (!url) url = lxUrlVariants(raw)[0] || '';
+    if (!url) throw new Error('酷我直连没地址');
+    // 码率按文件大小估（和 LX 通道同一套判档），量不出就按请求档位算
+    var bytes = (pick && pick.bytes) || 0;
+    if (!(bytes > 4096)) {
+      var meta = await lxMeta(url, Math.min(Math.max(900, Number(tmo) || 2200), LX_PROBE_MS));
+      bytes = (meta && meta.bytes) || 0;
+    }
+    var kbps = bytes && durSec ? Math.round(bytes * 8 / durSec / 1000) : (want === '128k' ? 128 : 320);
+    var tier = lxTierOfKbps(kbps, want);
+    if (!tier) throw new Error('酷我直连只给了片段(' + kbps + 'k)');
+    return {
+      url: url, tier: tier, kbps: kbps, ch: LX_LABEL.kw, bytes: bytes,
+      format: altHi(tier) ? 'flac' : 'mp3',
+      bitrate: kbps ? kbps * 1000 : 128000,
+    };
+  }
+
   // 2.8.0：通道表扩到四个内置脚本；每个通道只负责「给地址」，挑哪条由 altStream 决定
   var altChannels = {
     xinghai: function (cand, type, tmo, dur) { return lxAsk('xinghai', cand, type, tmo, dur); },
@@ -11935,6 +12026,7 @@ module.exports.activate = function (coda) {
     shiguang: function (cand, type, tmo, dur) { return lxAsk('shiguang', cand, type, tmo, dur); },
     xingchen: function (cand, type, tmo, dur) { return lxAsk('xingchen', cand, type, tmo, dur); },
     feichangdao: function (cand, type, tmo, dur) { return lxAsk('feichangdao', cand, type, tmo, dur); },
+    kw: function (cand, type, tmo, dur) { return kwDirectAsk(cand, type, tmo, dur); },
   };
 
   /** 无损这一类：16-bit flac、24-bit flac、母带都算同一档 */
@@ -11975,6 +12067,9 @@ module.exports.activate = function (coda) {
       if (!ent || ent[0] !== platform) continue;
       var ch = ent[1];
       if (!altChannels[ch] || all.indexOf(ch) >= 0) continue;
+      // 5.4.0：酷我直连只做 128k（320k 那个接口只回 4KB 的壳），别的档位别列进来——
+      // 列进来就是每次白记一笔失败，还会把它自己的健康账拖黑。
+      if (ch === 'kw' && want !== '128k') continue;
       all.push(ch);
       if (!lxCooling(platform, ch)) jobs.push(ch);   // 4.6.3：正在冷却的来源这一轮不问（按平台分开记）
     }
@@ -11999,7 +12094,7 @@ module.exports.activate = function (coda) {
     if (jobs.length > reqCap) jobs = jobs.slice(0, reqCap);
     var durSec = Math.max(30, Math.round(Number((cand && cand.ms) || 0) / 1000) || 240);
     var best = null, pending = 0, done = false, phase2 = false, phase3 = false;
-    var lowTimer = null, lowTimer2 = null, tick = null, goodSince = 0;
+    var tick = null;
     // 4.9.0：这一轮里「重量级」那条腿还回不回来（只有它给得出 24bit）
     var heavyCh = (platform === 'netease' || platform === 'kg') ? 'yuzhou' : '';
     var heavyOut = !heavyCh || jobs.indexOf(heavyCh) < 0;
@@ -12008,11 +12103,40 @@ module.exports.activate = function (coda) {
 
     return await new Promise(function (resolve) {
       var cleanup = function () {
-        try { if (lowTimer) clearTimeout(lowTimer); } catch (e1) { }
-        try { if (lowTimer2) clearTimeout(lowTimer2); } catch (e1b) { }
         try { if (tick) clearInterval(tick); } catch (e2) { }
+        try { if (waveTimer) clearInterval(waveTimer); } catch (e3) { }
       };
+      var waveTimer = null;
       var finish = function () { if (done) return; done = true; cleanup(); resolve(best); };
+      // 5.4.1：不再「等不及就先给低档」。用户口径是直接给期望音质——所以要的档位这一轮
+      // 真的没给出来（腿都回来了、手里还是空的）之后，才按 320k → 128k 顺序再问一遍。
+      // 以前是 700ms 一到就并行开 320k、再 700ms 开 128k，谁先回谁定案，于是「无损档听着
+      // 像 320k」「320k 档听着像 128k」——快的代价是档位名不副实，这条策略整个删掉。
+      var fallbackRound = function () {
+        if (done) return;
+        if (!wantHi || firstType === '320k') return finish();
+        if (best) return finish();              // 手里已经有能播的了（等它等来的，不是抢跑来的）
+        if (!phase2) {
+          phase2 = true;
+          var leg2 = jobs.slice(0, relayLeftReq() >= 16 ? 2 : 1);
+          if (!leg2.length) return finish();
+          leg2.forEach(function (ch) { if (!done) fire(ch, '320k'); });
+          return;
+        }
+        if (!phase3) {
+          phase3 = true;
+          // 3.8.5：第三腿 128k。港区冷门曲这几家经常只在中低档给地址
+          //（真机：咪咕《皇后大道东》暗夜 · flac 三家全拒，320k 也空手），
+          // 128k 几乎是它们最后还肯给的档位——听感差一点总比「无法播放」强。
+          if (relayLeftReq() >= RELAY_REQ_LEG_MIN) {
+            jobs.slice(0, 1).forEach(function (ch) { if (!done) fire(ch, '128k'); });
+            return;
+          }
+        }
+        finish();
+      };
+      // 5.4.1：期望档 = 128k 要 standard、320k 要 exhigh、无损/母带要 lossless 一档
+      var targetRank = want === '128k' ? 1 : (want === '320k' ? 2 : 3);
       var take = function (hit) {
         if (!hit || !hit.url) return;
         if (!best || altRank(hit.tier) > altRank(best.tier) ||
@@ -12020,12 +12144,17 @@ module.exports.activate = function (coda) {
           best = hit;
           altLastBy = hit.ch;
         }
-        if (best && altHi(best.tier)) {
+        if (!best) return;
+        if (altHi(best.tier)) {
           // 4.9.0：同是「无损」，手里这条还不够重、而那家重的还在路上 —— 给它 220ms
           var thin = want === 'flac24bit' && (best.kbps || 0) > 0 && (best.kbps || 0) < LX_HEAVY_KBPS;
           if (thin && heavyPending()) { if (!lightAt) lightAt = Date.now(); return; }
           finish();
+          return;
         }
+        // 5.4.1：低档一拿到期望档（或更高档）就收，不再陪同一波里三条慢腿等完——
+        // 以前这里不收，等于把 1.2 秒就能给的地址拖到 5 秒。
+        if (altRank(best.tier) >= targetRank) finish();
       };
       var fire = function (ch, type) {
         if (stopNow() || !relayLegAllow()) { relaySkipN++; return; }
@@ -12054,58 +12183,63 @@ module.exports.activate = function (coda) {
               lxPerfMark(platform, ch, false, 0);   // 连上了但没给地址，算半笔失败
             }
             take(hit);
-            if (!done && pending <= 0) finish();
+            if (!done && pending <= 0) onIdle();
           }, function (errA) {
             pending--;
             altWhy[ALT_LABEL[ch] || ch] = altFailReason(errA);
             lxHealthMark(platform, ch, (errA && errA.message) || '', false);   // 4.6.3：网络层的失败才记账
             lxPerfMark(platform, ch, false, 0);
-            if (!done && pending <= 0) finish();
+            if (!done && pending <= 0) onIdle();
           });
         } catch (eF) {
           pending--;
-          if (!done && pending <= 0) finish();
+          if (!done && pending <= 0) onIdle();
         }
       };
 
       var firstType = want === 'flac24bit' ? 'flac24bit'
         : want === '128k' ? '128k'
         : want === '320k' ? '320k' : 'flac';
-      jobs.forEach(function (ch) { fire(ch, firstType); });
-      if (wantHi && firstType !== '320k') {
-        // 无损那条腿可能要等 3 秒（酷我），先让 320k 兜底跑起来，最后仍按音质挑
-        lowTimer = setTimeout(function () {
-          if (done || phase2 || stopNow()) return;
-          phase2 = true;
-          // 4.7.4：后两轮只补排在最前的两家。以前是全部 jobs 再来一遍，
-          // 等于把前三轮的问询量乘了三倍——真机上那 116 个请求多半就是这么来的。
-          var leg2 = jobs.slice(0, relayLeftReq() >= 16 ? 2 : 1);
-          leg2.forEach(function (ch) { if (!done) fire(ch, '320k'); });
-          // 3.8.5：第三腿 128k。港区冷门曲这几家经常只在中低档给地址
-          //（真机：咪咕《皇后大道东》暗夜 · flac 三家全拒，320k 也空手），
-          // 128k 几乎是它们最后还肯给的档位——听感差一点总比「无法播放」强。
-          lowTimer2 = setTimeout(function () {
-            if (done || phase3 || stopNow()) return;
-            phase3 = true;
-            if (relayLeftReq() < RELAY_REQ_LEG_MIN) return;   // 4.7.4：额度见底就别开第三轮
-            jobs.slice(0, 1).forEach(function (ch) { if (!done) fire(ch, '128k'); });
-          }, LX_QUALITY_STEP_MS);
-        }, LX_QUALITY_STEP_MS);
-      }
-      // 已经有 320k 到手、无损还在路上时，最多再等一会儿。
-      // 4.8.0：咪咕那几条腿根本给不出无损（toneFlag 从 PQ 到 ZQ 实测回的都是同一条
-      // MP3_128），以前照样陪它等 900ms，等于白白错过宿主那一秒的窗口；这一家只等 300ms。
-      var hiWaitMs = (platform === 'migu') ? 300 : 900;
+      // 5.4.1：分波问，不再一次性把同一平台所有腿全放出去。以前 128k 档一首歌要同时问
+      // 6 家，每家脚本内部还要 3~4 个请求，光这一首就冲到 64 个上限、最后还得等最慢那家
+      //（真机实测 5.6 秒）。现在一轮 2 家（按实测出地址的先后来排），这一波没给到期望档
+      // 再放下一波，请求省一多半。
+      var waveIdx = 0;
+      // 5.4.1：期望档是无损/母带时，这几条腿就是「钱腿」——一次性全放出去并行问，
+      // 分波只会把 1.7 秒拖成 6 秒；低档（320k/128k）腿便宜才分波，省请求。
+      var waveSz = (firstType === 'flac' || firstType === 'flac24bit') ? jobs.length : 2;
+      var fireWave = function (type) {
+        var n = 0;
+        while (waveIdx < jobs.length && n < waveSz) { fire(jobs[waveIdx++], type); n++; }
+        return n;
+      };
+      var onIdle = function () {
+        if (done) return;
+        // 期望档还没到手、这一家还有腿没问过 → 接着问下一波（手里那条低档先留着当退档候选）。
+        // 以前这里只看「有没有拿到东西」，某家回一条 320k 就当场收工，等于还是先给低音质。
+        if (waveIdx < jobs.length && (!best || altRank(best.tier) < targetRank)) { fireWave(firstType); return; }
+        fallbackRound();
+      };
+      // 5.4.2：脖子卡在「第一波那家偏偏是慢的」上。以前后面的腿要等这一波全部回话才发，
+      // 真机上就是「三条快腿明明 0.4 秒就能给地址，却要等慢的那家 5 秒」。
+      // 现在每 260ms 补一发下一波（期望档到手就停），既不空等，请求也不会一次性全放。
+      waveTimer = setInterval(function () {
+        if (done) return;
+        if (!waveIdx || waveIdx >= jobs.length) return;
+        if (best && altRank(best.tier) >= targetRank) return;
+        fireWave(firstType);
+      }, 260);
+      if (jobs.length) fireWave(firstType);
+      // 5.4.1：这一轮只问期望档。以前这里挂了两个 700ms 的定时器（先 320k 再 128k），
+      // 本质就是「取流慢就先给低音质」，档位名不副实；退档改到「期望档确实没给出来」
+      // 之后再走（见 fallbackRound），不再跟时间赛跑。
       tick = setInterval(function () {
         if (done) return;
         if (lightAt && (Date.now() - lightAt >= LX_HEAVY_WAIT_MS || !heavyPending())) { finish(); return; }
-        if (best && !altHi(best.tier)) {
-          if (!goodSince) goodSince = Date.now();
-          if (Date.now() - goodSince > hiWaitMs) finish();
-        }
         if (Date.now() > deadline + 200) finish();
       }, 100);
       if (!jobs.length) finish();
+      else if (!pending) onIdle();      // 一家都没问出去（额度/开关）时别就干等到超时
     });
   }
 
@@ -12554,6 +12688,12 @@ module.exports.activate = function (coda) {
       return null;
     }
     var hit = await yxTake(cands, want, deadline, quality, note);
+    // 5.4.0：替代录音护栏——映匣认出来的「艺人对不上」的同名录音也不当本尊放，
+    // 道理和网易云直连那条腿一样（低档宁可慢一点也别放伴奏）。开「开模糊」才放行。
+    if (hit && hit.lenient && !relayFuzzyOn()) {
+      coda.log.info('取流: 《' + want.title + '》只有替代录音（艺人不是本尊），已跳过');
+      return null;
+    }
     if (!hit) coda.log.info('取流: 《' + want.title + '》认出 ' + cands.length + ' 条，通道没给地址（' + (note.why || '超时') + '）');
     return hit;
   }
@@ -12627,6 +12767,12 @@ module.exports.activate = function (coda) {
     var ask = async function () {
       for (var p = 0; p < picks.length && p < 2; p++) {
         if (deadline - Date.now() < 600) break;
+        // 5.4.0：艺人不是本尊的同名录音（网易叫「替代录音」，实际多半是翻唱/伴奏/
+        // 器乐版）不再当本尊放。以前它 0.6 秒就回、抢在正版 LX 通道（1.1~1.8 秒）
+        // 前面定案，128k/320k 档听「发如雪」就是在放伴奏。宁可这条腿空着让别人接着问，
+        // 也别让人听到一首不对味的录音：只有用户自己开了「开模糊」才放行。
+        var lenP = !yxArtistHit(picks[p].artists || [], want.artists || []);
+        if (lenP && !relayFuzzyOn()) continue;
         var got = null;
         try { got = await wyUrlOf(picks[p].id, br, deadline); } catch (eU) { got = null; }
         if (got) {
@@ -12636,7 +12782,7 @@ module.exports.activate = function (coda) {
             format: 'mp3', bitrate: got.br,
             // 4.9.9：艺人对不上（标题一字不差、时长接近才会走到这），是替代录音，
             // 标 lenient 让播放条显示「替代版」，不把别人的歌当本尊静默播放。
-            lenient: !yxArtistHit(picks[p].artists || [], want.artists || []),
+            lenient: lenP,
           };
         }
       }
@@ -12735,7 +12881,7 @@ module.exports.activate = function (coda) {
     return (hiIdx == null || hiIdx < 0) ? true : !done[hiIdx];
   }
 
-  async function raceSources(pros, graceMs, quick, hiUntil, hiIdx) {
+  async function raceSources(pros, graceMs, quick, hiUntil, hiIdx, wantRank) {
     var list = [], done = [], ps = [], i;
     for (i = 0; i < pros.length; i++) {
       list.push(null); done.push(false);
@@ -12751,14 +12897,19 @@ module.exports.activate = function (coda) {
         if (list[i]) { any = true; var r0 = streamRank(list[i].stream); if (r0 > best) best = r0; }
         if (!done[i]) allDone = false;
       }
-      if (best >= 3) break;                       // 无损到手，不再等别家
+      // 5.4.2：拿到期望档就定案。以前这里只认「无损到手」（best>=3），于是 320k/128k 档
+      // 明明第 357ms 就拿到对档的地址，还非要陪跑到 grace 的 1100ms——真机上就是
+      // 「明明能快 0.7 秒，却每次都等到 1.5 秒」。无损/母带档行为不变（wantRank=3）。
+      if (best >= (wantRank || 3)) break;
       if (allDone) break;
       // 4.8.1：给别人平台的曲目当音源时，宿主那一轮只肯等到 1 秒上下——先有能播的就交，
       // 别为了等母带把整首拖到窗口外面（真机：老街 2.2 秒才定案，宿主 1.0~1.2 秒就记了失败）。
       if (any && Date.now() - t0 >= (quick ? 150 : graceMs)) {
-        // 4.9.1：要母带、手里这条还不够重、外面还有腿在跑——再等，但不超过进门后的总预算
-        // 4.9.1：只有「能给 24bit 的那条腿」还在跑时才值得等；它已经回来了却没有母带，立刻交卷
+        // 5.4.1：自家曲目不再「谁先回来就用谁」。用户要的是期望音质——能出无损的那条腿
+        //（lxP）还在跑、手里又只有 320k 时，等它把话说清楚（给不出再退档），
+        // 而不是到点就把低一档交上去。上限由 hiUntil 兜着，不会无限等。
         var hiAlive = (hiIdx == null || hiIdx < 0) ? true : !done[hiIdx];
+        if (best > 0 && best < 3 && hiAlive && hiUntil && Date.now() < hiUntil) { await relaySleep(60); continue; }
         if (quick && hiUntil && best < 3 && hiAlive && Date.now() < hiUntil) { await relaySleep(60); continue; }
         break;
       }
@@ -12766,7 +12917,18 @@ module.exports.activate = function (coda) {
       if (Date.now() - t0 >= graceMs + 3400 && !(quick && hiUntil && hiAliveNow(done, hiIdx) && Date.now() < hiUntil)) break;
       await relaySleep(60);
     }
-    try { await Promise.race([Promise.all(ps), relaySleep(quick ? 80 : 400)]); } catch (e) { }
+    // 5.4.2：手里已经是最高的那一档（无损/母带 = 3）时，别再陪其它腿多等 400ms——
+    // 再等也不可能等到比 3 更好的东西，纯属把 0.4 秒白送出去（真机实测：腿 382ms 给地址，
+    // 定案却拖到 827ms，多出来的 445ms 全耗在这句 race 上）。
+    var topRank = 0;
+    for (i = 0; i < list.length; i++) {
+      if (!list[i]) continue;
+      var tr0 = streamRank(list[i].stream);
+      if (tr0 > topRank) topRank = tr0;
+    }
+    if (topRank < (wantRank || 3)) {
+      try { await Promise.race([Promise.all(ps), relaySleep(quick ? 80 : 400)]); } catch (e) { }
+    }
     var pick = null, pickRank = -1;
     for (i = 0; i < list.length; i++) {
       if (!list[i]) continue;
@@ -13317,10 +13479,18 @@ module.exports.activate = function (coda) {
       // 4.8.1：宿主把别的平台的曲目交进来时那一轮大约只等到 1 秒；先交一份能播的，
       // 晚到的更高档留在缓存里，用户切档/重播立刻拿到。
       // 4.9.1：宿主期望母带（24bit）时，别让 320k 那条以 150ms 的速度抢先定案
-      var askMaster = false;
-      try { askMaster = qualityWant(quality) === 'flac24bit'; } catch (eAM) { askMaster = false; }
+      // 5.4.1：期望无损/母带时，等那条能出无损的腿把话说完（有上限），不再按 1100ms 抢跑
+      var qwNow = '320k';
+      try { qwNow = qualityWant(quality); } catch (eWH) { qwNow = '320k'; }
+      var wantHiNow = qwNow !== '320k' && qwNow !== '128k';
       var hiIdx = lxP ? racers.indexOf(lxP) : -1;
-      hits = await raceSources(racers, 1100, quickServe, askMaster ? tEnter + LX_MASTER_WAIT_MS : 0, hiIdx);
+      var hiUntilMs = 0;
+      // 母带：等到进门后的母带预算；无损：取流段再给 2.6 秒，够无损腿回话又不把人拖在等待里
+      if (qwNow === 'flac24bit') hiUntilMs = tEnter + LX_MASTER_WAIT_MS;
+      else if (wantHiNow) hiUntilMs = tStream + 2600;
+      // 5.4.2：把「期望档」传进去——到了这一档就立刻定案，不再空等到 grace
+      var wantRankNow = qwNow === '128k' ? 1 : (qwNow === '320k' ? 2 : 3);
+      hits = await raceSources(racers, 1100, quickServe, hiUntilMs, hiIdx, wantRankNow);
       if (quickServe && hits) {
         relayParkHi(racers, relayItemKey(item), title);
         if (streamRank(hits.stream) < 3) {
@@ -15333,6 +15503,7 @@ module.exports.activate = function (coda) {
           if (relayFuzzyTake(keyword)) return { items: [], hasMore: false };
           if (await matchTake(keyword)) return { items: [], hasMore: false };
           if (rageTake(keyword)) return { items: [], hasMore: false };
+          if (coverTake(keyword)) return { items: [], hasMore: false };
           if (libSyncTake(keyword)) return { items: [], hasMore: false };
           if (qqTake(keyword)) return { items: [], hasMore: false };
           keyword = regionTakePrefix(keyword);
@@ -18626,6 +18797,34 @@ module.exports.activate = function (coda) {
       if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e3) { } }
       try { lgWarn('探索：已按' + (on ? '狂暴' : '适度') + '重排 ' + rows.length + ' 行'); } catch (e4) { }
     }).catch(function () { });
+    return true;
+  }
+
+  var coverCmdAt = 0;
+  /** 5.3.0 搜索框「封面」：封面取图尺寸。写「封面」在三档里轮换，写「高清封面」「封面省流」
+   *  直接指定。宿主取图只会在 URL 后拼 ?param=N，mzstatic 不认，所以尺寸完全由这里决定；
+   *  播放页（1536）和列表行（96/160）用的是同一个 URL，档位调低一定会在播放页被放大糊掉。 */
+  function coverTake(keyword) {
+    var raw = cmdStrip(keyword);
+    if (!/^(封面|封面画质|封面清晰度|封面大小|高清封面|封面高清|封面标准|封面省流)$/.test(raw)) return false;
+    if (Date.now() - coverCmdAt < 2000) return true;
+    coverCmdAt = Date.now();
+    var cur = coverPx();
+    var want;
+    if (/高清/.test(raw)) want = 1200;
+    else if (/标准/.test(raw)) want = 700;
+    else if (/省流/.test(raw)) want = 400;
+    else want = cur >= 1200 ? 700 : (cur >= 700 ? 400 : 1200);
+    try { coda.storage.set(COVER_KEY, String(want)); } catch (e) { }
+    var name = coverModeName(want);
+    var tail = want >= 1200 ? '（播放页、锁屏铺满 3x 屏不糊；列表封面约 0.2~0.35MB 一张）'
+      : (want >= 700 ? '（省一半流量，播放页大图略软）' : '（列表最快，播放页会明显发虚）');
+    try { lgWarn('封面：' + name + ' ' + want + 'px' + tail); } catch (e2) { }
+    try { coda.ui.toast('封面：' + name + ' ' + want + 'px'); } catch (e3) { }
+    // 已经映射过的行还带着旧尺寸的地址，让宿主重取一次列表/页面
+    Promise.resolve().then(function () {
+      if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e4) { } }
+    });
     return true;
   }
 
