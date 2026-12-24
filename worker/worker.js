@@ -2233,6 +2233,9 @@ async function handleGroupCommand(message, env, ctx) {
 const SPAM_OFF_KEY = 'meta:spam_off';
 const SPAM_BLOCK_KEY = 'meta:spam_block';
 const SPAM_NEWBIE_MS = 30 * 60 * 1000;
+// 进群洪水提醒（同一邀请链接 15 分钟进 5 人以上就发一张撤链接的卡）：
+// 2026-12-24 用户明确说「别给我发这个了」，关掉推送；改回 true 就恢复，逻辑一行没删
+const JOIN_FLOOD_ALERT = false;
 
 // 强特征：出现就删，不问模型。只收「正常讨论里几乎不可能出现」的写法
 const SPAM_HARD = [
@@ -2592,7 +2595,7 @@ async function spamStatusText(env) {
     '昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
     '新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
     '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
-    '15 分钟内同一邀请链接进 5 人以上，会给你一张卡，点一下就能撤掉那条链接。',
+    ...(JOIN_FLOOD_ALERT ? ['15 分钟内同一邀请链接进 5 人以上，会给你一张卡，点一下就能撤掉那条链接。'] : ['进群洪水提醒：已关，不再给你发邀请链接的进群卡。']),
     '开关：「/广告关」「/广告开」。',
   ].join('\n');
 }
@@ -4752,7 +4755,7 @@ async function handleChatMember(change, env) {
     const floodKey = `spam-join:${chat.id}:${linkHash}`;
     const joins = (Number(await recall(floodKey)) || 0) + 1;
     await rememberValue(floodKey, joins, 900);
-    if (joins >= 5 && env.ADMIN_CHAT_ID && !(await cached(`spam-flood-card:${chat.id}`))) {
+    if (JOIN_FLOOD_ALERT && joins >= 5 && env.ADMIN_CHAT_ID && !(await cached(`spam-flood-card:${chat.id}`))) {
       await remember(`spam-flood-card:${chat.id}`, 1800);
       try {
         await env.STATS.put(`spam-link:${linkHash}`, JSON.stringify({ link: inviteLink, chat: chat.id }), { expirationTtl: 86400 });
