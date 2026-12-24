@@ -112,6 +112,17 @@
       "tag": "正式版"
     },
     {
+      "id": "podcast",
+      "name": "网易云播客",
+      "version": "1.0.0",
+      "description": "网易云播客：搜索、推荐、热门与分类节目，直接收听。扫码、网页或手机号登录后可读自己的订阅。",
+      "author": "HAo Studio",
+      "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/podcast.codaplugin",
+      "sha256": "74614d686dbd50cd128cdb41ef49a8dc015e395ff5cd49f62bfd83731728b6fc",
+      "channel": "stable",
+      "tag": "正式版"
+    },
+    {
       "id": "qishui",
       "name": "汽水音乐",
       "version": "1.1.1",
