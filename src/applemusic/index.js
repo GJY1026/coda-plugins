@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.5.2';
+var PLUGIN_VERSION = '5.5.3';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3566,7 +3566,30 @@ module.exports.activate = function (coda) {
       })));
     }
     var name = item.attributes && item.attributes.artistName;
-    return nameFallbackArtists(artFillNames(name ? [{ id: '', name: name }] : []));
+    var outName = nameFallbackArtists(artFillNames(name ? [{ id: '', name: name }] : []));
+    // 5.5.3 遥测：合名串本该被拆成多个歌手，万一还是只剩一个，日志里留一条痕迹，
+    // 下一轮真机日志就能直接指到「哪一行没拆、名字长什么样」，不用再靠猜。
+    try {
+      if (name && outName.length < 2) {
+        var spMiss = splitArtistNames(name);
+        if (spMiss.length > 1) joinMissNote(name, outName);
+      }
+    } catch (eJM) { }
+    return outName;
+  }
+
+  /** 5.5.3：合名没拆开的痕迹（同名 10 分钟内只记一条，最多记 12 条，避免刷屏） */
+  var __joinMissAt = Object.create(null);
+  var __joinMissN = 0;
+  function joinMissNote(name, outName) {
+    var nm = String(name || '');
+    var now = Date.now();
+    if (__joinMissAt[nm] && now - __joinMissAt[nm] < 600000) return;
+    if (__joinMissN >= 12 && !__joinMissAt[nm]) return;
+    __joinMissAt[nm] = now;
+    __joinMissN++;
+    lgWarn('AM 合名未拆：' + nm + ' → ' + outName.length + ' 个 [' +
+      outName.map(function (x) { return (x && x.name) + '#' + (x && x.id); }).join(' | ') + ']');
   }
 
   /** 5.2.1：艺人名→目录 id 的缓存（30 天落盘）在 relArtists 这里就用上。
@@ -17534,8 +17557,33 @@ module.exports.activate = function (coda) {
           if (id && !catalogArtistId(id)) {
             // 5.5.1：名字兜底 id（am-an:名字）→ 把名字捞出来，走下面「按名字认 id」
             var sArtName = synthArtistName(id);
+            var sFirst5 = '';
             if (sArtName && !arName) arName = sArtName;
-            id = '';
+            // 5.5.3：合名兜底 id（am-an:林俊杰 & A-Lin、am-an:薛之谦 & 张靓颖）取**第一个歌手**
+            // 认真 id 打开。旧版队列里那一行是装包前冻结的快照（宿主不改写队列里的 Track），
+            // 名字永远是整串；以前拿整串去搜歌会拼出一页「谁都不是」的混合结果，
+            // 现在至少落到第一位歌手本人页。
+            if (sArtName) {
+              var sParts5 = splitArtistNames(sArtName);
+              if (sParts5.length > 1) {
+                var first5 = '';
+                try { first5 = await resolveArtistIdByName(sParts5[0]); } catch (eF5) { first5 = ''; }
+                if (!first5) {
+                  try {
+                    var h5 = await findCatalogArtistByName(sParts5[0]);
+                    if (h5 && h5.id) first5 = String(h5.id);
+                  } catch (eH5) { /* 认不出就走原兜底 */ }
+                }
+                if (first5) {
+                  sFirst5 = first5;
+                  arName = sParts5[0];
+                  try {
+                    lgWarn('AM 艺人页：合名「' + sArtName + '」→ 按第一位歌手「' + sParts5[0] + '」打开');
+                  } catch (eLg5) { }
+                }
+              }
+            }
+            id = sFirst5;
           }
           // 1.6.1：宿主偶尔只传来名字（列表里 id 没补上），以前直接「缺少艺人 id」判失败，
           // 表现就是点歌手名没反应。这里先按名字把 id 找回来。
