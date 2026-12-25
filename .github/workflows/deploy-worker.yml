@@ -72,7 +72,7 @@ jobs:
           node --check worker/worker.js
           grep -q "p:audio" worker/worker.js
           grep -q "AUDIO_SOURCES" worker/worker.js
-          grep -q "spamKickLimit" worker/worker.js
+          grep -q "MODIFIED_TAGS" worker/worker.js
           echo "OK，$(wc -c < worker/worker.js) 字节"
 
       # 无损部署：脚本先读回线上 bindings，secrets 只在有值时才写
