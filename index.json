@@ -92,11 +92,11 @@
     {
       "id": "myserver",
       "name": "我的服务器",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "description": "连接自己的 Navidrome 和 Jellyfin 服务器听音乐，两个音源可同时登录。支持搜索、专辑、歌手、歌单、收藏与随机播放。",
       "author": "HAo Studio",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/myserver.codaplugin",
-      "sha256": "edbc01f188c9f2ff077c8ec57b9088219d4b22a10c0b0ae5f45505dd79962954",
+      "sha256": "dc0aeb21748b61d9fc986331ca680c71f746eecd61d109345fda1fe6800643e1",
       "channel": "stable",
       "tag": "正式版"
     },
