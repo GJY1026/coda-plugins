@@ -19,6 +19,8 @@ https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json
 https://coda-plugins-bot.2849846457.workers.dev/index.json
 ```
 
+镜像源里的清单和插件包都由这台机器人反代（边缘缓存 5 分钟），手机上不会直连 `raw.githubusercontent.com`。GitHub 那边下载偶发 `HTTP 429`（raw 对同一出口 IP 有频率限制，移动网络常见）时，换用这个镜像源装就没有这个问题；机器人侧也会自动在两上游之间切换（raw 取不到就换 jsDelivr 的同一份文件）。
+
 ## 当前收录（14 个）
 
 | 插件 | id | 版本 | 来源 | 说明 |

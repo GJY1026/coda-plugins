@@ -20,6 +20,9 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 // 自建镜像：Worker 反代 GitHub raw，边缘缓存 5 分钟。jsDelivr 对 @main 有最长 12 小时缓存，
 // 会出现「清单写 1.2.3、包已经是 1.2.4」这种错配，装的时候 sha 校验直接失败。
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
+/** 插件包第二上游：raw 被按 IP 限流（429）时改走 jsDelivr 的同一份文件 */
+const PLUGIN_CDN = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/plugins';
+const PLUGIN_FILE_RE = /^\/plugins\/([A-Za-z0-9._-]{1,120}\.codaplugin)$/;
 const BOT_USERNAME = 'codaxiaozhulibot';
 
 // 音源卡：一条音源一个按钮，按钮标题就是文件名，卡片末尾自己接新的（不再编号）。
@@ -869,20 +872,93 @@ async function pollUpdates(env) {
   if (handled) console.log('拉取', handled, '条');
 }
 
-/** 自建插件源镜像：反代 GitHub raw，边缘缓存 5 分钟，替代会滞后半天的 jsDelivr */
-async function indexMirrorResponse(env) {
+/** 自建插件源镜像：清单和包都反代，边缘缓存 5 分钟，手机不用直连 raw（绕开 429） */
+async function indexMirrorResponse(request, env) {
   const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' };
+  const origin = new URL(request.url).origin;
   try {
     const upstream = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
     const body = await upstream.text();
     if (!upstream.ok) {
       return new Response(body, { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
     }
-    return new Response(body, { status: 200, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
+    // 包地址改写成本站：谁用这个镜像源，装插件也走这里，raw 那边就不会被同一个 IP 反复锤到 429
+    let out = body;
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && Array.isArray(parsed.plugins)) {
+        parsed.plugins = parsed.plugins.map((item) => {
+          const address = String((item && item.url) || '');
+          // 只改写本仓库自己的包，别人仓库的包原样保留
+          if (!address.startsWith(`${REPO_RAW}/plugins/`)) return item;
+          const file = address.split('/').pop() || '';
+          return PLUGIN_FILE_RE.test(`/plugins/${file}`) ? { ...item, url: `${origin}/plugins/${file}` } : item;
+        });
+        out = JSON.stringify(parsed);
+      }
+    } catch { /* 清单不是合法 JSON 就原样给出 */ }
+    return new Response(out, { status: 200, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
   } catch (error) {
     return new Response(JSON.stringify({ ok: false, error: '镜像暂时取不到，先用 GitHub 那条' }),
       { status: 502, headers: { ...cors, 'Content-Type': 'application/json; charset=utf-8' } });
   }
+}
+
+/** 清单里这个包该是多少字节的指纹：用来挡住 CDN 上的旧版本（Coda 会做 sha256 校验） */
+async function pluginExpectedSha(fileName) {
+  try {
+    const res = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const hit = (data.plugins || []).find((item) => String((item && item.url) || '').split('/').pop() === fileName);
+    return (hit && hit.sha256 ? String(hit.sha256).toLowerCase() : null);
+  } catch {
+    return null;
+  }
+}
+
+async function sha256Hex(buffer) {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 插件包反代：raw 优先，被限流就换 jsDelivr（只认和清单指纹一致的那份），边缘缓存 5 分钟 */
+async function pluginMirrorResponse(env, fileName) {
+  const headers = {
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'public, max-age=300',
+    'Content-Type': 'application/zip',
+  };
+  const sources = [`${REPO_RAW}/plugins/${fileName}`, `${PLUGIN_CDN}/${fileName}`];
+  const tried = [];
+  for (let index = 0; index < sources.length; index += 1) {
+    const source = sources[index];
+    const host = new URL(source).host;
+    try {
+      const upstream = await fetch(source, { cf: { cacheTtl: 300, cacheEverything: true } });
+      if (!upstream.ok) {
+        tried.push(`${upstream.status}@${host}`);
+        continue;
+      }
+      const body = await upstream.arrayBuffer();
+      if (index > 0) {
+        // 备用源可能是 CDN 上的旧版本，指纹不对就别给手机，免得 Coda 报校验失败
+        const expected = await pluginExpectedSha(fileName);
+        if (expected && (await sha256Hex(body)) !== expected) {
+          tried.push(`STALE@${host}`);
+          continue;
+        }
+      }
+      return new Response(body, {
+        status: 200,
+        headers: { ...headers, 'Content-Length': String(body.byteLength), 'X-Plugin-Upstream': host },
+      });
+    } catch (error) {
+      tried.push(`ERR@${host}`);
+    }
+  }
+  return new Response(JSON.stringify({ ok: false, error: '这个包暂时取不到，稍后再试，或改用 GitHub 直链那个源', tried }),
+    { status: 502, headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' } });
 }
 
 export default {
@@ -919,8 +995,12 @@ export default {
 
     if (request.method !== 'POST') {
       // 自建插件源镜像：反代 GitHub raw，边缘缓存 5 分钟，替代会滞后半天的 jsDelivr
+      const pluginFile = url.pathname.match(PLUGIN_FILE_RE);
+      if (pluginFile) {
+        return pluginMirrorResponse(env, pluginFile[1]);
+      }
       if (url.pathname === '/index.json' || url.pathname === '/plugins/index.json') {
-        return indexMirrorResponse(env);
+        return indexMirrorResponse(request, env);
       }
       if (url.pathname === HEALTH_PATH) {
         const runsKey = request.headers.get('x-selftest-key') || '';
