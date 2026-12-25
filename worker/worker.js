@@ -278,6 +278,45 @@ const MODIFIED_LINK_KEY = 'meta:modified_link';        // { "<uid>_<msgId>": {ur
 const MODIFIED_TG_LINK_RE = /https?:\/\/t\.me\/(?:c\/\d+|[A-Za-z0-9_]{4,})\/(?:\d+\/)?\d+/i;
 const MODIFIED_GH_RELEASE_RE = /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases(?:\/(?:tag|latest|download)[^\s)]*)?/i;
 
+// 作者贴自己仓库里任意一条链接（安全公告页、commit、tag、仓库首页）也算在发版：
+// 这些页面本身不是下载入口，所以目标折算成该仓库的 Releases 页
+// 正文里可能只写了 github.com/... 不带 https://（Telegram 自己会给它加链接），所以协议可选
+const MODIFIED_GH_REPO_RE = /(?<![\w./-])(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(\/[^\s)）]*)?/i;
+// github.com 自己的功能页，不是某个仓库
+const GH_RESERVED_OWNER = /^(topics|search|marketplace|sponsors|orgs|users|settings|features|pricing|login)$/i;
+
+/** 正文里第一条指向某个仓库的 GitHub 链接（含路径），认不出返回 null */
+function modifiedGhRepoLink(text) {
+  const m = String(text || '').match(MODIFIED_GH_REPO_RE);
+  if (!m) return null;
+  const owner = m[1];
+  const repo = m[2].replace(/\.git$/i, '');
+  if (GH_RESERVED_OWNER.test(owner) || !repo) return null;
+  return { url: `https://github.com/${owner}/${repo}`, owner, repo, path: (m[3] || '').toLowerCase() };
+}
+
+/** 这个仓库是不是这位作者自己登记的：不是就不算他的发版 */
+function slotOwnsRepo(slot, repoLink) {
+  const repos = (slot && slot.repos) || [];
+  const want = `${repoLink.owner}/${repoLink.repo}`.toLowerCase();
+  return repos.some((r) => String(r).toLowerCase() === want);
+}
+
+/** 仓库的 Releases 页：告警页 / commit / 仓库首页都折算到这里，永远是最新的下载口 */
+function repoReleasesUrl(repoLink) {
+  return `https://github.com/${repoLink.owner}/${repoLink.repo}/releases`;
+}
+
+/** 仓库名或正文里带 android / windows 就能定平台，定不出来就交给作者自己看 */
+function platFromRepoHint(slot, repoLink, text) {
+  const plats = (slot && slot.plats) || [];
+  if (!plats.length) return null;
+  const hay = `${repoLink.owner}/${repoLink.repo} ${text}`.toLowerCase();
+  if (plats.includes('android') && /android|安卓|apk/.test(hay)) return 'android';
+  if (plats.includes('windows') && /windows|win64|win32|exe|msi/.test(hay)) return 'windows';
+  return null;
+}
+
 /** 正文里那条能当「新版」的链接：必须同时有更新字样或版本号，闲聊里随手贴的链接不认 */
 function modifiedLinkTarget(text) {
   const said = String(text || '');
@@ -353,6 +392,9 @@ const MODIFIED_SLOTS = [
     // 他暂时没做 iOS 版：作者面板里先不摆 iOS 那个按钮。
     // 哪天他真发了 ipa、确认换上之后，KV 里就有了 iOS 记录，按钮会自动回来
     hideIos: true,
+    // 他自己的仓库：他在群里贴这个仓库的任何一条链接（公告页、commit、tag、仓库首页）
+    // 都算在发版，目标折算成这个仓库的 Releases 页，仍然要他本人点确认才换
+    repos: ['FeoEarth/CodaAndroid'],
     // 默认值可以写消息 id，也可以写完整链接（论坛群的 topic 链接要原样保留 /1/ 那段）
     platDefaults: {
       windows: 26776,
@@ -2676,7 +2718,9 @@ async function modifiedPlatPanel(env, slotKey, plat) {
       '',
       `这是群友自己弄的 ${platMeta.label}，不是官方发行，稳定性没人担保，装出问题找作者。`,
       '',
-      '点下面按钮，直接跳到群里那条带安装包的消息，说明也写在里面。',
+      /^https?:\/\/t\.me\//i.test(target.url)
+        ? '点下面按钮，直接跳到群里那条带安装包的消息，说明也写在里面。'
+        : '点下面按钮直接去作者的下载页，那里永远是最新那一版。',
       '',
       '（这条只有你自己看得见）',
     ].join('\n')
@@ -3009,6 +3053,48 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 认不出作者、只有仓库对得上：管理员点一下才换
+  if (data.startsWith('m:linkadmin:')) {
+    const [, , slotKey, pendKey] = data.split(':');
+    const who = cq.from || {};
+    if (!env.ADMIN_CHAT_ID || String(who.id) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    const slot = await slotByKey(env, slotKey);
+    const pending = await readModifiedPending(env);
+    const item = pendKey ? pending[pendKey] : null;
+    if (!slot || !item) {
+      await answerCallback(env, cq.id, '这条确认过期了，让他再发一次');
+      return;
+    }
+    const msgId = Number(pendKey.split('_')[1]) || 0;
+    const plat = item.plat && (MODIFIED_PLATS[item.plat] && (slot.plats || []).includes(item.plat)) ? item.plat : null;
+    const record = plat
+      ? await applyModifiedPlat(env, slot.key, plat, msgId, who, '', false, { url: item.url })
+      : await applyModified(env, slot.key, msgId, who, '', false, { url: item.url });
+    delete pending[pendKey];
+    try {
+      await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
+    } catch { /* 清不掉就等它自己过期 */ }
+    const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
+    const target = plat ? `${slot.who} ${platLabel}` : slot.who;
+    const cardChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
+    const cardId = cq.message && cq.message.message_id;
+    const doneText = [
+      '✅ 已经换上了',
+      '',
+      `「${target}」现在指向：`,
+      record.url,
+      '',
+      '发帖人没认出来是作者本人，所以没把他记进作者白名单；以后真身发版还会正常问你。',
+    ].join('\n');
+    const edited = cardId ? await editCard(env, cardChat, cardId, doneText, null) : false;
+    if (!edited && env.ADMIN_CHAT_ID) await sendMessage(env, String(env.ADMIN_CHAT_ID), doneText, false, null, null);
+    await answerCallback(env, cq.id, '换上了');
+    return;
+  }
+
   // 二改版指向：作者本人确认，或者你（管理员）替他确认，才换
   // 作者只发了链接，点了「✅ 换到」：把暂存的那条链接写进按钮
   if (data.startsWith('m:link:')) {
@@ -3021,13 +3107,20 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这条确认过期了，让他再发一次链接');
       return;
     }
+    // 按平台登记的作者（安卓 / Windows 各一条），链接只换对应那个平台
+    const itemPlat = item.plat && (MODIFIED_PLATS[item.plat] && (slot.plats || []).includes(item.plat))
+      ? item.plat
+      : null;
+    const itemTarget = itemPlat ? `${slot.who} ${(MODIFIED_PLATS[itemPlat] || {}).label || itemPlat}` : slot.label;
     const owner = String(pendKey.split('_')[0] || '');
     if (!who.id || String(who.id) !== owner) {
       await answerCallback(env, cq.id, '这条只有他自己能点');
       return;
     }
     const msgId = Number(pendKey.split('_')[1]) || 0;
-    const before = (await readModifiedMap(env))[slotKey] || null;
+    const before = itemPlat
+      ? ((await readModifiedPlatMap(env))[`${slotKey}:${itemPlat}`] || null)
+      : ((await readModifiedMap(env))[slotKey] || null);
     if (before && before.url === item.url) {
       await answerCallback(env, cq.id, '已经是这条了');
       const seenChat = (cq.message && cq.message.chat && cq.message.chat.id) || chat.id;
@@ -3036,7 +3129,7 @@ async function handleCallback(cq, env) {
         await editCard(env, seenChat, seenId, [
           '✅ 这条早就换上了',
           '',
-          `「${slot.label}」现在指的就是这条：`,
+          `「${itemTarget}」现在指的就是这条：`,
           before.url || item.url,
           '',
           '这次没做任何改动，也不会再发通知。',
@@ -3045,7 +3138,9 @@ async function handleCallback(cq, env) {
       return;
     }
     await answerCallback(env, cq.id, '换上了');
-    const record = await applyModified(env, slot.key, msgId, who, '', true, { url: item.url });
+    const record = itemPlat
+      ? await applyModifiedPlat(env, slot.key, itemPlat, msgId, who, '', true, { url: item.url })
+      : await applyModified(env, slot.key, msgId, who, '', true, { url: item.url });
     delete pending[pendKey];
     try {
       await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
@@ -3055,7 +3150,7 @@ async function handleCallback(cq, env) {
     const doneText = [
       '✅ 已经换上了',
       '',
-      `群友再点「🧩 群友二改版」，「${slot.who}」那个按钮就指向这条：`,
+      `群友再点「🧩 群友二改版」，「${itemTarget}」那个按钮就指向这条：`,
       record.url,
       '',
       '以后你再发新版（安装包或者链接都行），我都会先问你一句。',
@@ -3066,8 +3161,8 @@ async function handleCallback(cq, env) {
       await sendMessage(env, String(env.ADMIN_CHAT_ID), [
         '🧩 二改版链接已更新',
         '',
-        `${record.fromName || '作者'} 自己确认了「${slot.who}」的新版（他发的是链接）：${record.url}`,
-        '群友面板那个按钮已经指过去，置顶卡不用重发。',
+        `${record.fromName || '作者'} 自己确认了「${itemTarget}」的新版：${record.url}`,
+        itemPlat ? '只换了这个平台，别的平台没动。' : '群友面板那个按钮已经指过去，置顶卡不用重发。',
       ].join('\n'), false, null, null);
     }
     return;
@@ -3874,6 +3969,53 @@ const MODIFIED_NOTE_RE = /更新|日志|修复|修好|新增|优化|发版|新�
 const MODIFIED_VER_RE = /\bv?\d+\.\d+(?:\.\d+)?\b/i;
 const MODIFIED_LINK_RE = /https?:\/\/[^\s]+/i;
 
+/** 这位作者发文字说明时该等什么包：单平台说一种，多平台列全 */
+function MODIFIED_PLATS_ASK_HINT(slot) {
+  const plats = (slot && slot.plats) || [];
+  const parts = [];
+  if (!plats.length) parts.push('.ipa / .tipa');
+  if (plats.includes('android')) parts.push('安卓包（.apk）');
+  if (plats.includes('windows')) parts.push('Windows 包（.exe / zip）');
+  return parts.join(' / ');
+}
+
+/** 仓库是登记过的作者、但发帖人认不出来：不动按钮，先让管理员点一下 */
+async function askAdminRepoUpdate(env, message, slot, repoLink, said) {
+  if (!env.ADMIN_CHAT_ID) return false;
+  const from = message.from || {};
+  const plat = platFromRepoHint(slot, repoLink, said);
+  const target = repoReleasesUrl(repoLink);
+  const pendKey = `${from.id || 0}_${message.message_id}`;
+  const pending = await readModifiedPending(env);
+  pending[pendKey] = { url: target, at: Date.now(), ...(plat ? { plat } : {}) };
+  try {
+    await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
+  } catch {
+    return false;
+  }
+  const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
+  const who = personName(from) || `群友${from.id || 0}`;
+  const text = [
+    '🧩 有人发了已登记作者的仓库更新',
+    '',
+    `${who}（${from.id || 0}）在群里贴了 ${repoLink.owner}/${repoLink.repo} 的新版本说明：`,
+    groupMessageUrl(message.message_id),
+    '',
+    `这个仓库登记在「${slot.who}」名下，但发帖人认不出是他本人（昵称或 uid 对不上）。`,
+    `要换的话，我把「${slot.who}${platLabel ? ' ' + platLabel : ''}」指到这个仓库的 Releases 页：`,
+    target,
+    '',
+    '不是他本人发的就先别动。',
+  ].join('\n');
+  const kb = {
+    inline_keyboard: [[
+      { text: `✅ 换到「${slot.who}${platLabel ? ' ' + platLabel : ''}」`, callback_data: `m:linkadmin:${slot.key}:${pendKey}` },
+      { text: '🚫 先不动', callback_data: 'm:skip' },
+    ]],
+  };
+  return Boolean(await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, kb));
+}
+
 /** 白名单作者只发了文字（更新日志 / 版本说明）：记一条，回他一句，按钮一条都不动 */
 async function noteModifiedText(env, chat, message) {
   if (!message.message_id) return false;
@@ -3915,7 +4057,7 @@ async function noteModifiedText(env, chat, message) {
     url,
     '',
     `按钮「${slot.label}」现在指的还是有安装包的那条，没动。`,
-    '等你把 .ipa / .tipa 发出来，我再问你一句要不要换上去。',
+    `等你把安装包发出来（${MODIFIED_PLATS_ASK_HINT(slot)}），我再问你一句要不要换上去。`,
     '',
     '（这条只有你能看到）',
   ].join('\n');
@@ -4017,7 +4159,10 @@ async function maybeAskModifiedUpdate(env, chat, message) {
   const saidText = message.text || message.caption || '';
   // 没带文件：也认「贴个链接说更新了」这条路（他常把包丢在别的频道，本群只留链接）
   const linkUrl = packPlat ? null : modifiedLinkTarget(saidText);
-  if (!packPlat && !linkUrl) return await noteModifiedText(env, chat, message);
+  // 还有一种：贴的是自己仓库里的公告页 / commit / tag（不是 Releases 页），
+  // 认得出作者、且这个仓库是他登记的，就折算成那个仓库的 Releases 页再问他
+  const repoLink = (!packPlat && !linkUrl) ? modifiedGhRepoLink(saidText) : null;
+  if (!packPlat && !linkUrl && !repoLink) return await noteModifiedText(env, chat, message);
 
   const from = message.from || {};
   if (!from.id || from.is_bot || !message.message_id) return false;
@@ -4043,6 +4188,27 @@ async function maybeAskModifiedUpdate(env, chat, message) {
   const slotFromText = guessModifiedSlot(hay);
   const isGeneric = MODIFIED_GENERIC_RE.test(hay);
 
+  // 贴的是自己仓库的页面：折算成那个仓库的 Releases 页，平台按仓库名/正文认
+  // 仓库不是他登记的就当普通文字说明，不碰按钮（免得别人贴个仓库链接就把按钮换走）
+  let updateUrl = linkUrl;
+  let updatePlat = null;
+  let repoBoard = '';
+  if (repoLink) {
+    let mineSlot = mine && mine.slot ? await slotByKey(env, mine.slot) : null;
+    // 认不出是谁发的（昵称改了、uid 还没绑），但仓库登记在某位作者名下：
+    // 不猜人、也不动按钮，交给你一键确认
+    if (!mineSlot || !slotOwnsRepo(mineSlot, repoLink)) {
+      // 认得出的作者贴了别人仓库的链接：当他只是在说事情，不动按钮、也不打扰你
+      if (mine) return await noteModifiedText(env, chat, message);
+      const owner = (await readModifiedSlots(env)).find((sl) => slotOwnsRepo(sl, repoLink)) || null;
+      if (!owner) return await noteModifiedText(env, chat, message);
+      return await askAdminRepoUpdate(env, message, owner, repoLink, said);
+    }
+    updateUrl = repoReleasesUrl(repoLink);
+    updatePlat = platFromRepoHint(mineSlot, repoLink, said);
+    repoBoard = `${repoLink.owner}/${repoLink.repo}`;
+  }
+
   // 白名单作者本人发新版：只问他本人
   // 别人转发已认下作者的版本：不是他能决定的，静默放过，谁都别打扰
   // 不带作者名、只说「二改 / 魔改 / 重制版」的新包：给你发待审核
@@ -4051,10 +4217,10 @@ async function maybeAskModifiedUpdate(env, chat, message) {
     if (!isGeneric) return false;
   }
 
-  const url = linkUrl || groupMessageUrl(message.message_id);
+  const url = updateUrl || groupMessageUrl(message.message_id);
   const slotKey = (mine && mine.slot) || null;
   // 这位作者有没有这个平台：7obu 只发 iOS，别人转来的 apk 不归他
-  const plat = packPlat === 'ios' ? null : packPlat;
+  const plat = packPlat === 'ios' ? null : (packPlat || updatePlat);
   const slotForPlat = slotKey ? await slotByKey(env, slotKey) : null;
   if (plat && !(slotForPlat && (slotForPlat.plats || []).includes(plat))) return false;
 
@@ -4062,7 +4228,8 @@ async function maybeAskModifiedUpdate(env, chat, message) {
     if (plat) {
       const pmap = await readModifiedPlatMap(env);
       const rec = pmap[`${slotKey}:${plat}`];
-      if (rec && Number(rec.msgId) === Number(message.message_id)) return false;   // 已经指的就是这条
+      // 同一条消息、或者同一个地址，都算已经在指了，不再问
+      if (rec && (Number(rec.msgId) === Number(message.message_id) || rec.url === url)) return false;
     } else {
       const map = await readModifiedMap(env);
       if (map[slotKey] && map[slotKey].url === url) return false;   // 已经指的就是这条
@@ -4070,41 +4237,47 @@ async function maybeAskModifiedUpdate(env, chat, message) {
   }
 
   // 同一个人半小时内只问一次：连发两条包时别连环弹；不同平台分开算，iOS + Windows 一起发也各问一次
-  const coolKey = `modified-ask:${from.id}:${linkUrl ? 'link' : (plat || 'ios')}`;
+  const coolKey = `modified-ask:${from.id}:${updateUrl ? `link:${plat || '-'}` : (plat || 'ios')}`;
   if (await cached(coolKey)) return true;
   // 他刚发过安装包（已经问过一轮），紧接着一条链接是在补充说明，别再单开一张卡
-  if (linkUrl && await cached(`modified-ask:${from.id}:packsent`)) return true;
+  if (updateUrl && await cached(`modified-ask:${from.id}:packsent`)) return true;
   await remember(coolKey, 30 * 60);
-  if (!linkUrl) await remember(`modified-ask:${from.id}:packsent`, 30 * 60);
+  if (!updateUrl) await remember(`modified-ask:${from.id}:packsent`, 30 * 60);
 
   // 只发了链接、没发文件：问的也是他自己，确认后才写进按钮
-  if (slotKey && linkUrl) {
+  if (slotKey && updateUrl) {
     const slot = await slotByKey(env, slotKey);
     if (!slot) return false;
     const pendKey = `${from.id}_${message.message_id}`;
     const pending = await readModifiedPending(env);
-    pending[pendKey] = { url: linkUrl, at: Date.now() };
+    pending[pendKey] = { url: updateUrl, at: Date.now(), ...(plat ? { plat } : {}) };
     try {
       await env.STATS.put(MODIFIED_LINK_KEY, JSON.stringify(pending));
     } catch {
       return false;   // 存不下就别问，问了点了也对不上
     }
+    const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
+    const targetLabel = plat ? `${slot.who} ${platLabel}` : slot.label;
     const text = [
       '🧩 检测到二改版更新',
       '',
       fileName
         ? `你这条带了文件（${fileName}），但我认不出是哪个平台，只看得出链接。看着像新版（${slot.who}）：`
-        : `你刚发的这条不是安装包，是${/github\.com/i.test(linkUrl) ? '一个 GitHub Release 链接' : '个链接'}，看着像新版（${slot.who}）：`,
-      linkUrl,
+        : repoBoard
+          ? `你发的这条讲的是 ${repoBoard} 的新版本。我把它折算成这个仓库的 Releases 页（永远指向最新那一版）：`
+          : `你刚发的这条不是安装包，是${/github\.com/i.test(updateUrl) ? '一个 GitHub Release 链接' : '个链接'}，看着像新版（${slot.who}）：`,
+      updateUrl,
       '',
-      `要不要把它换到群友面板「${slot.label}」这个按钮上？`,
-      '换了以后群友点一下就直接到这条。',
+      `要不要把它换到群友面板「${targetLabel}」这个按钮上？`,
+      repoBoard
+        ? '换了以后群友点一下就到 Releases 页，那里永远是最新那一版。'
+        : '换了以后群友点一下就直接到这条。',
       '',
       '（这条只有你能看到）',
     ].join('\n');
     const kb = {
       inline_keyboard: [[
-        { text: `✅ 换到「${slot.who}」`, callback_data: `m:link:${slot.key}:${pendKey}` },
+        { text: `✅ 换到「${targetLabel}」`, callback_data: `m:link:${slot.key}:${pendKey}` },
         { text: '🚫 先不换', callback_data: 'm:skip' },
       ]],
     };
@@ -4210,7 +4383,7 @@ async function modifiedPlatTarget(env, slot, plat, platMap) {
 }
 
 /** 换某作者某平台的按钮指向：只动这一个平台，iOS 那条和别的作者都不受影响 */
-async function applyModifiedPlat(env, slotKey, plat, msgId, from, file, bindAuthor = true) {
+async function applyModifiedPlat(env, slotKey, plat, msgId, from, file, bindAuthor = true, extra = null) {
   const map = await readModifiedPlatMap(env);
   const record = {
     url: groupMessageUrl(msgId),
@@ -4220,6 +4393,7 @@ async function applyModifiedPlat(env, slotKey, plat, msgId, from, file, bindAuth
     fromName: personName(from),
     file: file || '',
     plat,
+    ...(extra || {}),
   };
   map[`${slotKey}:${plat}`] = record;
   await env.STATS.put(MODIFIED_PLAT_KEY, JSON.stringify(map));
