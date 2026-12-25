@@ -379,7 +379,7 @@ const MODIFIED_SLOTS = [
 const MODIFIED_TAGS = {
   '7obu': '增强Pro版',
   robinson: '安卓 / Windows 移植版',
-  'dyn-8839627849': '插件注入版', // Jiu Meizi
+  'dyn-8839627849': '自用插件带小组件版', // Jiu Meizi（作者本人要求把「插件注入版」改叫这个名字）
   'dyn-581826304': 'UI优化版',    // zhay
   'dyn-2140932684': '安卓车机版', // 耗子尾汁
   'dyn-5223276656': '映匣UI版',   // 五月天
