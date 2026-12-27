@@ -1,1 +1,1 @@
-release 5.6.0
+release 5.6.0 src sync
