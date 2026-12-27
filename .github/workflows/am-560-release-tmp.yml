@@ -1,0 +1,71 @@
+name: am-560-release-tmp
+
+on:
+  push:
+    paths:
+      - "release.trigger"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 下载 5.6.0 成品包并校对哈希
+        run: |
+          curl -sSL -o /tmp/am.codaplugin "https://aka.doubaocdn.com/s/CVPUoNnrJ0"
+          got=$(sha256sum /tmp/am.codaplugin | awk '{print $1}')
+          want=5c9c3be136283feef83e2edead0e99bd505fed32aa6c27df779a5db084a21f67
+          echo "downloaded sha256=$got"
+          test "$got" = "$want" || { echo "哈希不符，中止"; exit 1; }
+
+      - name: 从成品包还原源码
+        run: |
+          python3 - <<'PY'
+          import zipfile, pathlib
+          z = zipfile.ZipFile('/tmp/am.codaplugin')
+          for n in ('index.js', 'plugin.json', 'README.md'):
+              pathlib.Path('src/applemusic', n).write_bytes(z.read(n))
+              print(n, len(z.read(n)))
+          PY
+          sed -i 's/^const WANT_BUNDLE = 7;$/const WANT_BUNDLE = 8;/' tools/am_check.js
+          grep -n "WANT_BUNDLE = " tools/am_check.js | head -2
+          node --check src/applemusic/index.js
+          node tools/am_check.js
+
+      - name: 重新打包并校对结果一致
+        run: |
+          python3 tools/am_pack.py
+          got=$(sha256sum plugins/applemusic.codaplugin | awk '{print $1}')
+          echo "rebuilt sha256=$got"
+          test "$got" = "5c9c3be136283feef83e2edead0e99bd505fed32aa6c27df779a5db084a21f67" || { echo "重新打包结果与 5.6.0 不一致，中止"; exit 1; }
+          python3 -c "import json;d=json.load(open('index.json'));print(len(d['plugins']));print([p for p in d['plugins'] if p['name']=='applemusic'])"
+
+      - name: 提交并推送
+        run: |
+          git config user.name "coda-plugins bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A src/applemusic plugins/applemusic.codaplugin index.json updates/applemusic.json tools/am_check.js
+          if git diff --cached --quiet; then
+            echo "无改动"
+          else
+            git commit -m "Apple Music 5.6.0：内置源新增栖弦、内置源响应头透传、跟随区服日志写明具体区服"
+            git push
+          fi
+
+      - name: 自清理临时流水线与触发文件
+        run: |
+          git pull --rebase --autostash
+          git rm -f release.trigger .github/workflows/am-560-release-tmp.yml
+          git commit -m "清理 5.6.0 发布用临时流水线"
+          git push
