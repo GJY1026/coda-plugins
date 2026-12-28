@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.6.0';
+var PLUGIN_VERSION = '5.6.3';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2269,7 +2269,8 @@ module.exports.activate = function (coda) {
    *  货架补行、索引重建）只在前台空档里挤进去；总在途数还是 3，Apple 侧看到的速率不变。 */
   var paceBackActive = 0, paceBackQueue = [];
   function paceCold() { return !!(throttleUntil && Date.now() < throttleUntil); }
-  function paceGapMs() { return paceCold() ? PACE_GAP_COLD : PACE_GAP; }
+  function paceWarmup() { return Date.now() - bootAt < 10000; }
+  function paceGapMs() { return paceCold() ? PACE_GAP_COLD : (paceWarmup() ? 300 : PACE_GAP); }
   function pacePump() {
     if (!paceQueue.length && !paceBackQueue.length) return;
     var now = Date.now();
@@ -2478,6 +2479,12 @@ module.exports.activate = function (coda) {
   // -------------------------------------------------------------------------
 
   var throttleUntil = 0;
+  // 5.6.2：冷却开始时刻 + 上一次「预约穿越冷却」的时刻，给前台搜索留一条缝
+  var throttleAt = 0;
+  var coldProbeAt = 0;
+  // 5.6.3：插件实例起来多久了。开机头 10 秒 Apple 配额最容易被一串首屏请求打满，
+  //   这段时间把发请求的间隔从 90ms 放宽到 300ms，宁可慢一点也别吃 429。
+  var bootAt = Date.now();
   var throttleTold = false;
   var throttleTimer = null;
   var throttleHits = 0;         // 2.4.28：这一段时间里连续吃了几次 429
@@ -2485,7 +2492,16 @@ module.exports.activate = function (coda) {
 
   async function apiOnce(path, opts) {
     if (throttleUntil && Date.now() < throttleUntil) {
-      throw coda.sources.error('network', 'Apple 限流冷却中，稍后重试');
+      // 5.6.2：用户正等着的搜索可以穿一次冷却。冷却按账号算没错，可 Apple 的 429
+      //   往往几秒就散；一刀切全挡回去，搜索页只能退回几首旧结果（真机反馈「搜出来的
+      //   歌太少」就是这么来的）。只给搜索开缝，6 秒最多一次，失败照旧延长冷却。
+      var canProbe = !!(opts && opts.coldProbe) &&
+        Date.now() - (throttleAt || 0) > 3000 &&
+        Date.now() - coldProbeAt > 6000;
+      if (!canProbe) {
+        throw coda.sources.error('network', 'Apple 限流冷却中，稍后重试');
+      }
+      coldProbeAt = Date.now();
     }
     if (path.indexOf('/v1/me/library') === 0) {
       if (cloudLibraryDenied && Date.now() - cloudLibraryDeniedAt < 45 * 1000) {
@@ -2601,12 +2617,14 @@ module.exports.activate = function (coda) {
         throttleLastAt = Date.now();
         // 距上次 429 超过 10 分钟算新的一轮，计数从 0 开始
         if (!lastAt || Date.now() - lastAt > 10 * 60 * 1000) throttleHits = 0;
-        throttleHits = Math.min(5, throttleHits + 1);
+        // 5.6.3：搜索的「试探」不算新一轮限流，否则用户每搜一次就把冷却越拖越长
+        if (!(opts && opts.coldProbe)) throttleHits = Math.min(5, throttleHits + 1);
         var waitSec = 30 + (throttleHits - 1) * 20;
-        throttleUntil = Date.now() + waitSec * 1000;
+        throttleAt = Date.now();
+        throttleUntil = throttleAt + waitSec * 1000;
         if (!throttleTold) {
           throttleTold = true;
-          lgWarn('AM 限流 429：Apple 返回请求过多，' + waitSec + ' 秒内只读缓存，不再打网络' +
+          lgWarn('AM 限流 429（' + path + '）：Apple 返回请求过多，' + waitSec + ' 秒内只读缓存，不再打网络' +
             (throttleHits > 1 ? '（这段时间第 ' + throttleHits + ' 次，已自动加长冷却）' : ''));
           try { coda.ui.toast('Apple 限流了，稍等一会儿再操作'); } catch (e) { /* 没有 toast 就算了 */ }
         }
@@ -3452,7 +3470,10 @@ module.exports.activate = function (coda) {
    *  以前留着它，宿主就当「这个歌手有 id」去跳，结果点了没反应。 */
   function catalogArtistId(v) {
     var t = String(v || '').trim();
-    return /^\d+$/.test(t) ? t : '';
+    // 5.6.1：'0' 是宿主的「没有 id」占位（ArtistRef.id == 0 表示只有名字）。
+    // 以前 /^\d+$/ 认它，于是点进去就拿 artists/0 打一发 404，报「这个艺人在当前地区不可用」。
+    if (!/^\d+$/.test(t) || t === '0') return '';
+    return t;
   }
 
   /* ===== 5.5.1：名字兜底 id（跳转的最后一道保险）=========================
@@ -7603,12 +7624,28 @@ module.exports.activate = function (coda) {
     if (have && Date.now() - kwSecsCache.at < KW_SECS_TTL_MS) return kwSecsCache.sections;
     if (have) {
       // 有旧的就先返回，别让探索页等网络
-      kwSearchAll(sf).then(function (rows) {
-        if (rows && rows.length && pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } }
-      }).catch(function () { });
+      // 5.6.2：别一启动就换新。这 20 个词是一次性全发的搜索，冷启动那几秒
+      //   探索 29 行 + 资料库 + 喜欢 + 封面名锁已经在一起抢账号配额，再叠 20 个搜索
+      //   必然吃 429 —— 真机日志 17:45:03「AM 限流 429」正是开机 30 秒内。
+      //   限流一开，用户紧接着敲的搜索全被本地冷却挡回去，只能拿上次的旧结果，
+      //   表现就是「搜出来的歌特别少」。挪到开机 18 秒后，让用户的首屏搜索先走。
+      shelfArmRefresh(sf);
       return kwSecsCache.sections;
     }
     return await kwSearchAll(sf);
+  }
+
+  /** 5.6.2：关键词货架的后台换新排到开机 18 秒后；一次会话只排一次。 */
+  var shelfRefreshAt = 0;
+  function shelfArmRefresh(sf) {
+    if (shelfRefreshAt && Date.now() - shelfRefreshAt < 10 * 60 * 1000) return;
+    shelfRefreshAt = Date.now();
+    if (typeof setTimeout !== 'function') return;
+    setTimeout(function () {
+      kwSearchAll(sf).then(function (rows) {
+        if (rows && rows.length && pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } }
+      }).catch(function () { });
+    }, 18000);
   }
 
   /** 1.6.1：关键词货架晚到时就地并进货架缓存，并喊宿主重取一次（探索页补行）。 */
@@ -15564,6 +15601,52 @@ module.exports.activate = function (coda) {
   var SEARCH_TTL_MS = 90 * 1000;
   var SEARCH_CACHE_MAX = 60;
 
+  /** 5.6.3：搜索结果落盘。以前只在内存里，装一次包/宿主重启就全丢，
+   *  正好撞上限流，搜索页就是干干净净的「没有找到相关结果」。现在留最近 3 份
+   *  （歌 40 条、其它各 20 条）在本地，限流期先拿它顶上，7 天内有效。 */
+  var SEARCH_CACHE_KEY = 'am:search:v2';
+  var searchCacheSavedAt = 0;
+
+  function searchCacheSave() {
+    if (typeof setTimeout !== 'function') return;
+    if (Date.now() - searchCacheSavedAt < 20000) return;
+    searchCacheSavedAt = Date.now();
+    setTimeout(function () {
+      try {
+        var keys = Object.keys(searchCache);
+        keys.sort(function (a, b) { return (searchCache[b].at || 0) - (searchCache[a].at || 0); });
+        var take = [];
+        for (var i = 0; i < keys.length && take.length < 3; i++) {
+          var one = searchCache[keys[i]];
+          if (!one || !one.blocks) continue;
+          take.push({
+            k: keys[i], at: one.at || 0, limit: one.limit || 0,
+            blocks: {
+              songs: (one.blocks.songs || []).slice(0, 40),
+              albums: (one.blocks.albums || []).slice(0, 20),
+              artists: (one.blocks.artists || []).slice(0, 20),
+              playlists: (one.blocks.playlists || []).slice(0, 20),
+            },
+          });
+        }
+        if (take.length) coda.storage.set(SEARCH_CACHE_KEY, { at: Date.now(), rows: take });
+      } catch (e) { /* 存不下就只留内存，不影响搜索 */ }
+    }, 300);
+  }
+
+  function searchCacheLoad() {
+    try {
+      var saved = coda.storage.get(SEARCH_CACHE_KEY, null);
+      if (!saved || !saved.rows || !saved.rows.length) return;
+      if (Date.now() - (saved.at || 0) > 7 * 24 * 3600 * 1000) return;
+      for (var i = 0; i < saved.rows.length; i++) {
+        var r = saved.rows[i];
+        if (!r || !r.k || !r.blocks) continue;
+        searchCache[r.k] = { at: r.at || 0, limit: r.limit || 0, blocks: r.blocks };
+      }
+    } catch (e) { /* 读不出来就当没有 */ }
+  }
+
   function searchCacheTrim() {
     var keys = Object.keys(searchCache);
     if (keys.length <= SEARCH_CACHE_MAX) return;
@@ -15575,43 +15658,159 @@ module.exports.activate = function (coda) {
     return { songs: [], albums: [], artists: [], playlists: [] };
   }
 
+  /** 5.6.1：Apple 的 /search 一页最多 50 条，送 limit=100 直接 HTTP 400。
+   *  宿主的「单曲 >」整页正好传 limit: 100（SearchView.swift: tab == .songs ? 100 : 50），
+   *  以前原样送给接口 → 400 → 这里兜底成空块 → 宿主那页什么都不画 = 整页纯白
+   *  （真机日志：「AM 搜索：周杰伦 取数失败，返回空列表（HTTP 400）」，17:29:46 / 17:29:58
+   *  两次，正好对上「点进单曲就白」的两张截图）。
+   *  现在按 50 一页自己拼：limit<=50 只发一发，>50 按 offset 连发再合并，
+   *  任何情况都不会把超限的 limit 交给接口；翻页（offset）同样按 50 切。 */
+  var SEARCH_PAGE_MAX = 50;
+  var SEARCH_SPAN_MAX = 150;    // 一次最多替宿主拼 150 条（宿主最大只要 100）
+
+  function searchBlocksOf(json) {
+    var r = (json && json.results) || {};
+    return {
+      songs: (r.songs && r.songs.data) || [],
+      albums: (r.albums && r.albums.data) || [],
+      artists: (r.artists && r.artists.data) || [],
+      playlists: (r.playlists && r.playlists.data) || [],
+    };
+  }
+
+  function searchBlocksEmpty(b) {
+    return !(b.songs.length || b.albums.length || b.artists.length || b.playlists.length);
+  }
+
+  function searchBlocksMerge(into, one) {
+    into.songs = into.songs.concat(one.songs);
+    into.albums = into.albums.concat(one.albums);
+    into.artists = into.artists.concat(one.artists);
+    into.playlists = into.playlists.concat(one.playlists);
+  }
+
+  function searchBlocksSlice(blocks, limit) {
+    var out = emptySearchBlocks();
+    var kinds = ['songs', 'albums', 'artists', 'playlists'];
+    for (var i = 0; i < kinds.length; i++) {
+      var rows = (blocks && blocks[kinds[i]]) || [];
+      out[kinds[i]] = rows.length > limit ? rows.slice(0, limit) : rows.slice();
+    }
+    return out;
+  }
+
+  /** 单页取数（limit 必须 <= SEARCH_PAGE_MAX），90 秒缓存；空结果不缓存，失败不缓存。
+   *  5.6.2：缓存改成按「店面 + 关键词 + offset」存，并记住取过的最多条数。
+   *  宿主的综合页要 28、单曲 tab 要 50、单曲整页要 100，以前三份各发一次请求；
+   *  现在同一 offset 只发最大那次，小 limit 直接从大结果里切 —— 开机那阵子少发一半
+   *  请求，也少一半吃 429 的机会。 */
+  async function searchPage(sf, kw, limit, offset) {
+    var key = sf + '|' + kw + '|' + offset;
+    var hit = searchCache[key];
+    var now = Date.now();
+    if (hit && now - hit.at < SEARCH_TTL_MS && (hit.limit || 0) >= limit) {
+      return searchBlocksSlice(hit.blocks, limit);
+    }
+    // 5.6.3：正在限流冷却里，先等这一轮冷却过去再发（最多等 5 秒）。
+    //   Apple 的 429 多数十几秒就散；以前一被本地冷却挡住就立刻交空结果，
+    //   宿主那页就成了「没有找到相关结果」—— 豆包反馈的正是这一幕。
+    if (paceCold()) {
+      var waitMs = Math.min(5000, Math.max(0, throttleUntil - Date.now()));
+      if (waitMs > 200) { try { await sleepMs(waitMs + 120); } catch (eW) { } }
+    }
+    var json = await api('/v1/catalog/' + sf + '/search', {
+      coldProbe: true,   // 5.6.2：搜索是用户在等的，允许穿一次限流冷却
+      query: {
+        term: kw,
+        types: 'songs,albums,artists,playlists',
+        limit: String(limit),
+        offset: String(offset),
+      },
+    });
+    var blocks = searchBlocksOf(json);
+    if (!searchBlocksEmpty(blocks)) {
+      var keepOld = hit && now - hit.at < SEARCH_TTL_MS && (hit.limit || 0) >= limit;
+      if (!keepOld) searchCache[key] = { at: now, limit: limit, blocks: blocks };
+      searchCacheTrim();
+      try { searchCacheSave(); } catch (eS) { }
+    }
+    return blocks;
+  }
+
+  /** 取同一店面同一关键词的旧结果（限流/断网时先给上次那份，别让整页变白）。
+   *  5.6.2：缓存是按 limit 分 key 的（28 的、50 的、100 的各一份）。以前只挑最新那一份，
+   *  碰到首屏 28 条刚缓存完就限流，搜索页拿到的就是 28 条甚至更少 —— 真机反馈的
+   *  「搜出来的歌太少」。现在把同一关键词的所有旧份按新到旧合并去重，能给多少给多少。 */
+  function searchStale(sf, kw) {
+    var head = sf + '|' + kw + '|';
+    var list = [];
+    var keys = Object.keys(searchCache);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf(head) !== 0) continue;
+      var one = searchCache[keys[i]];
+      if (!one || !one.blocks || searchBlocksEmpty(one.blocks)) continue;
+      list.push(one);
+    }
+    if (!list.length) return null;
+    list.sort(function (a, b) { return (b.at || 0) - (a.at || 0); });
+    var out = emptySearchBlocks();
+    var seen = {};
+    var kinds = ['songs', 'albums', 'artists', 'playlists'];
+    for (var li = 0; li < list.length; li++) {
+      var blocks = list[li].blocks;
+      for (var ki = 0; ki < kinds.length; ki++) {
+        var kind = kinds[ki];
+        var rows = blocks[kind] || [];
+        for (var ri = 0; ri < rows.length; ri++) {
+          var row = rows[ri];
+          var rid = String((row && row.id) || '');
+          var rk = kind + ':' + (rid || ('x' + ri + '_' + li));
+          if (seen[rk]) continue;
+          seen[rk] = 1;
+          out[kind].push(row);
+        }
+      }
+    }
+    return { at: (list[0] && list[0].at) || 0, blocks: out };
+  }
+
   /** 拿四类结果（已按 limit/offset 切好）；失败给过期缓存或空块，绝不抛给宿主 */
   async function catalogSearchAll(term, limit, offset) {
     // 空词直接回空：接口必回 400，白打一次还会在日志里刷一条失败
     var kw = String(term == null ? '' : term).trim();
     if (!kw) return emptySearchBlocks();
     var sf = await storefront();
-    var key = sf + '|' + kw + '|' + limit + '|' + offset;
-    var hit = searchCache[key];
-    var now = Date.now();
-    if (hit && now - hit.at < SEARCH_TTL_MS) return hit.blocks;
+    var want = Math.min(Math.max(numOr(limit, 25), 1), SEARCH_SPAN_MAX);
+    var skip = Math.max(numOr(offset, 0), 0);
+    var out = emptySearchBlocks();
+    var got = 0;
     try {
-      var json = await api('/v1/catalog/' + sf + '/search', {
-        query: {
-          term: kw,
-          types: 'songs,albums,artists,playlists',
-          limit: String(limit),
-          offset: String(offset),
-        },
-      });
-      var r = (json && json.results) || {};
-      var blocks = {
-        songs: (r.songs && r.songs.data) || [],
-        albums: (r.albums && r.albums.data) || [],
-        artists: (r.artists && r.artists.data) || [],
-        playlists: (r.playlists && r.playlists.data) || [],
-      };
-      searchCache[key] = { at: now, blocks: blocks };
-      searchCacheTrim();
-      return blocks;
+      while (got < want) {
+        var take = Math.min(SEARCH_PAGE_MAX, want - got);
+        var page = await searchPage(sf, kw, take, skip + got);
+        searchBlocksMerge(out, page);
+        // 这一页四类全空 = 后面也不会再有，别白打
+        if (searchBlocksEmpty(page)) break;
+        got += take;
+      }
+      return out;
     } catch (e) {
       var why = (e && e.message) || '请求失败';
-      if (hit) {
-        lgWarn('AM 搜索：' + term + ' 取数失败，先给上次的结果（' + why + '）');
-        return hit.blocks;
+      // 已经有页面到手：把拿到的先给出去，剩下的等下次翻页
+      if (!searchBlocksEmpty(out)) {
+        try { lgWarn('AM 搜索：' + term + ' 只拿到前 ' + got + ' 条（' + why + '），后面的先不补'); } catch (eP) { }
+        return out;
       }
-      lgWarn('AM 搜索：' + term + ' 取数失败，返回空列表（' + why + '）');
-      return emptySearchBlocks();
+      var stale = null;
+      try { stale = searchStale(sf, kw); } catch (eS) { stale = null; }
+      if (stale) {
+        lgWarn('AM 搜索：' + term + ' 取数失败，先给上次的结果（' + why + '）');
+        return stale.blocks;
+      }
+      // 5.6.3：一条缓存都没有、又确实打不出去，就把错误交给宿主（会显示可重试的错误态）。
+      //   别再返回空块——那在宿主的搜索页上就是「没有找到相关结果」，把人骗了。
+      lgWarn('AM 搜索：' + term + ' 取数失败，无缓存可顶（' + why + '）');
+      throw coda.sources.error('network', 'Apple 搜索暂时不可用：' + why);
     }
   }
 
@@ -16265,6 +16464,19 @@ module.exports.activate = function (coda) {
           prewarmLibraryIndexes();
           var rows = (await catalogSearchAll(keyword, limit, offset)).artists;
           var items = rows.map(artist);
+          // 5.6.1：把目录 id 也放进 data —— 宿主 ArtistSummary 自己带 id，
+          // 但个别跳转路径（综合搜索合并、从别的页带过来的卡片）只认 data.catalogId，
+          // 顺手填上不吃亏；同时保证 id 一定是纯数字目录 id，别让宿主拿名字 id 去撞目录。
+          for (var ai = 0; ai < items.length; ai++) {
+            var raw = catalogArtistId(items[ai].id);
+            if (raw) {
+              items[ai].data = items[ai].data || {};
+              items[ai].data.catalogId = raw;
+            }
+          }
+          try {
+            if (!items.length) lgWarn('AM 搜索：' + keyword + ' 的歌手是 0 条（' + (offset ? '翻页 offset=' + offset : '第一页') + '）');
+          } catch (eLA) { }
           return { items: items, hasMore: rows.length >= limit };
         },
 
@@ -18603,6 +18815,7 @@ module.exports.activate = function (coda) {
   // 1.8.4：启动时把版本写进运行日志，装没装上新包一眼能看出来
   try {
     regionLoad();
+    searchCacheLoad();   // 5.6.3：把上次的搜索结果读回来，限流时先顶一阵
     lgWarn('Apple Music 插件 v' + PLUGIN_VERSION + ' 已加载（' + (FORCE_STOREFRONT ? regionLabel(FORCE_STOREFRONT) : (REGION_OVERRIDE ? '内容区 ' + regionLabel(REGION_OVERRIDE) : '跟随账号地区')) + '）');
     // 2.4.25：启动就把解析通道清单取回来（6 小时缓存），别等第一次取流才现等。
     // 2.9.8：改到「宿主空闲」时做——固定 2.5 秒正好撞在首屏和第一首上，七个脚本一起编译
