@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 import tempfile
 
@@ -37,6 +38,9 @@ URL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/apple
 FILES = ["index.js", "plugin.json", "README.md"]
 FIXED_MTIME = 946684800        # 2000-01-01 00:00:00 UTC：zip 会把文件时间写进包头，
                                # 不固定的话「同样的源码换台机器打出来的包 sha256 不一样」
+LOCAL_FIXED_MTIME = time.mktime((2000, 1, 1, 0, 0, 0, 0, 0, -1))
+                               # 同上，但按本机时区反推：zip 存的是本地时间，直接用
+                               # FIXED_MTIME 在 UTC+8 机器上会写成 08:00，跨时区 sha 就不一致
 VERSION_RE = re.compile(r"^\d\.\d\.\d$")          # 每段一位，跟 App 的版本比较规则一致
 
 
@@ -106,9 +110,10 @@ def build():
         for name in FILES:
             dst = os.path.join(tmp, name)
             shutil.copyfile(os.path.join(SRC, name), dst)
-            os.utime(dst, (FIXED_MTIME, FIXED_MTIME))
+            os.utime(dst, (LOCAL_FIXED_MTIME, LOCAL_FIXED_MTIME))
         out = os.path.join(tmp, "applemusic.codaplugin")
-        subprocess.run(["zip", "-q", "-X", out] + FILES, cwd=tmp, check=True)
+        env = dict(os.environ); env["TZ"] = "UTC"      # 双保险：包内时间与进程时区都固定
+        subprocess.run(["zip", "-q", "-X", out] + FILES, cwd=tmp, check=True, env=env)
         return open(out, "rb").read()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
