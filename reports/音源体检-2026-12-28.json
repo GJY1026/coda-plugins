@@ -1,0 +1,1576 @@
+{
+ "at": "2026-12-28T09:19:47.505Z",
+ "base": "5.6.0",
+ "cands": [
+  {
+   "name": "HYWmusic_公益版",
+   "version": "v1.3.2",
+   "state": "new",
+   "file": "HYWmusic_公益版-lx_v1.3.2.js"
+  },
+  {
+   "name": "aya `https://t.me/aya_app_tool`",
+   "version": "v1.0.2",
+   "state": "new",
+   "file": "aya音源v1.0.2（QQ无下载）.js"
+  },
+  {
+   "name": "lx-玉宁熙-Pro",
+   "version": "v1.2.5",
+   "state": "new",
+   "file": "lx-玉宁熙1.2.5.js"
+  },
+  {
+   "name": "新星澜音乐源",
+   "version": "0.0.14",
+   "state": "new",
+   "file": "stellarwave-v0.0.14.js"
+  },
+  {
+   "name": "星澜聚合音源 (StellarWave)",
+   "version": "v4.0.2",
+   "state": "new",
+   "file": "stellarwave-v4.0.2.js"
+  },
+  {
+   "name": "屿溪-终章（修复版）",
+   "version": "0.1.0",
+   "state": "new",
+   "file": "屿溪终章修复V1.js"
+  },
+  {
+   "name": "幻音音源",
+   "version": "v3",
+   "state": "new",
+   "file": "幻音音源 v3.js"
+  },
+  {
+   "name": "念心音源",
+   "version": "1.0.2",
+   "state": "new",
+   "file": "念心音源 v1.0.2.js"
+  },
+  {
+   "name": "溯音音源",
+   "version": "v1",
+   "state": "new",
+   "file": "溯音音源_v1.js"
+  },
+  {
+   "name": "轻量音源（四平台多源并行）",
+   "version": "2.1.0",
+   "state": "new",
+   "file": "轻量音源_多源并行（网易云和咪咕挂了）.js"
+  },
+  {
+   "name": "非常刀",
+   "version": "v5",
+   "state": "new",
+   "file": "非常刀 v5.js"
+  },
+  {
+   "name": "𝖧౿ᥣᥣ𝗈 Ԝ𝗈𝗋ᥣᑯ",
+   "version": "260925",
+   "state": "new",
+   "file": "HelloWorld音源(中秋快乐).js"
+  },
+  {
+   "name": "三音源融合",
+   "version": "9.9.9",
+   "state": "new",
+   "file": "三音源融合V9.9.9.js"
+  },
+  {
+   "name": "回避聚合 (HuiBi Aggregate)",
+   "version": "0.0.1",
+   "state": "new",
+   "file": "回避聚合V0.0.1.js"
+  },
+  {
+   "name": "墨澜聚合音源",
+   "version": "2.4.1",
+   "state": "new",
+   "file": "墨澜音乐源v2.4.1.js"
+  },
+  {
+   "name": "宇宙音源",
+   "version": "1.0.3",
+   "state": "new",
+   "file": "宇宙音源 v1.0.3.js"
+  },
+  {
+   "name": "安妮独家音源 v7 洛雪版（QQ 修复）",
+   "version": "7.0.1",
+   "state": "new",
+   "file": "安妮独家音源 v7.01 洛雪兼容版.js"
+  },
+  {
+   "name": "拾光音源",
+   "version": "春·谷雨",
+   "state": "new",
+   "file": "拾光音源 春·谷雨.js"
+  },
+  {
+   "name": "星尘音乐源",
+   "version": "1.1.0",
+   "state": "new",
+   "file": "星尘音源 V1.1.0.js"
+  },
+  {
+   "name": "星海音乐源",
+   "version": "v3.2.23",
+   "state": "new",
+   "file": "星海音乐源 v3.2.23.js"
+  },
+  {
+   "name": "杰翔聚合音源",
+   "version": "2.3.0",
+   "state": "new",
+   "file": "杰翔聚合音源V2.3.0.js"
+  },
+  {
+   "name": "栖弦Dev1.1.2蛊",
+   "version": "橘子·最后更新·2026-11-19",
+   "state": "new",
+   "file": "栖弦Dev1.1.2蛊.js"
+  },
+  {
+   "name": "独家音源",
+   "version": "9",
+   "state": "new",
+   "file": "独家音源-v9.js"
+  },
+  {
+   "name": "👖裤佬SVIP音源(二改整合版)",
+   "version": "v3.1.0",
+   "state": "new",
+   "file": "裤佬SVIP音源(二改整合版) v3.1.0.js"
+  }
+ ],
+ "verdicts": [
+  {
+   "name": "HYWmusic_公益版",
+   "verdict": "值得内置",
+   "why": "酷我 档位更高（flac 843ms，现在最快也就 没有）"
+  },
+  {
+   "name": "aya `https://t.me/aya_app_tool`",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "lx-玉宁熙-Pro",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "新星澜音乐源",
+   "verdict": "值得内置",
+   "why": "酷我 档位更高（未知 1183ms，现在最快也就 没有）"
+  },
+  {
+   "name": "星澜聚合音源 (StellarWave)",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 2126ms，现在最快也就 没有）"
+  },
+  {
+   "name": "屿溪-终章（修复版）",
+   "verdict": "值得内置",
+   "why": "网易 档位更高（320k(退档) 122ms，现在最快也就 没有）；酷我 档位更高（未知 1918ms，现在最快也就 没有）"
+  },
+  {
+   "name": "幻音音源",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（疑似无效 1ms，现在最快也就 没有）；网易 档位更高（疑似无效 0ms，现在最快也就 没有）；酷我 档位更高（疑似无效 0ms，现在最快也就 没有）"
+  },
+  {
+   "name": "念心音源",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "溯音音源",
+   "verdict": "值得内置",
+   "why": "酷我 档位更高（flac 531ms，现在最快也就 没有）"
+  },
+  {
+   "name": "轻量音源（四平台多源并行）",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "非常刀",
+   "verdict": "值得内置",
+   "why": "酷我 档位更高（flac 251ms，现在最快也就 没有）"
+  },
+  {
+   "name": "𝖧౿ᥣᥣ𝗈 Ԝ𝗈𝗋ᥣᑯ",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "三音源融合",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 1189ms，现在最快也就 没有）；网易 档位更高（320k(退档) 1857ms，现在最快也就 没有）"
+  },
+  {
+   "name": "回避聚合 (HuiBi Aggregate)",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "墨澜聚合音源",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "宇宙音源",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 932ms，现在最快也就 没有）"
+  },
+  {
+   "name": "安妮独家音源 v7 洛雪版（QQ 修复）",
+   "verdict": "值得内置",
+   "why": "网易 档位更高（flac 2931ms，现在最快也就 没有）"
+  },
+  {
+   "name": "拾光音源",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 642ms，现在最快也就 没有）"
+  },
+  {
+   "name": "星尘音乐源",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  },
+  {
+   "name": "星海音乐源",
+   "verdict": "值得内置",
+   "why": "酷我 档位更高（未知 527ms，现在最快也就 没有）"
+  },
+  {
+   "name": "杰翔聚合音源",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 2502ms，现在最快也就 没有）"
+  },
+  {
+   "name": "栖弦Dev1.1.2蛊",
+   "verdict": "值得内置",
+   "why": "QQ 档位更高（flac 2893ms，现在最快也就 没有）"
+  },
+  {
+   "name": "独家音源",
+   "verdict": "测不了",
+   "why": "加载失败：Cannot read properties of undefined (reading 'md5')"
+  },
+  {
+   "name": "👖裤佬SVIP音源(二改整合版)",
+   "verdict": "用处不大",
+   "why": "持平：QQ × · 网易 × · 酷我 ×"
+  }
+ ],
+ "results": {
+  "cand:HYWmusic_公益版": {
+   "plats": [
+    "kw",
+    "tx",
+    "kg",
+    "wy",
+    "mg",
+    "xm",
+    "ytb",
+    "bili",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "服务端返回非 JSON 数据",
+     "ms": 5002
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "服务端返回非 JSON 数据",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "upstream audio probe failed",
+     "ms": 3396
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "upstream audio probe failed",
+     "ms": 125
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 843,
+     "url": "http://car-er.kuwo.cn/32c4600e490eed252fd61af131d9d4f6/6b321ecd/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac",
+     "kind": "flac"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 702,
+     "url": "http://car-er.kuwo.cn/55018c13d91b77e494e1cede4dff39b1/6b32288d/resource/30106/trackmedia/M800000bYDlc2XxKLs.mp3",
+     "kind": "有损"
+    }
+   ],
+   "logs": [
+    "[HYWmusic] 检查更新: https://23.254.145.153/api/releases?script=HYWmusic_%E5%85%AC%E7%9B%8A%E7%89%88&scriptType=gongyi&releaseType=lx&version=v1.3.2"
+   ]
+  },
+  "cand:aya `https://t.me/aya_app_tool`": {
+   "plats": [
+    "wy",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "-",
+     "ok": false,
+     "why": "脚本不报这个平台",
+     "ms": 0
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "unknow error",
+     "ms": 577
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "unknow error",
+     "ms": 73
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "酷我歌曲ID不存在",
+     "ms": 2
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "酷我歌曲ID不存在",
+     "ms": 1
+    }
+   ],
+   "logs": [
+    "[YNX-DEV] 密钥格式无效！跳过加载QQ音乐、汽水音乐源",
+    "[YNX-DEV] 双端通用脚本已加载，环境: desktop"
+   ]
+  },
+  "cand:lx-玉宁熙-Pro": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "QQ音乐接口无可用地址",
+     "ms": 1982
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "QQ音乐接口无可用地址",
+     "ms": 993
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "unknow error",
+     "ms": 758
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "unknow error",
+     "ms": 747
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "酷我歌曲ID不存在",
+     "ms": 681
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "酷我歌曲ID不存在",
+     "ms": 712
+    }
+   ],
+   "logs": []
+  },
+  "cand:新星澜音乐源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5037
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 1183,
+     "url": "http://175.27.166.236:8928/kwstream?id=158956&level=flac&stream=1",
+     "kind": "未知"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 527,
+     "url": "http://175.27.166.236:8928/kwstream?id=158956&level=320k&stream=1",
+     "kind": "未知"
+    }
+   ],
+   "logs": [
+    "[新星澜] v0.0.14 音乐源已加载完成 (desktop)",
+    "[新星澜] 平台: tx, wy, kw, kg, mg",
+    "[新星澜] QQ后端数: 8 | 网易: 8 | 酷我: 9 | 酷狗: 5 | 咪咕: 5"
+   ]
+  },
+  "cand:星澜聚合音源 (StellarWave)": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 2126,
+     "url": "http://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 383,
+     "url": "http://ws.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=0&vkey=912B79D74594C3FE77063BDEE41A3AF809EA89F3229639F101C3BE8CD1E6BDEBA7520E49C475F20AA2937E93F4D737CCE7B2496478D106C8__v2b9abd66&uin=1152921505349757380&fromtag=119093",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    }
+   ],
+   "logs": [
+    "[星澜] 后端数 QQ:13 网易:9 酷我:11 酷狗:11 咪咕:7 汽水:2",
+    "[星澜] QQ Cookie: 未配置 | 网易 Cookie: 未配置",
+    "[星澜] 缓存 20 分钟 | 限流 3 次/1 秒"
+   ]
+  },
+  "cand:屿溪-终章（修复版）": {
+   "plats": [
+    "wy",
+    "tx",
+    "kg",
+    "kw"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "无可用播放链接：QQ 无播放权限(104003)",
+     "ms": 2317
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "无可用播放链接：QQ 无播放权限(104003)",
+     "ms": 1163
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": true,
+     "ms": 122,
+     "url": "https://music.163.com/song/media/outer/url?id=186016.mp3",
+     "kind": "320k(退档)"
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": true,
+     "ms": 58,
+     "url": "https://music.163.com/song/media/outer/url?id=186016.mp3",
+     "kind": "有损"
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 1918,
+     "url": "http://car-bj.kuwo.cn/8d8a11eeba60a57eed0dfea6a2738bb8/6b3228c6/lx/resource/a1/61/83/2180771819.aac?bitrate$6&format$aac&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0&loginUid$",
+     "kind": "未知"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 604,
+     "url": "http://car-bj.kuwo.cn/f2465e886ff152b9ffbd7fbb1a265d4a/6b3228c6/lx/resource/n3/49/43/1325645003.mp3?bitrate$6&format$mp3&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0&loginUid$",
+     "kind": "有损"
+    }
+   ],
+   "logs": [
+    "[屿溪-终章] 初始化完成，可用音源：wy,tx,kg,kw"
+   ]
+  },
+  "cand:幻音音源": {
+   "plats": [
+    "tx",
+    "kw",
+    "wy",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 1,
+     "url": "https://music-dl.sayqz.com/api/?source=qq&id=0039MnYb0qxYhV&type=url&br=flac",
+     "kind": "疑似无效"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 0,
+     "url": "https://music-dl.sayqz.com/api/?source=qq&id=0039MnYb0qxYhV&type=url&br=320k",
+     "kind": "疑似无效"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": true,
+     "ms": 0,
+     "url": "https://music-dl.sayqz.com/api/?source=netease&id=186016&type=url&br=flac",
+     "kind": "疑似无效"
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": true,
+     "ms": 0,
+     "url": "https://music-dl.sayqz.com/api/?source=netease&id=186016&type=url&br=320k",
+     "kind": "疑似无效"
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 0,
+     "url": "https://music-dl.sayqz.com/api/?source=kuwo&id=158956&type=url&br=flac",
+     "kind": "疑似无效"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 0,
+     "url": "https://music-dl.sayqz.com/api/?source=kuwo&id=158956&type=url&br=320k",
+     "kind": "疑似无效"
+    }
+   ],
+   "logs": [
+    "[幻音音源] 就绪"
+   ]
+  },
+  "cand:念心音源": {
+   "plats": [],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "-",
+     "ok": false,
+     "why": "脚本不报这个平台",
+     "ms": 0
+    },
+    {
+     "plat": "wy",
+     "type": "-",
+     "ok": false,
+     "why": "脚本不报这个平台",
+     "ms": 0
+    },
+    {
+     "plat": "kw",
+     "type": "-",
+     "ok": false,
+     "why": "脚本不报这个平台",
+     "ms": 0
+    }
+   ],
+   "logs": []
+  },
+  "cand:溯音音源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "所有音质尝试均失败",
+     "ms": 3150
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "所有音质尝试均失败",
+     "ms": 2218
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "获取失败",
+     "ms": 268
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "获取失败",
+     "ms": 268
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 531,
+     "url": "http://kw-er.kuwo.cn/aaafa13e2d75ba09cb49b13ca624f87b/6b3201b1/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac?bitrate$2000&format$flac&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$",
+     "kind": "flac"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 262,
+     "url": "http://kw-er.kuwo.cn/cadfcd3ca472edfd3df37ab62d25d7fc/6b320770/resource/30106/trackmedia/O600000bYDlc2XxKLs.ogg?bitrate$192&format$ogg&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$",
+     "kind": "有损"
+    }
+   ],
+   "logs": [
+    "[溯音音源] v1 已加载 - 支持QQ、网易、酷我、咪咕音乐"
+   ]
+  },
+  "cand:轻量音源（四平台多源并行）": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "当前歌曲未找到可播链接：wwwweb:tx:flac: HTTP 403；same-song:wwwweb:flac: ",
+     "ms": 827
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "当前歌曲未找到可播链接：wwwweb:tx:320k: HTTP 403；same-song:wwwweb:320k: ",
+     "ms": 3000
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "当前歌曲未找到可播链接：wwwweb:wy:320k: HTTP 403；gd:320k: HTTP 503；wy-yu",
+     "ms": 4091
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "当前歌曲未找到可播链接：wwwweb:kw:flac: HTTP 403；kuwo-direct:flac: 该接口无可",
+     "ms": 531
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "当前歌曲未找到可播链接：wwwweb:kw:320k: HTTP 403；kuwo-direct:320k: 该接口无可",
+     "ms": 281
+    }
+   ],
+   "logs": []
+  },
+  "cand:非常刀": {
+   "plats": [
+    "wy",
+    "tx",
+    "kw",
+    "kg",
+    "mg",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "所有音源均失败",
+     "ms": 4430
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "所有音源均失败",
+     "ms": 1285
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "所有音源均失败",
+     "ms": 2627
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "所有音源均失败",
+     "ms": 1196
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 251,
+     "url": "http://kw-er.kuwo.cn/af883b6a31e67503a5687cd798351949/6b31fb90/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac?bitrate$2000&format$flac&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$",
+     "kind": "flac"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 251,
+     "url": "http://kw-er.kuwo.cn/29cfe007d662d10a55eb01fd6cf711da/6b3206c0/resource/30106/trackmedia/M800000bYDlc2XxKLs.mp3?bitrate$320&format$mp3&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$",
+     "kind": "有损"
+    }
+   ],
+   "logs": [
+    "[非常刀] v4 已加载 - 网易/QQ/酷我/酷狗/咪咕/汽水 多源聚合"
+   ]
+  },
+  "cand:𝖧౿ᥣᥣ𝗈 Ԝ𝗈𝗋ᥣᑯ": {
+   "plats": [
+    "kw",
+    "kg",
+    "tx",
+    "wy",
+    "mg",
+    "local"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5017
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "所有API均失败(flac) [resolve-url:不支持flac | mobi.s:响应中未找到有效链接] || ",
+     "ms": 1199
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "所有API均失败(320k) [resolve-url:不支持320k | mobi.s:响应中未找到有效链接] || ",
+     "ms": 1206
+    }
+   ],
+   "logs": []
+  },
+  "cand:三音源融合": {
+   "plats": [
+    "tx",
+    "wy",
+    "kg",
+    "kw",
+    "mg",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 1189,
+     "url": "http://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 2390,
+     "url": "https://isure6.stream.qqmusic.qq.com/C600003Qui1q2u1Zho.m4a?guid=1002212345678&vkey=D4FEF5D881779D9D11B7D5EDE3DFE262A0F2EF7D87D4A2056C0CC8E75ADB06A8A8D3269A6FD5814779C5C343D6FD4B1D1337B7584307DD47__v2154cf15c&uin=214865993&fromtag=99040022&trace=0d77b83163160941",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": true,
+     "ms": 1857,
+     "url": "http://106.55.0.102/2026-11-22-150024_110711.mp3",
+     "kind": "320k(退档)"
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": true,
+     "ms": 749,
+     "url": "http://106.55.0.102/2026-11-22-150024_110711.mp3",
+     "kind": "有损"
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "酷我取链失败: 后端接口状态0",
+     "ms": 3540
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 2600,
+     "url": "https://yy.kxwa.top/lx/api/kwplay.php?mid=158956&q=320k&ts=1798449416&s=5db67a54bb849904",
+     "kind": "未知"
+    }
+   ],
+   "logs": []
+  },
+  "cand:回避聚合 (HuiBi Aggregate)": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5039
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 3370,
+     "url": "http://ws.stream.qqmusic.qq.com/O800003Qui1q2u1Zho.ogg?guid=0&vkey=DE15B659E8CA0AEC665E4E7A8D62C2DB3E003BD10B14C199D9F6DCBC1DCB1B8C09EDD07CDA5BB8A0A161C51756437A010C58EA3A15624986__v2b9abcd9&uin=1152921505349757380&fromtag=119783",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5003
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5003
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 3,
+     "url": "http://175.27.166.236:8928/kwstream?id=158956&level=320k&stream=1",
+     "kind": "疑似无效"
+    }
+   ],
+   "logs": [
+    "[回避聚合] v0.0.1 已加载",
+    "[回避聚合] 平台: tx, wy, kw, kg, mg",
+    "[回避聚合] 缓存 TTL: 6 小时"
+   ]
+  },
+  "cand:墨澜聚合音源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg",
+    "qs",
+    "sd",
+    "joox"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "所有后端均失败（共3个）\n网易云主接口: 网易云主接口: 返回无效直链\n网易云cxzja: 网易云cxzja: 请求频率",
+     "ms": 1517
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "所有后端均失败（共3个）\n网易云主接口: 网易云主接口: 返回无效直链\n网易云cxzja: 网易云cxzja: 请求频率",
+     "ms": 509
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "所有后端均失败（共3个）\n酷我主接口: 酷我主接口: This resource is not available in",
+     "ms": 1043
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "所有后端均失败（共3个）\n酷我主接口: 酷我主接口: This resource is not available in",
+     "ms": 289
+    }
+   ],
+   "logs": [
+    "[汽水音乐] 后端数: 3（主: 明文直链/加密档透传spade_a / 代号 qs、sd）",
+    "[JOOX音乐] 后端数: 1",
+    "[缓存/限流] 缓存 20 分钟 | 限流 3 次/1 秒"
+   ]
+  },
+  "cand:宇宙音源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 932,
+     "url": "http://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 871,
+     "url": "http://ws.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=0&vkey=912B79D74594C3FE77063BDEE41A3AF809EA89F3229639F101C3BE8CD1E6BDEBA7520E49C475F20AA2937E93F4D737CCE7B2496478D106C8__v2b9abd66&uin=1152921505349757380&fromtag=119093",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": true,
+     "ms": 453,
+     "url": "http://106.55.0.102/2026-11-22-150024_110711.mp3",
+     "kind": "有损"
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    }
+   ],
+   "logs": []
+  },
+  "cand:安妮独家音源 v7 洛雪版（QQ 修复）": {
+   "plats": [
+    "kw",
+    "kg",
+    "tx",
+    "wy"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5018
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 3534,
+     "url": "https://isure.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=cenguigui&vkey=E0930EE294D84F1F8CE458708B8498C00173930BBD0B11B348CC4BB8A5084A509CB5B6411DC20DAFED4AFD89B7C4EA35D7C453F1372F99A0__v2b94c741&uin=3614815925&fromtag=120093&form=cenguigui_api",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": true,
+     "ms": 2931,
+     "url": "https://car-er.kuwo.cn/4163e3dd2b852354247cd05bd54a0a87/6b32294b/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac?bitrate$2000&format$flac&source$kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&type$convert_url_with_sign&user$4009529347&loginUid$",
+     "kind": "flac"
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": true,
+     "ms": 3762,
+     "url": "https://car-er.kuwo.cn/e766a5c8cb87ee532041c8b254e23fc4/6b32294e/resource/30106/trackmedia/M800000bYDlc2XxKLs.mp3?bitrate$320&format$mp3&source$kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&type$convert_url_with_sign&user$1237881686&loginUid$",
+     "kind": "有损"
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "This resource is not available in your region or country due",
+     "ms": 582
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "This resource is not available in your region or country due",
+     "ms": 272
+    }
+   ],
+   "logs": []
+  },
+  "cand:拾光音源": {
+   "plats": [
+    "wy",
+    "kw",
+    "tx",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 642,
+     "url": "https://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 581,
+     "url": "https://ws.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=0&vkey=912B79D74594C3FE77063BDEE41A3AF809EA89F3229639F101C3BE8CD1E6BDEBA7520E49C475F20AA2937E93F4D737CCE7B2496478D106C8__v2b9abd66&uin=1152921505349757380&fromtag=119093",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 1074,
+     "url": "https://car-bj.kuwo.cn/29baa9014b3079766fc2f44c2c21f82b/6b322961/rg/resource/n1/4/35/1595874940.mp3",
+     "kind": "有损"
+    }
+   ],
+   "logs": [
+    "[拾光 09:18:08.140 INFO ][INIT] 后端数: 网易云音乐=6 | 酷我音乐=7 | QQ音乐=6 | 酷狗音乐=4 | 咪咕音乐=8",
+    "[拾光 09:18:08.140 INFO ][INIT] 兜底策略: MF/LX 顺序兜底 + 路由冷却 10 分钟 + 单后端 4500ms + 总预算 7000ms",
+    "[拾光 09:18:08.140 INFO ][INIT] 可选配置: @tx_cookie 未填 | @wy_cookie 未填 | @hyw_key 未填 | @canxiang_token 使用内置 | @wanfeng_key/@yunmge_token/@apizero_key 未填（用内置默认值） | @migu_wen_key 使用公共默认值"
+   ]
+  },
+  "cand:星尘音乐源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kg",
+    "kw",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 264,
+     "url": "http://isure6.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=cyapi&vkey=3775C3E03A0163D2DA27B89DC01F63179A276B7E278D81A72B700C3F920CC26D3F637B3BC742CF96D4637616AE52F6719F87CF52E243BACF__v2b9abcae&uin=1761672906&fromtag=https://cyapi.top",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "音源返回了无效的播放地址",
+     "ms": 622
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "音源返回了无效的播放地址",
+     "ms": 519
+    }
+   ],
+   "logs": []
+  },
+  "cand:星海音乐源": {
+   "plats": [
+    "wy",
+    "tx",
+    "kg",
+    "kw",
+    "mg",
+    "qs"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "QQ 音乐音源部分时段不可用（上游接口收紧），会尽量维持；建议优先使用网易云 / 酷狗 / 酷我 / 咪咕｜后端失败: ",
+     "ms": 2164
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "QQ 音乐音源部分时段不可用（上游接口收紧），会尽量维持；建议优先使用网易云 / 酷狗 / 酷我 / 咪咕｜后端失败: ",
+     "ms": 1113
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": true,
+     "ms": 527,
+     "url": "https://yy.kxwa.top/lx/api/kwplay.php?mid=158956&q=flac&ts=1798449534&s=1c8904d0530880e6",
+     "kind": "未知"
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": true,
+     "ms": 830,
+     "url": "https://yy.kxwa.top/lx/api/kwplay.php?mid=158956&q=320k&ts=1798449535&s=e1c641b875ec8945",
+     "kind": "未知"
+    }
+   ],
+   "logs": []
+  },
+  "cand:杰翔聚合音源": {
+   "plats": [
+    "tx",
+    "wy",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 2502,
+     "url": "http://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 819,
+     "url": "http://ws.stream.qqmusic.qq.com/O800003Qui1q2u1Zho.ogg?guid=0&vkey=DE15B659E8CA0AEC665E4E7A8D62C2DB3E003BD10B14C199D9F6DCBC1DCB1B8C09EDD07CDA5BB8A0A161C51756437A010C58EA3A15624986__v2b9abcd9&uin=1152921505349757380&fromtag=119783",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5003
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5001
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5002
+    }
+   ],
+   "logs": [
+    "[酷我音乐] 后端数: 17",
+    "[酷狗音乐] 后端数: 18 主API: 长青海棠",
+    "[咪咕音乐] 后端数: 12"
+   ]
+  },
+  "cand:栖弦Dev1.1.2蛊": {
+   "plats": [
+    "tx",
+    "wy",
+    "kg",
+    "kw",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": true,
+     "ms": 2893,
+     "url": "http://ws.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?guid=0&vkey=775FB5A0A5B57C479B740F4DDCE2C2D623B26F914BC3EC69F6EEB486ACDD0A737F04D11390345EF4B597F2702BF92B7818CAFF1704C9CA59__v2b9ab331&uin=1152921505349757380&fromtag=119114",
+     "kind": "flac"
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": true,
+     "ms": 195,
+     "url": "http://ws.stream.qqmusic.qq.com/M800003Qui1q2u1Zho.mp3?guid=0&vkey=912B79D74594C3FE77063BDEE41A3AF809EA89F3229639F101C3BE8CD1E6BDEBA7520E49C475F20AA2937E93F4D737CCE7B2496478D106C8__v2b9abd66&uin=1152921505349757380&fromtag=119093",
+     "kind": "有损"
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "超过 5000ms",
+     "ms": 5000
+    }
+   ],
+   "logs": []
+  },
+  "cand:独家音源": {
+   "error": "加载失败：Cannot read properties of undefined (reading 'md5')"
+  },
+  "cand:👖裤佬SVIP音源(二改整合版)": {
+   "plats": [
+    "wy",
+    "tx",
+    "kw",
+    "kg",
+    "mg"
+   ],
+   "rows": [
+    {
+     "plat": "qq",
+     "type": "flac",
+     "ok": false,
+     "why": "所有接口均失败: ChKSz QQ: ChKSz未配置apikey; vkeys QQ: 系统运行错误！; 星海后端: ",
+     "ms": 1360
+    },
+    {
+     "plat": "qq",
+     "type": "320k",
+     "ok": false,
+     "why": "所有接口均失败: ChKSz QQ: ChKSz未配置apikey; vkeys QQ: 系统运行错误！; 星海后端: ",
+     "ms": 445
+    },
+    {
+     "plat": "wy",
+     "type": "flac",
+     "ok": false,
+     "why": "所有接口均失败: ChKSz网易: ChKSz未配置apikey; GD Studio: GD Studio获取失败; ",
+     "ms": 387
+    },
+    {
+     "plat": "wy",
+     "type": "320k",
+     "ok": false,
+     "why": "所有接口均失败: ChKSz网易: ChKSz未配置apikey; GD Studio: GD Studio获取失败; ",
+     "ms": 305
+    },
+    {
+     "plat": "kw",
+     "type": "flac",
+     "ok": false,
+     "why": "所有接口均失败: 星海后端: 星海后端获取失败(code:undefined); 酷我mobi: 酷我mobi获取失败(",
+     "ms": 851
+    },
+    {
+     "plat": "kw",
+     "type": "320k",
+     "ok": false,
+     "why": "所有接口均失败: 星海后端: 星海后端获取失败(code:undefined); 酷我mobi: This resour",
+     "ms": 1043
+    }
+   ],
+   "logs": [
+    "[KuLaoSVIPSource] 动作 4 种: search / musicUrl / lyric / pic",
+    "[KuLaoSVIPSource] 回退链 5 组，接口合计 17 条",
+    "[KuLaoSVIPSource] ChKSz 未配置，酷我解密代理 未开启"
+   ]
+  }
+ }
+}
