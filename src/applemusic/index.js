@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.6.3';
+var PLUGIN_VERSION = '5.6.9';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2229,8 +2229,20 @@ module.exports.activate = function (coda) {
   }
 
   /** 资料库列表自动翻页：Apple 单页最多 100 条，不翻页会把大库截断成第一屏 */
+  // 5.6.5：同一页（专辑详情/资料库/播放页）会从好几条路同时问 /v1/me/library/*，
+  // 以前每次都是一发真请求：真机日志里进一张专辑页，library/albums?limit=100 被问了 5 次、
+  // 串起来 3 秒，页面就跟着等 3 秒。这里按「路径 + 参数」合并成一次，并留 60 秒结果，
+  // 同一页里再有人问就是 0ms。参数里只有 include/offset 这类，合并不会串数据。
+  var libAllMemo = {};       // key -> { at, rows }
+  var libAllPending = {};    // key -> Promise
+  var LIBALL_TTL_MS = 60 * 1000;
   async function libraryAll(path, mapper, max, extra) {
     max = max || 300;
+    var memoKey = String(path) + '|' + String(max) + '|' + (extra ? JSON.stringify(extra) : '');
+    var memo = libAllMemo[memoKey];
+    if (memo && Date.now() - memo.at < LIBALL_TTL_MS) return memo.rows.map(mapper);
+    if (libAllPending[memoKey]) return (await libAllPending[memoKey]).map(mapper);
+    var task = (async function () {
     var out = [];
     var offset = 0;
     var first = true;
@@ -2253,7 +2265,20 @@ module.exports.activate = function (coda) {
       if (rows.length < 100) break;
       offset += rows.length;
     }
-    return out.slice(0, max);
+    var finalRows = out.slice(0, max);
+    if (finalRows.length) {
+      try { libAllMemo[memoKey] = { at: Date.now(), rows: finalRows }; } catch (eLm) { }
+      try {
+        var mk = Object.keys(libAllMemo);
+        if (mk.length > 40) { for (var mi2 = 0; mi2 < mk.length - 40; mi2++) delete libAllMemo[mk[mi2]]; }
+      } catch (eLm2) { }
+    }
+    return finalRows;
+    })();
+    libAllPending[memoKey] = task;
+    var dropP = function () { if (libAllPending[memoKey] === task) delete libAllPending[memoKey]; };
+    task.then(dropP, dropP);
+    return (await task).map(mapper);
   }
 
   /* 2.4.28 全局节流：Apple 对 amp-api 按账号限流。真机日志里一次开机能在一两秒内
@@ -3875,6 +3900,57 @@ module.exports.activate = function (coda) {
   var artMemo = {};
   var artMemoAt = 0;
   var ARMEMO_TTL_MS = 30 * 60 * 1000;
+  // 5.6.4：曲目时长按目录 id 记 30 分钟。网页 SSR 的歌曲条目 duration 字段本来就是 null
+  // （music.apple.com/cn/browse 实测 "duration":null），榜单/推荐行要显示时长只能问 catalog；
+  // 而这一问跟「补艺人/专辑 id」本来是同一批 id 的同一个请求，顺手把 durationInMillis 收下即可。
+  var durMemo = {};
+  var durMemoAt = 0;
+  // 5.6.6：时长是「事后才补」的东西——补全晚于宿主解码时，行上就是 0:00 不会自己变回来。
+  // 所以时长必须落盘：第一次补到之后，以后每次启动 browseSong 同步就能读到，
+  // 不用等网络、也不会因为补全超预算而永远显示 0:00。
+  var durMemoLoaded = false;
+  var durMemoSavedAt = 0;
+  var DURMEMO_PERSIST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  var DURMEMO_PERSIST_MAX = 2000;
+  function durMemoPersistKey() { return 'am-dur:' + SESSION_SLOT; }
+  function durMemoLoadSaved() {
+    if (durMemoLoaded) return;
+    durMemoLoaded = true;
+    try {
+      var savedD = JSON.parse(coda.storage.get(durMemoPersistKey(), 'null'));
+      if (savedD && savedD.m && Date.now() - (savedD.at || 0) < DURMEMO_PERSIST_TTL_MS) {
+        var kD, copied = 0;
+        for (kD in savedD.m) {
+          if (!Object.prototype.hasOwnProperty.call(savedD.m, kD)) continue;
+          if (!durMemo[kD]) durMemo[kD] = Number(savedD.m[kD]) || 0;
+          copied++;
+          if (copied >= DURMEMO_PERSIST_MAX) break;
+        }
+        if (!durMemoAt) durMemoAt = Date.now();
+      }
+    } catch (eDl) { /* 存坏了当没有 */ }
+  }
+  function durMemoSave(force) {
+    try {
+      if (!force && Date.now() - durMemoSavedAt < 10 * 1000) return;
+      durMemoSavedAt = Date.now();
+      var keysD = Object.keys(durMemo);
+      if (keysD.length > DURMEMO_PERSIST_MAX) {
+        var trimD = {};
+        for (var iD = 0; iD < keysD.length && iD < DURMEMO_PERSIST_MAX; iD++) trimD[keysD[iD]] = durMemo[keysD[iD]];
+        durMemo = trimD;
+      }
+      coda.storage.set(durMemoPersistKey(), JSON.stringify({ at: Date.now(), m: durMemo }));
+    } catch (eDs) { }
+  }
+  /** 补到时长了：让宿主重取一次列表行（它解码过的 Track 不会自己变），45 秒内只喊一次 */
+  var durNudgeAt = 0;
+  function durNudgeHost() {
+    var nowN = Date.now();
+    if (nowN - durNudgeAt < 45 * 1000) return;
+    durNudgeAt = nowN;
+    try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eN) { }
+  }
   // 5.5.1：整首歌在所有店面都查不到关系（跨区独占、下架、外区曲目）时记一笔，
   // 20 分钟内不再重复发批量请求——否则每次打开同一个歌单都要为这几首白等一次网络。
   var artNegCid = {};
@@ -4003,6 +4079,74 @@ module.exports.activate = function (coda) {
   }
   /** 3.4.2：目录 id 那一拨单独成函数——以前「没有目录 id 的曲目」会在这里直接 return，
    *  连按名字补 id 的机会都没有，那些歌手就永远点不动。 */
+  /** 5.6.7：列表行时长的最后一道保险。
+   *  网页 SSR 的曲目条目本来就没有 duration；榜单/推荐/歌单行又都可能走「落盘缓存」或
+   *  「宿主侧镜像」，到这一步还没时长的行，宿主那边就是一格空白或 0:00。
+   *  这里对整份列表做一次检查：缺时长的按 id 合并成【一次】批量请求（只要 durationInMillis），
+   *  收到就写回、落盘、并让宿主重取一次；预算内没回来也不要紧，后台跑完会自己补上。
+   *  命中 durMemo（上次已学到）的行是 0 请求。 */
+  async function ensureDurations(list, budgetMs) {
+    var arr = list || [];
+    if (!arr.length) return arr;
+    try { durMemoLoadSaved(); } catch (eEd0) { }
+    var miss = [];
+    for (var i0 = 0; i0 < arr.length; i0++) {
+      var sg0 = arr[i0];
+      if (!sg0 || Number(sg0.durationMs) > 0) continue;
+      var cid0 = (sg0.data && sg0.data.catalogId) || '';
+      if (!cid0) {
+        var raw0 = String(sg0.id || '');
+        if (/^\d+$/.test(raw0)) cid0 = raw0;
+      }
+      if (!cid0) continue;
+      var mem0 = Number(durMemo[cid0]) || 0;
+      if (mem0 > 0) { sg0.durationMs = mem0; sg0.duration = Math.round(mem0 / 1000 * 10) / 10; continue; }
+      miss.push({ s: sg0, cid: cid0 });
+    }
+    if (!miss.length) return arr;
+    var idsE = [], seenE = {};
+    for (var m0 = 0; m0 < miss.length; m0++) {
+      if (seenE[miss[m0].cid]) continue;
+      seenE[miss[m0].cid] = 1;
+      idsE.push(miss[m0].cid);
+    }
+    var fillE = (async function () {
+      var sfE = '';
+      try { sfE = await storefront(); } catch (eSfE) { sfE = ''; }
+      if (!sfE) return;
+      for (var c0 = 0; c0 < idsE.length; c0 += 100) {
+        var chunkE = idsE.slice(c0, c0 + 100);
+        try {
+          var jE = await api('/v1/catalog/' + sfE + '/songs', {
+            quiet: true,
+            query: { ids: chunkE.join(','), 'fields[songs]': 'name,durationInMillis' },
+          });
+          dataList(jE).forEach(function (row) {
+            var dE = Number((row && row.attributes && row.attributes.durationInMillis) || 0);
+            if (dE > 0) durMemo[String(row.id)] = dE;
+          });
+        } catch (eQE) { /* 这一批没回来就算了，下次再补 */ }
+      }
+      if (!durMemoAt) durMemoAt = Date.now();
+      var filledE = 0;
+      for (var k0 = 0; k0 < miss.length; k0++) {
+        var dF0 = Number(durMemo[miss[k0].cid]) || 0;
+        if (dF0 > 0 && !(Number(miss[k0].s.durationMs) > 0)) {
+          miss[k0].s.durationMs = dF0;
+          miss[k0].s.duration = Math.round(dF0 / 1000 * 10) / 10;
+          filledE++;
+        }
+      }
+      durMemoSave();
+      if (filledE > 0) {
+        try { lgWarn('AM 时长：补 ' + filledE + ' 首（缺 ' + miss.length + '，请求 ' + Math.ceil(idsE.length / 100) + ' 次）'); } catch (eLgE) { }
+        durNudgeHost();
+      }
+    })();
+    try { await raceMs(fillE, budgetMs || 900, null); } catch (eEE) { }
+    return arr;
+  }
+
   async function artistIdsByCid(need, list) {
     // 先看记忆里有没有（内存 30 分钟；重启后先用落盘那份 7 天的）
     artMemoLoadSaved();
@@ -4021,7 +4165,10 @@ module.exports.activate = function (coda) {
       // 5.2.8：专辑 id 也一并看记忆；两边都齐的行不用再发请求
       var alb0 = albumById[cid0];
       if (alb0 && alb0.id) albumFillSong(need[n0].song, alb0.id, alb0.name);
-      if (okA && albumHasId(need[n0].song)) continue;
+      // 5.6.4：时长同理，记忆里有就直接写回，不为一首歌再问一次网络
+      var dm0 = Number(durMemo[cid0]) || 0;
+      if (dm0 > 0 && !(Number(need[n0].song.durationMs) > 0)) need[n0].song.durationMs = dm0;
+      if (okA && albumHasId(need[n0].song) && Number(need[n0].song.durationMs) > 0) continue;
       rest.push(need[n0]);
     }
     need = rest;
@@ -4038,7 +4185,13 @@ module.exports.activate = function (coda) {
       try {
         var json = await api('/v1/catalog/' + storeSf + '/songs', {
           quiet: true,
-          query: { ids: ids.join(','), include: 'artists,albums' },
+          // 5.6.5：专辑关系整包带 artwork/各种 url，实测 4 个 id 就要 166KB；只要名字后 14KB。
+          // 这一发在列表页第一屏的关键路径上，包一大就等于页面慢一拍。
+          query: {
+            ids: ids.join(','), include: 'artists,albums',
+            'fields[songs]': 'name,artistName,artwork,durationInMillis,isrc',
+            'fields[albums]': 'name',
+          },
         });
         dataList(json).forEach(function (row) {
           var rid = String(row.id);
@@ -4048,6 +4201,12 @@ module.exports.activate = function (coda) {
               return { id: String(a.id), name: (a.attributes && a.attributes.name) || '' };
             });
             artMemo[rid] = byCid[rid];
+          }
+          // 5.6.4：同一发的 attributes 里就带 durationInMillis，收下来给列表行显示时长
+          var dmRow = Number((row.attributes && row.attributes.durationInMillis) || 0);
+          if (dmRow > 0) {
+            if (!durMemoAt || Date.now() - durMemoAt > ARMEMO_TTL_MS) { durMemo = {}; durMemoAt = Date.now(); }
+            durMemo[rid] = dmRow;
           }
           var albRel = row.relationships && row.relationships.albums && row.relationships.albums.data;
           if (albRel && albRel.length && albRel[0].id) {
@@ -4078,11 +4237,15 @@ module.exports.activate = function (coda) {
     }
     artMemoSave();
     try { albumMemoSave(); } catch (eAlbSave) { }
+    var durFilledN = 0;
     for (var k = 0; k < need.length; k++) {
       var fixed = byCid[need[k].cid];
       if (fixed && fixed.length && fixed[0].id) need[k].song.artists = artKeepHan(need[k].song.artists, fixed);
       var albF = albumById[need[k].cid];
       if (albF && albF.id) albumFillSong(need[k].song, albF.id, albF.name);
+      // 5.6.4：时长回填（行上原本是 undefined，宿主那边直接画成 0:00）
+      var dmF = Number(durMemo[need[k].cid]) || 0;
+      if (dmF > 0 && !(Number(need[k].song.durationMs) > 0)) { need[k].song.durationMs = dmF; durFilledN++; }
       // 5.5.1：两个店面都没给出任何关系 → 记负缓存，20 分钟内别再问
       if (!fixed && !(albF && albF.id)) {
         try {
@@ -4092,6 +4255,10 @@ module.exports.activate = function (coda) {
         } catch (eNeg) { /* 记不上不影响正确性 */ }
       }
     }
+    // 5.6.6：时长落盘（下次启动同步可用），并且这一批真的补到了就喊宿主重取，
+    // 否则超预算的那一次只能让行一直停在 0:00（宿主手里那份 Track 不会自己更新）。
+    durMemoSave();
+    if (durFilledN > 0) durNudgeHost();
     return true;
   }
 
@@ -4113,7 +4280,8 @@ module.exports.activate = function (coda) {
       var hasId = s.artists && s.artists.length && s.artists[0] && catalogArtistId(s.artists[0].id);
       // 5.2.8：专辑 id 和艺人 id 一起补——只缺专辑 id 的行同样要进这一批，
       // 否则歌单/榜单里点开播放页时封面永远不可点（跳不了专辑页）。
-      if (hasId && albumHasId(s)) continue;
+      // 5.6.4：时长也同样——网页 SSR 的歌曲行 duration 是 null，不排进来就永远显示 0:00。
+      if (hasId && albumHasId(s) && Number(s.durationMs) > 0) continue;
       var cid = (s.data && s.data.catalogId) || '';
       if (!cid) {
         var raw = String(s.id || '');
@@ -4808,17 +4976,22 @@ module.exports.activate = function (coda) {
       // 给一个名字兜底 id，宿主那一行的封面和专辑名才能点；打开时按名字现查。
       albRef = { id: synthAlbumId(albRef.name, a.artistName), name: albRef.name };
     }
-    return zhLocalize({
+    var durMsRaw = Number(a.durationInMillis) || 0;
+    var outSong = {
       id: songId,
       title: a.name || '',
       artists: relArtists(item),
       album: albRef,
-      durationMs: a.durationInMillis || undefined,
+      durationMs: durMsRaw > 0 ? durMsRaw : undefined,
+      // 5.6.9：秒数也带一份。宿主不同构建按 durationMs 取（1.7.0），
+      // 但列表面板另有按「秒」读的版本；两处都给，哪边都能算对时长。
+      duration: durMsRaw > 0 ? Math.round(durMsRaw / 100) / 10 : undefined,
       isrc: sIsrc,
       // 5.3.0：尺寸交给 coverPx() 统一定，播放页和列表行拿到的是同一张图。
       coverUrl: resolveArtwork(a.artwork),
       data: data,
-    }, songId, sIsrc);
+    };
+    return zhLocalize(outSong, songId, sIsrc);
   }
 
   function descriptionOf(d) {
@@ -6657,11 +6830,14 @@ module.exports.activate = function (coda) {
     } catch (e) { out = []; }
     if (out.length < need) {
       try {
-        var pub = await browseSongs();
+        // 5.6.5：没有网页货架缓存时用榜单 API 补（几十 KB），别再为这 12 首去拉 2.2MB SSR
+        var pub = browseSectionsCached() ? await browseSongs() : (await chartCards()).songs;
         out = out.concat(pub || []);
       } catch (e2) { /* 公开货架拿不到就用推荐里的那些 */ }
     }
     out = dedupById(out);
+    // 5.6.7：推荐/货架行本来可能没有时长（SSR 那批），交付前统一补一次，补到就落盘
+    try { await ensureDurations(out, 700); } catch (eED6) { }
     homeSongsCache = { at: now, items: out };
     return out;
   }
@@ -7038,15 +7214,17 @@ module.exports.activate = function (coda) {
     var tKw = 0;
     if (out.length < 8) {
       var tKw0 = Date.now();
-      var kwGot = await mapLimit(TOPUP_KEYWORDS, 8, function (kw) {
+      // 5.6.5：这 10 个词是全量搜索，冷启动实测 3 秒（真机更慢）。给 700ms 软预算，
+      // 到点先用已经回来的词，剩下的丢后台跑完下次直接用 —— 一行歌单不该等三个往返。
+      var kwGot = await raceMs(mapLimit(TOPUP_KEYWORDS, 8, function (kw) {
         return api('/v1/catalog/' + sf + '/search', {
           quiet: true, timeout: 5000,
           query: { types: 'playlists', term: kw, limit: '10' },
         }).then(function (j) {
           return ((((j || {}).results || {}).playlists) || {}).data || [];
         }).catch(function () { return []; });
-      });
-      for (var k = 0; k < kwGot.length; k++) {
+      }), 700, []).catch(function () { return []; });
+      for (var k = 0; k < (kwGot || []).length; k++) {
         var krows = kwGot[k] || [];
         for (var m = 0; m < krows.length && out.length < want; m++) if (push(krows[m])) kwN++;
       }
@@ -7562,7 +7740,9 @@ module.exports.activate = function (coda) {
   // 1.6.1：原来并发 12，20 个词要两轮往返，冷启动实测 2.4 秒。
   // 提到 20（一次全发）并把单请求 limit 收到 10（探索页每行最多 12 条，够用），
   // 冷启动从两轮变一轮，网络包也小一圈。
-  var KW_CONCURRENCY = 20;
+  // 5.6.5：20 个并发在蜂窝上会把带宽全占满，其他页面（搜索/详情/播放）跟着一起慢。
+  // 收到 8：整体仍是一轮多、两轮内跑完，但不再把首屏十几秒的带宽吃干净。
+  var KW_CONCURRENCY = 8;
   var kwPending = null;
 
   /** 「歌单」卡片（浏览货架 / 曲风货架 / 关键词货架三处共用同一形状） */
@@ -7632,7 +7812,25 @@ module.exports.activate = function (coda) {
       shelfArmRefresh(sf);
       return kwSecsCache.sections;
     }
-    return await kwSearchAll(sf);
+    // 5.6.5：冷启动（没有落盘关键词货架）时不再当场跑这 20 个词。
+    // 真机日志「关键词搜索用时 12726ms」那一段，正是用户点搜索/进详情/开播的同一时间窗：
+    // 它们把带宽和账号配额全占了，别的页面自然一卡一卡。现在延到开机 6 秒后再跑，
+    // 跑完 changed() 让探索页把行补上（网页货架本来就够首屏）。
+    kwArmCold(sf);
+    return [];
+  }
+
+  var kwColdArmed = 0;
+  function kwArmCold(sf) {
+    if (kwColdArmed && Date.now() - kwColdArmed < 10 * 60 * 1000) return;
+    kwColdArmed = Date.now();
+    if (typeof setTimeout !== 'function') return;
+    var wait = Math.max(1500, 6000 - (Date.now() - bootAt));
+    setTimeout(function () {
+      kwSearchAll(sf).then(function (rows) {
+        if (rows && rows.length && pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } }
+      }).catch(function () { });
+    }, wait);
   }
 
   /** 5.6.2：关键词货架的后台换新排到开机 18 秒后；一次会话只排一次。 */
@@ -7745,6 +7943,14 @@ module.exports.activate = function (coda) {
     var tWeb = Date.now();
     // 关键词货架和网页抓取互不依赖，先发出去，边抓 HTML 边等它
     var kwTask = keywordPlaylistSections().catch(function () { return []; });
+    // 5.6.5：这 20 个关键词搜索真机实测 12.7 秒（「AM 货架：关键词搜索用时 12726ms」），
+    // 以前首屏要等它们全部回来才交页面，推荐/探索页就一直是空白转圈。
+    // 网页货架本身已经够一整页内容，关键词那几行等它到了再并进来（changed() 让宿主重取）。
+    var kwMergeLater = function () {
+      kwTask.then(function (ks) {
+        if (ks && ks.length) kwMergeIntoBrowse(ks);
+      }).catch(function () { });
+    };
     for (var i = 0; i < candidates.length; i++) {
       try {
         var res = await coda.net.fetch(candidates[i], { timeout: 12000 });
@@ -7774,6 +7980,14 @@ module.exports.activate = function (coda) {
       } catch (e1) { }
     }
     // 1.3.8：网页货架之外再补歌单货架（去重靠 browseShelves/browsePlaylists 的 dedupById）
+    // 5.6.5：网页货架已经有内容时不再等关键词（真机 12.7s），直接交页面；
+    // 关键词/曲风货架到齐后在后台并进缓存并喊宿主重取，行数是「慢慢长出来」而不是「一直空着」。
+    if (sections.length) {
+      kwMergeLater();
+      try { coda.log.info('AM 货架：网页货架 ' + sections.length + ' 条，用时 ' + (Date.now() - tWeb) + 'ms（关键词后台补）'); } catch (e8) { }
+      browseCommit(sections, sf, ep0);
+      return sections;
+    }
     try {
       var ks = await kwTask;
       if (ks.length) sections = sections.concat(ks);
@@ -7813,8 +8027,19 @@ module.exports.activate = function (coda) {
     var cd = item.contentDescriptor || {};
     var id = (cd.identifiers && cd.identifiers.storeAdamID) || String(item.id);
     var artist = (item.subtitleLinks && item.subtitleLinks[0] && item.subtitleLinks[0].title) || item.artistName || '';
-    // 时长对跨源匹配很关键，SSR 里可能挂在 item 或 contentDescriptor 上
-    var dur = Number(item.duration || cd.duration || 0);
+    // 时长对跨源匹配很关键，SSR 里可能挂在 item 或 contentDescriptor 上。
+    // 5.6.4：实测网页 SSR 的 trackLockup 给的是 "duration":null，所以这里还要认
+    // durationInMillis、"3:45" 这种文本，最后交给 catalog 批量补（见 durMemo）。
+    var dur = Number(item.duration || cd.duration || item.durationInMillis || cd.durationInMillis || 0);
+    if (!(dur > 0)) {
+      var durTxt = item.durationText || (item.tertiaryLinks && item.tertiaryLinks[0] && item.tertiaryLinks[0].title) || '';
+      var mDur = /^(\d+):(\d{2})$/.exec(String(durTxt || '').trim());
+      if (mDur) dur = (Number(mDur[1]) * 60 + Number(mDur[2])) * 1000;
+    }
+    if (!(dur > 0)) {
+      try { durMemoLoadSaved(); } catch (eDl2) { }
+      try { dur = Number(durMemo[String(id)]) || 0; } catch (eDm) { }
+    }
     // 5.5.0：探索页货架是网页 SSR 抓来的，只有艺人**名字**、没有 id，宿主那行歌手名
     // 点了没反应。先按名字记忆（30 天落盘）同步补一次，命中就零请求；
     // 专辑 id 同理，能用记忆里的就补上。
@@ -7840,6 +8065,90 @@ module.exports.activate = function (coda) {
       out.push(x);
     }
     return out;
+  }
+
+  /** 5.6.5：榜单 API 版的「歌单/歌曲卡片」。网页 browse 是 2.2MB 的 SSR，冷启动要 1.7~3s；
+   *  首页/推荐页其实只需要几十张歌单卡 + 十来首歌，用 /v1/catalog/{sf}/charts 一句话就够，
+   *  实测整个响应 ~50KB、几百毫秒。网页货架留给「探索」页那套分类行（那里才需要 SSR 的策展结构）。 */
+  var chartCardsMemo = null;   // { at, sf, playlists, songs }
+  var CHART_CARDS_KEY = 'am:charts:v1';
+  var CHART_PERSIST_TTL_MS = 12 * 60 * 60 * 1000;
+  var chartCardsLoading = null;
+  var chartSavedAt = 0;
+  /** 落盘的榜单卡片（上次启动那批）。有就直接画，别让首屏等网络。 */
+  function chartCardsSaved(sf) {
+    if (chartCardsMemo && chartCardsMemo.sf === sf && chartCardsMemo.playlists.length) return chartCardsMemo;
+    if (!chartSavedAt) {
+      chartSavedAt = 1;
+      try {
+        var raw = JSON.parse(coda.storage.get(CHART_CARDS_KEY, 'null'));
+        if (raw && raw.playlists && raw.playlists.length && Date.now() - (raw.at || 0) < CHART_PERSIST_TTL_MS && (!raw.sf || raw.sf === sf)) {
+          chartCardsMemo = { at: 0, sf: raw.sf || sf, playlists: raw.playlists, songs: raw.songs || [] };
+        }
+      } catch (e) { /* 存坏了当没有 */ }
+    }
+    return (chartCardsMemo && chartCardsMemo.playlists.length) ? chartCardsMemo : null;
+  }
+  function chartCardsSave(sf) {
+    try {
+      if (!chartCardsMemo || !chartCardsMemo.playlists.length) return;
+      coda.storage.set(CHART_CARDS_KEY, JSON.stringify({ at: chartCardsMemo.at || Date.now(), sf: sf || chartCardsMemo.sf || '', playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs || [] }));
+    } catch (e) { }
+  }
+  async function chartCards() {
+    var sf = await storefront();
+    if (chartCardsMemo && chartCardsMemo.sf === sf && chartCardsMemo.at && Date.now() - chartCardsMemo.at < 3 * 60 * 1000) {
+      return { playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs };
+    }
+    // 5.6.5：有上次落盘的就先交，后台换新（换完 changed() 让宿主取新的）
+    var saved = chartCardsSaved(sf);
+    if (saved && Date.now() - (saved.at || 0) > 3 * 60 * 1000) {
+      saved.at = Date.now();      // 先别重复排队
+      chartFetch(sf).then(function () { if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } } }).catch(function () { });
+      return { playlists: saved.playlists, songs: saved.songs };
+    }
+    if (chartCardsLoading) return chartCardsLoading;
+    chartCardsLoading = chartFetch(sf);
+    try { return await chartCardsLoading; } finally { chartCardsLoading = null; }
+  }
+
+  async function chartFetch(sf) {
+    var empty = { playlists: [], songs: [] };
+    var secs = [];
+    try { secs = await regionChartSections(); } catch (e) { secs = []; }
+    var pl = [], sg = [];
+    for (var i = 0; i < secs.length; i++) {
+      var items = secs[i].items || [];
+      for (var j = 0; j < items.length; j++) {
+        var k = browseKind(items[j]);
+        if (k === 'playlist') pl.push(browsePlaylist(items[j]));
+        else if (k === 'song') sg.push(browseSong(items[j]));
+      }
+    }
+    pl = dedupById(pl); sg = dedupById(sg);
+    if (pl.length || sg.length) {
+      chartCardsMemo = { at: Date.now(), sf: sf, playlists: pl, songs: sg };
+      chartCardsSave(sf);
+    }
+    if (!pl.length && !sg.length) return empty;
+    return { playlists: pl, songs: sg };
+  }
+
+  /** 手上（内存/落盘）已有的网页货架，不发网络。没有就返回 null。 */
+  function browseSectionsCached() {
+    try { browseLoadSaved(); } catch (e) { }
+    if (browseCache && browseCache.sections && browseCache.sections.length) return browseCache.sections;
+    return null;
+  }
+
+  function playlistsFromSections(secs) {
+    var out = [];
+    (secs || []).forEach(function (s) {
+      (s.items || []).forEach(function (it) {
+        if (browseKind(it) === 'playlist') out.push(browsePlaylist(it));
+      });
+    });
+    return dedupById(out);
   }
 
   async function browsePlaylists() {
@@ -8432,7 +8741,7 @@ module.exports.activate = function (coda) {
     delete d.own[String(keyOf(pl) || '')];
     localLibFlush();
   }
-  function localOwnDetail(id) {
+  async function localOwnDetail(id) {
     var d = localLibData();
     var o = d.own[id];
     if (!o) throw coda.sources.error('not-found', '这个本地歌单已经不在了');
@@ -8444,6 +8753,7 @@ module.exports.activate = function (coda) {
       return one;
     });
     var row = localOwnObject(o);
+    try { await ensureDurations(rows, 600); } catch (eED8) { }
     return {
       playlist: row,
       songs: rows,
@@ -15720,11 +16030,17 @@ module.exports.activate = function (coda) {
     }
     var json = await api('/v1/catalog/' + sf + '/search', {
       coldProbe: true,   // 5.6.2：搜索是用户在等的，允许穿一次限流冷却
+      // 5.6.5：四类全量属性回来 80~120KB，首屏搜索光下载就要多等半秒。
+      // 行上真正用到的只有这些字段（时长还要拿来跨源匹配），其余一律不收。
       query: {
         term: kw,
         types: 'songs,albums,artists,playlists',
         limit: String(limit),
         offset: String(offset),
+        'fields[songs]': 'name,artistName,artwork,durationInMillis,isrc',
+        'fields[albums]': 'name,artistName,artwork,releaseDate,trackCount',
+        'fields[artists]': 'name,artwork',
+        'fields[playlists]': 'name,artwork,curatorName',
       },
     });
     var blocks = searchBlocksOf(json);
@@ -15998,8 +16314,24 @@ module.exports.activate = function (coda) {
         return slice(flat);
       }
       if (norm === 'recommended' || norm.indexOf('推荐歌单') === 0 || norm.indexOf('推薦歌單') === 0) {
-        var recs0 = await recommendationItems();
-        var recPl0 = recs0.filter(function (c) { return c.type === 'playlists'; }).map(playlist);
+        // 5.6.5：这一行以前是「账号推荐 → 没有就 catalogTopPlaylists（榜单 + 10 个关键词补位）」，
+        // 冷启动点开「推荐歌单 >」实测 4.9 秒、12 个请求。榜单卡片现在有落盘（chartCardsSaved），
+        // 有缓存就直接交，账号推荐（已登录时才有）在前面补几张，谁都没有才去问网络。
+        var recPl0 = [];
+        var cachedCards = chartCardsSaved(sfNowSync());
+        if (hasSession()) {
+          try {
+            var recs0 = await raceMs(recommendationItems(), 400, []);
+            recPl0 = (recs0 || []).filter(function (c) { return c.type === 'playlists'; }).map(playlist);
+          } catch (eR0) { recPl0 = []; }
+        }
+        if (!recPl0.length && cachedCards && cachedCards.playlists.length) {
+          recPl0 = cachedCards.playlists.slice();
+        }
+        if (cachedCards && cachedCards.playlists.length && recPl0.length) {
+          // 账号推荐在前，榜单补充在后面（去重）
+          recPl0 = dedupById(recPl0.concat(cachedCards.playlists));
+        }
         if (!recPl0.length) {
           var topPl0 = await catalogTopPlaylists(20).catch(function () { return []; });
           recPl0 = topPl0.map(playlist);
@@ -16101,7 +16433,29 @@ module.exports.activate = function (coda) {
   }
 
   async function exploreRowsBuild(mode) {
-    var secs = await browseShelves().catch(function () { return []; });
+    // 5.6.5：探索页首开不再死等 2.2MB 的网页货架（实测 3.9s）。
+    // ① 内存/落盘里有货架（正常情况）→ 0ms 直接用；
+    // ② 首启没有 → 先用榜单 API 的几十张歌单立刻铺出行（几百毫秒），
+    //    网页货架在后台抓，抓到写盘 + changed()，下次进探索页就是真·分类名。
+    var secs = browseSectionsCached();
+    if (!secs || !secs.length) {
+      var ccE = null;
+      try { ccE = await chartCards(); } catch (eCc) { ccE = null; }
+      secs = (ccE && ccE.playlists && ccE.playlists.length)
+        ? [{ title: '热门歌单', items: ccE.playlists.slice(0, 24) }]
+        : [];
+      if (secs.length) {
+        try {
+          setTimeout(function () {
+            fetchBrowseSections().then(function () {
+              if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (eC1) { } }
+            }).catch(function () { });
+          }, 80);
+        } catch (eC2) { }
+      } else {
+        secs = await browseShelves().catch(function () { return []; });
+      }
+    }
     var hant = isHantSf(browseSfTag() || sfNowSync());
     var rowTitle = function (s) { return hant ? hantWord(s) : s; };
     var rows = [{ id: 'recommended', title: rowTitle('推荐歌单'), tier: 'recommended' }];
@@ -16404,7 +16758,14 @@ module.exports.activate = function (coda) {
               var fill = await api('/v1/catalog/' + sf + '/songs', {
                 quiet: true,
                 // 5.5.0：搜索结果的曲目也带上 albums 关系，宿主那边点封面/专辑名要能进专辑页
-                query: { ids: ids.join(','), include: 'artists,albums' },
+                // 5.6.5：专辑关系只要名字（166KB → 14KB），并顺手写进专辑/时长记忆——
+                // 以前这里补完艺人 id 就走人，紧接着 hydrateArtistIds 又为同一批 id 发一次
+                // 一模一样的请求（真机搜索 8 个请求里有两个是这个），白多一跳 500ms。
+                query: {
+                  ids: ids.join(','), include: 'artists,albums',
+                  'fields[songs]': 'name,artistName,artwork,durationInMillis,isrc',
+                  'fields[albums]': 'name',
+                },
               });
               var byId = {};
               // 3.0.0：补回来的艺人关系同时写进艺人记忆。以前这一步只用于本次结果，
@@ -16415,6 +16776,15 @@ module.exports.activate = function (coda) {
                 if (one && one.artists && one.artists.length && catalogArtistId(one.artists[0].id)) {
                   artMemo[String(r.id)] = one.artists;
                 }
+                // 5.6.5：专辑 id/名与时长也记下来，hydrateArtistIds 那边就整段跳过
+                try {
+                  if (one && one.album && one.album.id) albumById[String(r.id)] = { id: String(one.album.id), name: one.album.name || '' };
+                  var dmOne = Number(one && one.durationMs) || 0;
+                  if (dmOne > 0) {
+                    if (!durMemoAt || Date.now() - durMemoAt > ARMEMO_TTL_MS) { durMemo = {}; durMemoAt = Date.now(); }
+                    durMemo[String(r.id)] = dmOne;
+                  }
+                } catch (eMem) { }
               });
               items = items.map(function (x) {
                 var f = byId[x.id];
@@ -17351,7 +17721,9 @@ module.exports.activate = function (coda) {
         async getRecommendedSongs() {
           var parts = await Promise.all([recommendationItems(), browseSongs()]);
           var recSg = parts[0].filter(function (c) { return c.type === 'songs'; }).map(song);
-          return await hydrateArtistIds(dedupById(recSg.concat(parts[1])));
+          var sgRec = await hydrateArtistIds(dedupById(recSg.concat(parts[1])));
+          try { await ensureDurations(sgRec, 400); } catch (eED7) { }
+          return sgRec;
         },
       },
 
@@ -17372,10 +17744,14 @@ module.exports.activate = function (coda) {
           // 公开编辑货架不依赖登录，先拿它打底。登录过期、推荐接口 401、网络抖一下，
           // 都不该让整页变成「无内容」——那正是旧版直接抛 auth-required 的后果。
           // 三段取数互不依赖，一起发：原来是 browse → rec → songs 串行，首屏得等三个往返。
-          var pubP = browsePlaylists().catch(function (e) {
-            lgWarn('AM home browse failed:', e && e.code, e && e.message);
-            return [];
-          });
+          var haveWebSecs = browseSectionsCached();
+          // 5.6.5：有网页货架缓存（探索页已经抓过）就用它，零网络；没有就走榜单 API，
+          // 首页不再等 2.2MB 的 SSR（真机冷启动那份 HTML 要 1.7~3s）。
+          var pubP = (haveWebSecs ? Promise.resolve(playlistsFromSections(haveWebSecs)) : chartCards().then(function (x) { return x.playlists; }))
+            .catch(function (e) {
+              lgWarn('AM home browse failed:', e && e.code, e && e.message);
+              return [];
+            });
           // 1.0.1：换区时账号推荐（永远按账号地区）会让整页看起来还是原区，直接跳过
           var recP = (hasSession() && !REGION_OVERRIDE) ? recommendationItems().catch(function (e) {
             lgWarn('AM home rec failed:', e && e.code, e && e.message);
@@ -17512,6 +17888,7 @@ module.exports.activate = function (coda) {
               lgWarn('AM 榜单页：' + id + ' ' + songsC.length + ' 首 · ' + (Date.now() - tChart0) + 'ms' +
                 (chartFresh ? '（落盘秒开·后台换新）' : (savedC ? '（落盘兜底可用）' : '')) + '｜取数 ' + (tChart1 - tChart0) + ' · 套名 ' + (tChart2 - tChart1) + ' · 补全');
             } catch (eCt) { }
+            try { await ensureDurations(songsC, 400); } catch (eED5) { }
             return { playlist: pvC, songs: songsC, isLiked: false, isSubscribed: false, isOwned: false };
           }
           if (id.indexOf('pl.') === 0) {
@@ -17644,6 +18021,7 @@ module.exports.activate = function (coda) {
             // 只能走 isSubscribed，isLiked 必须为假，否则刚收藏成功星就点不动了。
             plOut.isLiked = false;
             plOut.data._liked = false;   // 宿主会把它并入 pluginData，顺手洗掉列表阶段留下的旧标记
+            try { await ensureDurations(songsCat, 1200); } catch (eED1) { }
             return {
               playlist: plOut,
               songs: songsCat,
@@ -17745,6 +18123,7 @@ module.exports.activate = function (coda) {
           var songsLib = tracks.map(song);
           // 星和歌手 id 写的是不同字段，一起等就行（各一次往返，不再叠加）
           await Promise.all([markLiked(songsLib, fav), hydrateArtistIds(songsLib)]);
+          try { await ensureDurations(songsLib, 1000); } catch (eED2) { }
           var likedLibOut = plLib.isLiked === true;
           var ownedLibOut = !!((plLib.data && plLib.data.canEdit) || false);
           // 1.7.4：这个 p. 歌单还不在资料库里（刚被取消收藏）就不能再报「已收藏」，
@@ -17842,6 +18221,7 @@ module.exports.activate = function (coda) {
           // 从这些曲目进播放页后点封面回不到专辑页。这一页的专辑 id 是确定的，直接补齐。
           for (var iAlb = 0; iAlb < songsOut.length; iAlb++) albumFillSong(songsOut[iAlb], id, out.title || out.name);
           try { out.isLiked = await pLiked; } catch (e3) { }
+          try { await ensureDurations(songsOut, 500); } catch (eED3) { }
           return { album: out, songs: songsOut };
         },
 
@@ -17978,7 +18358,9 @@ module.exports.activate = function (coda) {
             try { artistSongs(id, 20, 0).catch(function () { return []; }); } catch (ePf) { }
           }
           try { lgWarn('AM 艺人页字标：' + (out.name || id) + (out.logoUrl ? (' 带字标 · 照片地址' + (out.coverUrl.indexOf('coda-logo') >= 0 ? '含字标参数' : '缺字标参数')) : ' 无字标（这个艺人没有官方字标）')); } catch (eLg3) { }
-          return { artist: out, songs: (await hydrateArtistIds(tracks.slice(0, 20).map(song))) };
+          var sgArt = await hydrateArtistIds(tracks.slice(0, 20).map(song));
+          try { await ensureDurations(sgArt, 400); } catch (eED4) { }
+          return { artist: out, songs: sgArt };
         },
 
         /** 艺人页「全部歌曲」的分页入口（详情里的 songs 关系只带一页） */
@@ -18840,7 +19222,11 @@ module.exports.activate = function (coda) {
     // 各自独立的 tier，再让宿主重取一次，首屏就是一个个分类，不用先点「编辑精选」。
     // 探索页的行结构只认静态 shelves：分类表已经在上面的缓存里铺好了。
     // 这里等货架抓完再刷一次，把新分类写回缓存、并让宿主重取内容（首启还没有缓存时靠这一下）。
+    // 5.6.5：分类表从落盘里已经铺好了（exploreShelfList 有分类），开机就不要再抓一次 2.2MB
+    // 的网页货架——那一次会和首屏的首张页抢带宽，实测把专辑/艺人页的每发请求从 200ms 拖到 400~900ms。
+    // 只有首启（还没有落盘分类）才在开机后抓一次。
     setTimeout(function () {
+      if (exploreShelfList.length > 1) return;
       EXPLORE_CAPS.getShelves().then(function (rows) {
         exploreShelfSync(rows);
         exploreCacheSave(rows);
