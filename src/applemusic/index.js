@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.4';
+var PLUGIN_VERSION = '5.8.5';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2286,7 +2286,12 @@ module.exports.activate = function (coda) {
    *  冷却一结束宿主又整页重取，于是「限流 → 冷却 → 再限流」死循环，用户看到的就是
    *  探索页那句「加载失败 · Apple 限流冷却中」。这里给所有请求排队：
    *  最多 3 个并发、相邻两次至少隔 90ms（冷却期内收紧成 1 并发 400ms）。 */
-  var PACE_MAX = 3, PACE_GAP = 90, PACE_GAP_COLD = 400, PACE_BACK_PROMOTE = 1500;
+  // 5.8.5：开机前 10 秒原来把【所有】请求的间隔都放宽到 300ms，用户点开一个歌单 7 跳就要干等 2 秒。
+  //   实测 429 是「探索页 20 个货架一次性泼出去」打出来的，属于后台车道；前台是用户正在等的那一两跳。
+  //   现在分开：前台（用户可感知）120ms，后台（预热/货架/索引）沿用 300ms，Apple 侧的总速率没有变化。
+  // 5.8.5：突发通道最多同时 6 条（艺人字标六区这类一次性的并行探测），超出的落回节流队列
+  var BURST_MAX = 6, burstActive = 0;
+  var PACE_MAX = 3, PACE_GAP = 90, PACE_GAP_WARM = 120, PACE_GAP_COLD = 400, PACE_BACK_PROMOTE = 1500;
   var paceActive = 0, paceQueue = [], paceLastAt = 0, paceTimer = null;
   /* 3.0.0 双车道：3.0.0 之前前后台共用一条 FIFO 队列，探索页那 20 个关键词货架请求
    *  一占，用户紧接着敲的搜索、刚点开的歌单全排在它们后面「一条一条等发」。真机表现就是
@@ -2295,27 +2300,20 @@ module.exports.activate = function (coda) {
   var paceBackActive = 0, paceBackQueue = [];
   function paceCold() { return !!(throttleUntil && Date.now() < throttleUntil); }
   function paceWarmup() { return Date.now() - bootAt < 10000; }
-  function paceGapMs() { return paceCold() ? PACE_GAP_COLD : (paceWarmup() ? 300 : PACE_GAP); }
+  function paceGapMs(back) { return paceCold() ? PACE_GAP_COLD : (paceWarmup() ? (back ? 300 : PACE_GAP_WARM) : PACE_GAP); }
   function pacePump() {
     if (!paceQueue.length && !paceBackQueue.length) return;
     var now = Date.now();
-    var wait = Math.max(0, paceLastAt + paceGapMs() - now);
-    if (wait > 0) {
-      if (!paceTimer) paceTimer = setTimeout(function () { paceTimer = null; pacePump(); }, wait);
-      return;
-    }
     var cold = paceCold();
-    var job = null, back = false;
-    if (paceQueue.length) job = paceQueue.shift();
-    else if (!cold && paceBackQueue.length) {
+    var back = false;
+    // 5.8.5：先把「下一条发谁」定下来，再按它的车道决定间隔——以前是先按全局间隔算等待，
+    //   前台排队时也被当成后台一样卡 300ms。
+    var job = paceQueue.length ? paceQueue[0] : null;
+    if (!job && !cold && paceBackQueue.length) {
       // 后台等太久（前台一直有活、用户反复搜索）就提级，别让探索页永远出不来
       var head = paceBackQueue[0];
-      if (now - (head.at || 0) >= PACE_BACK_PROMOTE) job = paceBackQueue.shift();
-      else if (paceActive < 2 && paceActive + paceBackActive < PACE_MAX) {
-        // 后台只在「前台一条都没排队、也还有空档」时才发；冷却期（吃过 429）完全停发
-        job = paceBackQueue.shift();
-        back = true;
-      }
+      if (now - (head.at || 0) >= PACE_BACK_PROMOTE) job = head;
+      else if (paceActive < 2 && paceActive + paceBackActive < PACE_MAX) { job = head; back = true; }
     }
     if (!job) {
       if (paceBackQueue.length && !paceTimer) {
@@ -2323,6 +2321,12 @@ module.exports.activate = function (coda) {
       }
       return;
     }
+    var wait = Math.max(0, paceLastAt + paceGapMs(back) - now);
+    if (wait > 0) {
+      if (!paceTimer) paceTimer = setTimeout(function () { paceTimer = null; pacePump(); }, wait);
+      return;
+    }
+    if (back) paceBackQueue.shift(); else paceQueue.shift();
     if (back) paceBackActive++; else paceActive++;
     paceLastAt = now;
     var done = function (ok, v) {
@@ -2365,6 +2369,15 @@ module.exports.activate = function (coda) {
     };
     if (opts.body) init.json = opts.body;
 
+    // 5.8.5：burst = 这几发是「一次性的并行探测」（艺人字标六区、跨区认身这类），
+    //   彼此不依赖、条数固定、也不在用户反复触发的热路径上。走节流队列会被 90~120ms 的
+    //   间隔串成一条线（六区就是多等 600~700ms），这里直接并发发出；吃过大 429 冷却期
+    //   照样排队，不多打 Apple 一秒。
+    if (opts.burst && !paceCold() && burstActive < BURST_MAX) {
+      burstActive++;
+      var finB = function () { burstActive--; };
+      return coda.net.fetch(BASE + path, init).then(function (rB) { finB(); return rB; }, function (eB) { finB(); throw eB; });
+    }
     return paced(function () { return coda.net.fetch(BASE + path, init); }, opts.back === 'hint' ? 'hint' : !!opts.back);
   }
 
@@ -2536,6 +2549,12 @@ module.exports.activate = function (coda) {
         throw noPrivError('当前账号没有资料库权限（未订阅或地区不支持）');
       }
     }
+    // 5.8.5：没有登录态时 /v1/me/* 一定 401/403，发出去只是白等一跳（真机 300~600ms），
+    //   回来还要触发一次 sessionAlive 探测（又一跳）。这里直接按「没权限」短路，
+    //   登录后走的仍是原来那条网络路径，行为不变。
+    if (!hasSession() && path.indexOf('/v1/me/') === 0) {
+      throw noPrivError('未登录，跳过需要登录态的接口');
+    }
     var res = await apiRaw(path, opts);
     if (res.ok && path.indexOf('/v1/me/library') === 0) {
       // 资料库读成功就是「有订阅」最硬的证据，记下来给设置页用，省一次探测
@@ -2563,7 +2582,7 @@ module.exports.activate = function (coda) {
         } catch (e) { /* 重试本身失败就按原结论走 */ }
       }
       // 再静默探一次店面接口，会话还活着就按网络错误报，别把人莫名其妙踢下线。
-      if ((res.status === 403 || res.status === 401) && await sessionAlive()) {
+      if (hasSession() && (res.status === 403 || res.status === 401) && await sessionAlive()) {
         if (res.status === 403) throw coda.sources.error('network', 'HTTP 403');
         // 401 但店面接口还通：多半是资料库这条链路的凭证没就绪，报网络错误让宿主重试，
         // 不乱提示重新登录。
@@ -6873,7 +6892,7 @@ module.exports.activate = function (coda) {
     // 六个区并发问，取列表里靠前且真有字标的那个：比挨个串行快六倍，
     // 没有字标的艺人最坏也就多花「一次请求」的时间。
     var jobs = sfs.map(function (sfOne) {
-      return apiRaw('/v1/catalog/' + sfOne + '/artists/' + id, { query: { extend: 'editorialArtwork' } })
+      return apiRaw('/v1/catalog/' + sfOne + '/artists/' + id, { query: { extend: 'editorialArtwork' }, burst: true })
         .then(function (r) { return r && r.ok ? r.text() : ''; })
         .then(function (t) {
           var j = t ? JSON.parse(t) : null;
@@ -18131,6 +18150,9 @@ module.exports.activate = function (coda) {
             //   ③ 锁完若真学到新名字，再重建一次歌曲（100 条 <1ms，艺人 id 走 artMemo 记忆，不再请求）。
             try { zhApplyRowNames(tracksCat); } catch (eZn0) { }
             var songsCat = tracksCat.map(song);
+            // 5.8.5：缺时长的批量补齐【提前到锁名/艺人补全之前】发起，和它们并发跑；
+            //   末尾只等它剩下的预算；锁名回来重建的那批按已落进 durMemo 的记忆零请求补齐。
+            var pDurCat = ensureDurations(songsCat, 1200).catch(function () { return null; });
             // 5.5.0：补全这一发**先发出去**，用这一版映射当种子——补到的东西会落进
             // artMemo / albumById / 专辑名倒排表；等锁名回来重建歌曲时，`song()` 直接
             // 从记忆里拿到专辑 id 和艺人 id，宿主那行的封面/专辑名/歌手名才可点。
@@ -18169,7 +18191,8 @@ module.exports.activate = function (coda) {
             // 只能走 isSubscribed，isLiked 必须为假，否则刚收藏成功星就点不动了。
             plOut.isLiked = false;
             plOut.data._liked = false;   // 宿主会把它并入 pluginData，顺手洗掉列表阶段留下的旧标记
-            try { await ensureDurations(songsCat, 1200); } catch (eED1) { }
+            try { await pDurCat; } catch (eED1) { }
+            if (!catLocked) { try { await ensureDurations(songsCat, 0); } catch (eED2) { } }
             return {
               playlist: plOut,
               songs: songsCat,
@@ -18469,6 +18492,9 @@ module.exports.activate = function (coda) {
             lgWarn('AM 艺人页：' + id + ' ' + ((item.attributes && item.attributes.name) || arName) + ' 打开正常 · ' + (Date.now() - tArt0) + 'ms' +
               (item.relationships && item.relationships.songs ? '（含歌曲关系）' : '（无歌曲关系）'));
           } catch (eL) { }
+          // 5.8.5：字标六区探测【先发出去】，和下面的取歌/补艺人/补时长并发跑，
+          //   原来它是串在取歌之后 await 的，白等一整轮（真机 300~700ms）。
+          var pLogoArt = artLogoEnsure(id, item).catch(function () { return null; });
           var tracks = item.relationships && item.relationships.songs && item.relationships.songs.data || [];
           if (!tracks.length) {
             // 老接口忽略 include 的情况，退一步单独问一次歌曲列表
@@ -18493,7 +18519,8 @@ module.exports.activate = function (coda) {
             } catch (eS2) { /* 搜不到就算了 */ }
           }
           // 5.2.2：字标兜底（Apple 偶尔不回 editorialArtwork，缺了整页没字标）
-          try { await artLogoEnsure(id, item); } catch (eLGe) { }
+          // 5.8.5：实例在上面已经并发发起，这里只等它落地
+          try { await pLogoArt; } catch (eLGe) { }
           var out = artist(item);
           // 1.5.6：艺人关注已整体移除，艺人页不再报关注态
           var albumsRel = item.relationships && item.relationships.albums && item.relationships.albums.data || [];
