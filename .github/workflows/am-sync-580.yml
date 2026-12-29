@@ -1,0 +1,38 @@
+name: 同步 Apple Music 5.8.0
+
+on:
+  push:
+    paths:
+      - .github/workflows/am-sync-580.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回同步包并校验
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/dZLu3YFW2e" -o /tmp/am580.zip
+          echo "0a55b7e1ac53fd209c974575b6bfebb9559a95c2bc7a77b363babdbb33593e8e  /tmp/am580.zip" | sha256sum -c -
+          unzip -oq /tmp/am580.zip -d .
+          test "$(sha256sum plugins/applemusic.codaplugin | cut -d' ' -f1)" = "6faa8569c82b651ff76fb8c390ce56a723c50bc1b3984fb2c846ff00fe2a06d4"
+          grep -q "var PLUGIN_VERSION = '5.8.0'" src/applemusic/index.js
+          node --check src/applemusic/index.js
+          python3 tools/build_index.py
+          git status --short
+
+      - name: 提交源码与成品包
+        run: |
+          set -euo pipefail
+          git config user.name "锅小洋"
+          git config user.email "guo20011026@gmail.com"
+          git add -A
+          git commit -m "Apple Music 5.8.0：艺人名全部可点（名字→目录 id 记忆 + 名字兜底 id），网页货架/榜单行补 id，兜底艺人页补真身与头像"
+          git rm -q .github/workflows/am-sync-580.yml
+          git commit -m "清理临时流水线（5.8.0 源码与成品包已同步）"
+          git push
