@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.1';
+var PLUGIN_VERSION = '5.8.2';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -5126,6 +5126,23 @@ module.exports.activate = function (coda) {
       type: 'playlist',
       data: { kind: kindOf(item) },
     };
+    // 5.8.2：歌单页头的小圆头像取 curator（策展人）的头像；Apple 编辑歌单的策展人
+    // 是「Apple Music 国语流行」这类机构号，一般带官方头像图
+    try {
+      var curRel = item.relationships && item.relationships.curator && item.relationships.curator.data;
+
+      var cur0 = curRel && curRel[0];
+      if (cur0) {
+        var curCov = resolveArtwork(cur0.attributes && cur0.attributes.artwork);
+        if (curCov) out.creatorAvatarUrl = curCov;
+        if (!out.creatorName && cur0.attributes && cur0.attributes.name) out.creatorName = cur0.attributes.name;
+      }
+      // 5.8.2：Apple 自家的机构策展人（「Apple Music」这类）多数不给头像，
+      // 页头就只剩一个灰色小人。拿不到合适头像时用苹果图标顶上，别留灰点。
+      if (!out.creatorAvatarUrl && /^Apple Music\b|^Apple\b/i.test(String(out.creatorName || a.curatorName || ''))) {
+        out.creatorAvatarUrl = APPLE_ICON_URL;
+      }
+    } catch (eCur) { }
     // 原版歌单页头的几行：最近修改时间、是否公开、能不能编辑 / 删除
     if (a.lastModifiedDate) out.lastModified = Date.parse(a.lastModifiedDate);
     if (a.dateAdded) out.data.dateAdded = a.dateAdded;
@@ -8433,6 +8450,9 @@ module.exports.activate = function (coda) {
   // favoriteChanges / playlistSubscriptions。所以「点了要亮、重开还在」只能插件自己记账：
   // Apple 侧写不进去时落到 coda.storage，读取时与 Apple 侧取并集。
   // 硬约束：判定为会员、或本地库为空的账号，走的分支与 1.6.9 完全相同，不新增任何请求。
+  // 5.8.2：策展人没有头像时的兜底（苹果官方 touch icon，稳定地址、无需鉴权）
+  var APPLE_ICON_URL = 'https://www.apple.com/apple-touch-icon.png';
+
   var LOCAL_PL_PREFIX = 'local.';          // 本地收藏的目录歌单 id 前缀
   var LOCAL_FAV_ID = 'local.fav';          // 本地「喜爱歌曲（本地）」系统歌单（非会员账号的喜欢列表入口，名字沿用 Apple 文案并标出本地）
   var LOCAL_OWN_PREFIX = 'local.own.';     // 本地新建的歌单 id 前缀
@@ -18044,7 +18064,8 @@ module.exports.activate = function (coda) {
               var inflP = plDetInflight[id];
               if (!inflP) {
                 inflP = (async function () {
-                  var json = await catalogFetch('playlists', id, { include: 'tracks' });
+                  var json = await catalogFetch('playlists', id, { include: 'tracks,curator' });
+
                   var it = dataList(json)[0] || pl;
                   // 用 catalogFetch 实际命中的店面拼补页地址，跨区歌单不会因为店面不同 404
                   var sfvCat = lastCatalogStorefront || await pSfCat || await storefront();
