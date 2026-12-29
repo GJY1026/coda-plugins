@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.5';
+var PLUGIN_VERSION = '5.8.6';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2289,8 +2289,6 @@ module.exports.activate = function (coda) {
   // 5.8.5：开机前 10 秒原来把【所有】请求的间隔都放宽到 300ms，用户点开一个歌单 7 跳就要干等 2 秒。
   //   实测 429 是「探索页 20 个货架一次性泼出去」打出来的，属于后台车道；前台是用户正在等的那一两跳。
   //   现在分开：前台（用户可感知）120ms，后台（预热/货架/索引）沿用 300ms，Apple 侧的总速率没有变化。
-  // 5.8.5：突发通道最多同时 6 条（艺人字标六区这类一次性的并行探测），超出的落回节流队列
-  var BURST_MAX = 6, burstActive = 0;
   var PACE_MAX = 3, PACE_GAP = 90, PACE_GAP_WARM = 120, PACE_GAP_COLD = 400, PACE_BACK_PROMOTE = 1500;
   var paceActive = 0, paceQueue = [], paceLastAt = 0, paceTimer = null;
   /* 3.0.0 双车道：3.0.0 之前前后台共用一条 FIFO 队列，探索页那 20 个关键词货架请求
@@ -2369,15 +2367,11 @@ module.exports.activate = function (coda) {
     };
     if (opts.body) init.json = opts.body;
 
-    // 5.8.5：burst = 这几发是「一次性的并行探测」（艺人字标六区、跨区认身这类），
-    //   彼此不依赖、条数固定、也不在用户反复触发的热路径上。走节流队列会被 90~120ms 的
-    //   间隔串成一条线（六区就是多等 600~700ms），这里直接并发发出；吃过大 429 冷却期
-    //   照样排队，不多打 Apple 一秒。
-    if (opts.burst && !paceCold() && burstActive < BURST_MAX) {
-      burstActive++;
-      var finB = function () { burstActive--; };
-      return coda.net.fetch(BASE + path, init).then(function (rB) { finB(); return rB; }, function (eB) { finB(); throw eB; });
-    }
+    // 5.8.6：突发通道撤销。5.8.5 让艺人字标的六区探测绕过节流直接并发 6 发，
+    //   真机上这几发会和艺人详情、队列刷新撞在同一秒里，Apple 直接回 429，
+    //   冷却期（30~110 秒）内所有请求一律报错 —— 表现就是「点歌手/专辑完全没反应」。
+    //   现在回到节流队列：六区仍是同时提交、只是按 90~120ms 的间隔发出去，
+    //   不再制造限流尖峰；早发的并发收益（和取歌/时长并行）保留。
     return paced(function () { return coda.net.fetch(BASE + path, init); }, opts.back === 'hint' ? 'hint' : !!opts.back);
   }
 
@@ -5101,10 +5095,11 @@ module.exports.activate = function (coda) {
       albRef = { id: synthAlbumId(albRef.name, a.artistName), name: albRef.name };
     }
     var durMsRaw = Number(a.durationInMillis) || 0;
+    var artOut = relArtists(item);
     var outSong = {
       id: songId,
       title: a.name || '',
-      artists: relArtists(item),
+      artists: artOut,
       album: albRef,
       durationMs: durMsRaw > 0 ? durMsRaw : undefined,
       // 5.6.9：秒数也带一份。宿主不同构建按 durationMs 取（1.7.0），
@@ -6889,33 +6884,32 @@ module.exports.activate = function (coda) {
     for (var iSf = 0; iSf < cand.length; iSf++) {
       if (cand[iSf] && sfs.indexOf(cand[iSf]) < 0) sfs.push(cand[iSf]);
     }
-    // 六个区并发问，取列表里靠前且真有字标的那个：比挨个串行快六倍，
-    // 没有字标的艺人最坏也就多花「一次请求」的时间。
-    var jobs = sfs.map(function (sfOne) {
-      return apiRaw('/v1/catalog/' + sfOne + '/artists/' + id, { query: { extend: 'editorialArtwork' }, burst: true })
-        .then(function (r) { return r && r.ok ? r.text() : ''; })
-        .then(function (t) {
-          var j = t ? JSON.parse(t) : null;
-          var it = j && dataList(j)[0];
-          return { sf: sfOne, lg: (it && artistLogo(it.attributes || {})) || '' };
-        })
-        .catch(function () { return { sf: sfOne, lg: '' }; });
-    });
-    var res = null;
-    try {
-      res = await Promise.race([Promise.all(jobs), new Promise(function (r) { setTimeout(function () { r(null); }, 4000); })]);
-    } catch (eAll) { res = null; }
-    if (res) {
-      for (var iRes = 0; iRes < res.length; iRes++) {
-        if (res[iRes] && res[iRes].lg) {
-          artLogoRemember(id, res[iRes].lg);
-          a.editorialArtwork = { musicContentColorLogoTrimmed: { url: res[iRes].lg } };
-          try { lgWarn('AM 字标：' + id + ' 由 ' + res[iRes].sf + ' 补回'); } catch (eLgl) { }
-          return;
+    // 5.8.6：六区改「按顺序问、命中即停」。以前是六个区一起发（并行 6 发），
+    //   真机上这 6 发会和艺人详情、队列刷新撞在同一秒里，直接吃 429，冷却期内整站报错；
+    //   而绝大多数艺人在当前区就有字标，第一发就命中——顺序问反而只花一跳。
+    //   只有「当前区没有」才继续问后面几个区，最坏六个区，全部打完记 7 天不再来。
+    var hitLg = '';
+    for (var iSf2 = 0; iSf2 < sfs.length; iSf2++) {
+      var sfOne2 = sfs[iSf2];
+      var lgOne = '';
+      try {
+        var rOne = await apiRaw('/v1/catalog/' + sfOne2 + '/artists/' + id, { query: { extend: 'editorialArtwork' } });
+        if (rOne && rOne.ok) {
+          var jOne = JSON.parse((await rOne.text()) || 'null');
+          var itOne = jOne && dataList(jOne)[0];
+          lgOne = (itOne && artistLogo(itOne.attributes || {})) || '';
         }
+      } catch (eOne) { lgOne = ''; }
+      if (lgOne) {
+        hitLg = lgOne;
+        artLogoRemember(id, lgOne);
+        a.editorialArtwork = { musicContentColorLogoTrimmed: { url: lgOne } };
+        try { lgWarn('AM 字标：' + id + ' 由 ' + sfOne2 + ' 补回（第 ' + (iSf2 + 1) + ' 区）'); } catch (eLgl) { }
+        break;
       }
     }
-    if (res) artLogoMissRemember(id);
+    if (hitLg) return;
+    artLogoMissRemember(id);
     try { lgWarn('AM 字标：' + id + ' 六个区都没有字标，这一页按无字标渲染（记 7 天）'); } catch (eLg2) { }
   }
 
@@ -18323,6 +18317,8 @@ module.exports.activate = function (coda) {
         async getAlbumDetail(al) {
           // 资料库专辑是 l.xxx，目录专辑是纯数字，两个端点不能混着问
           var id = keyOf(al);
+          // 5.8.6：同上，专辑页入口留一行痕迹（宿主到底有没有把这枚 id 交进来）
+          try { lgWarn('AM 打开专辑页：id=' + String(id || '') + ' name=' + String((al && (al.name || (al.data && al.data.name))) || '')); } catch (eOpB) { }
           // 5.5.1：名字兜底 id（am-al:专辑名␁艺人名）—— 先按名字在目录里认真身，
           // 认到就换成真 id 走正常流程；认不到就按名字搜歌拼一页（封面可点、
           // 专辑里的歌能听），绝不把「点了没反应」留给用户。
@@ -18402,6 +18398,10 @@ module.exports.activate = function (coda) {
         async getArtistDetail(ar) {
           var tArt0 = Date.now();
           var id = keyOf(ar);
+          // 5.8.6：打开艺人页时先记一行「宿主真的问进来了没有」。
+          //   真机上「点歌手名完全没反应」只有两种可能：宿主没调这一路（点到的是死文字），
+          //   或者调了但我们这边出错。有这一行就能一眼分开，不再靠猜。
+          try { lgWarn('AM 打开艺人页：id=' + String(id || '') + ' name=' + String((ar && (ar.name || (ar.data && ar.data.name))) || '')); } catch (eOpA) { }
           var arName = String((ar && (ar.name || (ar.data && (ar.data.name || ar.data.artistName)))) || '').trim();
           // 1.6.1：r.xxx 这类资料库 id 在目录里查不到，先按名字换回目录 id，
           // 别拿它把七个区服挨个试一遍 404（真机感受就是点了要愣两秒）。
