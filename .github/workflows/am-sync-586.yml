@@ -1,0 +1,42 @@
+name: am-sync-586
+on:
+  push:
+    paths:
+      - '.github/workflows/am-sync-586.yml'
+permissions:
+  contents: write
+concurrency:
+  group: am-sync-586
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: fetch & verify
+        run: |
+          set -e
+          curl -fsSL -o /tmp/sync.zip "https://aka.doubaocdn.com/s/qWBAeHIAOo"
+          echo "e2dfceabc5204a5019ce857ce1769b90ff5067fc2d0b409cdb632c154eb07644  /tmp/sync.zip" | sha256sum -c -
+          unzip -oq /tmp/sync.zip -d .
+          echo "7daf0f65a07e2bd628f03691095d08e4368cf852b91fec76b4fd9704e00849e5  plugins/applemusic.codaplugin" | sha256sum -c -
+          echo "a2717ba04750f543a17db09478bba3d2a08bda8f4eeec4f9a2858d0724ae1de1  assets/apple-logo-white.png" | sha256sum -c -
+          grep -q "var PLUGIN_VERSION = '5.8.6'" src/applemusic/index.js
+          grep -q '"version": "5.8.6"' src/applemusic/plugin.json
+          node --check src/applemusic/index.js
+          python3 tools/build_index.py
+      - name: commit & push
+        run: |
+          set -e
+          git config user.name "GJY1026"
+          git config user.email "guo20011026@gmail.com"
+          git add -A
+          git rm -q .github/workflows/am-sync-586.yml
+          git commit -m "applemusic 5.8.6：撤销并行突发（解除 429 连坐）、字标改命中即停、新增打开艺人/专辑页留痕"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then echo pushed; break; fi
+            git pull --rebase origin main || true
+            sleep 3
+          done
