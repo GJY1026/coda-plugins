@@ -1,0 +1,50 @@
+name: 同步 Apple Music 5.8.4
+
+on:
+  push:
+    paths:
+      - .github/workflows/am-sync-584.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: am-sync-584
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回同步包并校验
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 "https://aka.doubaocdn.com/s/WqtNsVEFcs" -o /tmp/am584.zip
+          echo "5ab7653e68e8b088a974bb053b40dc870961723ce4cc171afe8ac1e4fda05a34  /tmp/am584.zip" | sha256sum -c -
+          unzip -oq /tmp/am584.zip -d .
+          test "$(sha256sum plugins/applemusic.codaplugin | cut -d' ' -f1)" = "bead105753371b44081797ebc45333499dcb0216b71421f521226fa59ce38ffc"
+          test "$(sha256sum assets/apple-logo-white.png | cut -d' ' -f1)" = "a2717ba04750f543a17db09478bba3d2a08bda8f4eeec4f9a2858d0724ae1de1"
+          test "$(stat -c%s assets/apple-logo-white.png)" = "9235"
+          grep -q "var PLUGIN_VERSION = '5.8.4'" src/applemusic/index.js
+          grep -q "raw.githubusercontent.com/GJY1026/coda-plugins/main/assets/apple-logo-white.png" src/applemusic/index.js
+          node --check src/applemusic/index.js
+          python3 tools/build_index.py
+          git status --short
+
+      - name: 提交源码、成品包、图标资产并清理本流水线（单提交单次推送）
+        run: |
+          set -euo pipefail
+          git config user.name "锅小洋"
+          git config user.email "guo20011026@gmail.com"
+          git add -A
+          git rm -q .github/workflows/am-sync-584.yml
+          git commit -m "Apple Music 5.8.4：策展人兼底图标换白色透明底，图标改为本项目 assets 自托管"
+          for i in 1 2 3; do
+            if git push; then exit 0; fi
+            git pull --rebase --autostash origin main || true
+            sleep 3
+          done
+          echo "推送三次均失败" >&2
+          exit 1
