@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.2';
+var PLUGIN_VERSION = '5.8.4';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -5137,8 +5137,8 @@ module.exports.activate = function (coda) {
         if (curCov) out.creatorAvatarUrl = curCov;
         if (!out.creatorName && cur0.attributes && cur0.attributes.name) out.creatorName = cur0.attributes.name;
       }
-      // 5.8.2：Apple 自家的机构策展人（「Apple Music」这类）多数不给头像，
-      // 页头就只剩一个灰色小人。拿不到合适头像时用苹果图标顶上，别留灰点。
+      // 5.8.2/5.8.3：Apple 自家的机构策展人（「Apple Music」这类）多数不给头像，
+      // 页头就只剩一个灰色小人。拿不到合适头像时用白色透明底的苹果标志顶上。
       if (!out.creatorAvatarUrl && /^Apple Music\b|^Apple\b/i.test(String(out.creatorName || a.curatorName || ''))) {
         out.creatorAvatarUrl = APPLE_ICON_URL;
       }
@@ -8450,8 +8450,10 @@ module.exports.activate = function (coda) {
   // favoriteChanges / playlistSubscriptions。所以「点了要亮、重开还在」只能插件自己记账：
   // Apple 侧写不进去时落到 coda.storage，读取时与 Apple 侧取并集。
   // 硬约束：判定为会员、或本地库为空的账号，走的分支与 1.6.9 完全相同，不新增任何请求。
-  // 5.8.2：策展人没有头像时的兜底（苹果官方 touch icon，稳定地址、无需鉴权）
-  var APPLE_ICON_URL = 'https://www.apple.com/apple-touch-icon.png';
+  // 5.8.3/5.8.4：策展人没有头像时的兜底——白色透明底的苹果标志，与其余策展人头像同一套观感
+  // （旧版用的 apple-touch-icon 是带渐变圆角底的彩色方块，和页头其他白色图标不是一路）
+  // 5.8.4：图从第三方中转换成本仓库 assets/apple-logo-white.png（GitHub raw 直连，无中转延迟）
+  var APPLE_ICON_URL = 'https://raw.githubusercontent.com/GJY1026/coda-plugins/main/assets/apple-logo-white.png';
 
   var LOCAL_PL_PREFIX = 'local.';          // 本地收藏的目录歌单 id 前缀
   var LOCAL_FAV_ID = 'local.fav';          // 本地「喜爱歌曲（本地）」系统歌单（非会员账号的喜欢列表入口，名字沿用 Apple 文案并标出本地）
