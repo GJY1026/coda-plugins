@@ -158,11 +158,11 @@
     {
       "id": "webdav",
       "name": "WebDAV 网盘",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "连接自己的 WebDAV 网盘或 NAS 听音乐：坚果云、Nextcloud、群晖、AList 都可以。浏览文件夹、搜索全目录、同名歌词文件自动匹配。",
       "author": "HAo Studio",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/webdav.codaplugin",
-      "sha256": "1b46110aae2d055782eba70a99c2630a6fc950052b369b40ad13447ad33fb7b1",
+      "sha256": "e9c1196547b55e4cff62b3338967841080da0e5cb45019818cbc00cd9d2280df",
       "channel": "stable",
       "tag": "正式版"
     },
