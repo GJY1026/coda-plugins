@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.0';
+var PLUGIN_VERSION = '5.8.1';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3516,6 +3516,67 @@ module.exports.activate = function (coda) {
     var n = String(name || '').trim();
     return n ? SYNTH_ARTIST + n : '';
   }
+  /* ===== 5.8.1：艺人头像记忆（专辑页头的圆头像要用它）=========================
+   * 宿主专辑页的画法是把**专辑自带的那条艺人**（album.artists[0]）的 coverUrl 当头像
+   * （ScriptPlatform+Capabilities:「the album's own credit may carry one」），
+   * 插件只在 artists 关系里给了 id 和名字、没给头像 → 那一格永远是灰色小人。
+   * 这里按「id 或名字」记一份头像地址（30 天落盘），一次请求换取之后全部命中。 */
+  var ARTCOV_KEY = 'am-artcov:' + SESSION_SLOT;
+  var artCovMap = null, artCovSavedAt = 0, artCovDirty = false;
+  function artCovLoad() {
+    if (artCovMap) return artCovMap;
+    artCovMap = {};
+    try {
+      var saved = coda.storage.get(ARTCOV_KEY, null);
+      if (saved && saved.m && Date.now() - (saved.at || 0) < 30 * 24 * 3600 * 1000) artCovMap = saved.m;
+    } catch (e) { }
+    return artCovMap;
+  }
+  function artCovSave() {
+    if (!artCovDirty) return;
+    artCovDirty = false;
+    try { coda.storage.set(ARTCOV_KEY, { at: Date.now(), m: artCovMap || {} }); artCovSavedAt = Date.now(); } catch (e) { }
+  }
+  function artCovGet(id, name) {
+    var m = artCovLoad();
+    var k1 = id ? 'i:' + String(id) : '';
+    if (k1 && m[k1]) return m[k1];
+    var k2 = name ? 'n:' + String(name) : '';
+    if (k2 && m[k2]) return m[k2];
+    return '';
+  }
+  function artCovSet(id, name, url) {
+    if (!url) return;
+    var m = artCovLoad();
+    if (id) m['i:' + String(id)] = url;
+    if (name) m['n:' + String(name)] = url;
+    artCovDirty = true;
+  }
+  /** 给一串艺人引用补 coverUrl：先吃记忆（0 请求），缺的按目录 id 现取（最多 3 个） */
+  async function ensureArtistCovers(refs) {
+    var list = refs || [];
+    var miss = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (!r || r.coverUrl) continue;
+      var hitC = artCovGet(catalogArtistId(r.id), r.name);
+      if (hitC) { r.coverUrl = hitC; continue; }
+      if (catalogArtistId(r.id) && miss.length < 3) miss.push(r);
+    }
+    for (var j = 0; j < miss.length; j++) {
+      var one = miss[j];
+      var cid = catalogArtistId(one.id);
+      try {
+        var j2 = await catalogFetch('artists', cid, {});
+        var it2 = dataList(j2)[0];
+        var cov2 = resolveArtwork(it2 && it2.attributes && it2.attributes.artwork);
+        if (cov2) { one.coverUrl = cov2; artCovSet(cid, one.name, cov2); }
+      } catch (eA) { /* 取不到就空着，不影响这页 */ }
+    }
+    artCovSave();
+    return list;
+  }
+
   /** 5.6.10：网页货架（SSR）与榜单卡片只带艺人**名字**、没有目录 id。宿主那边
    *  ArtistRef.id == 0 的歌手名是死文字（TrackList.swift:367「artist.id != 0」才画成链接），
    * 于是「有些艺人名点了不跳」。这里同步给 id：先查名字→id 记忆（30 天落盘，零请求），
@@ -6652,10 +6713,29 @@ module.exports.activate = function (coda) {
 
   function album(item) {
     var a = item.attributes || {};
+    var albArts = relArtists(item);
+    // 5.8.1：关系里名字是空的时候（部分 include 组合不回 artists 的 attributes），
+    // 专辑自带 artistName 顶上，id 用名字兜底，专辑页的艺人一格才有名有头像可点
+    // 5.8.1：albums 关系里的艺人自带 artwork —— 专辑页头那个圆头像就是它
+    try {
+      var rfA = item.relationships && item.relationships.artists && item.relationships.artists.data;
+      if (rfA && rfA.length) {
+        for (var ai2 = 0; ai2 < albArts.length && ai2 < rfA.length; ai2++) {
+          if (albArts[ai2] && !albArts[ai2].coverUrl) {
+            var cvA = resolveArtwork(rfA[ai2].attributes && rfA[ai2].attributes.artwork);
+            if (cvA) albArts[ai2].coverUrl = cvA;
+          }
+        }
+      }
+    } catch (eCvA) { }
+    if (!albArts.length || !albArts[0] || !albArts[0].name) {
+      var anFallback = String(a.artistName || '').trim();
+      if (anFallback) albArts = artistRefsByName(anFallback);
+    }
     var out = {
       id: String(item.id),
       title: a.name || '',
-      artists: relArtists(item),
+      artists: albArts,
       coverUrl: resolveArtwork(a.artwork),
       trackCount: a.trackCount,
       releaseDate: a.releaseDate ? Date.parse(a.releaseDate) : undefined,
@@ -18221,7 +18301,7 @@ module.exports.activate = function (coda) {
           try {
             json = isLib
               ? await api('/v1/me/library/albums/' + id, { query: { include: 'catalog,tracks' } })
-              : await catalogFetch('albums', id, { include: 'tracks' }, libSfChain());
+              : await catalogFetch('albums', id, { include: 'tracks,artists' }, libSfChain());
           } catch (e) {
             // 各店面都 404 = 这张专辑在账号地区拿不到，不是网络故障
             if (e && /404/.test(String(e.message))) {
@@ -18237,7 +18317,7 @@ module.exports.activate = function (coda) {
           var relCat = item.relationships && item.relationships.catalog && item.relationships.catalog.data;
           if (isLib && relCat && relCat[0] && relCat[0].id) {
             try {
-              var cj = await catalogFetch('albums', String(relCat[0].id), { include: 'tracks' }, libSfChain());
+              var cj = await catalogFetch('albums', String(relCat[0].id), { include: 'tracks,artists' }, libSfChain());
               var cit = dataList(cj)[0];
               if (cit) rich = cit;
             } catch (e2) { /* 目录侧拿不到就用资料库那份，别整页报错 */ }
@@ -18260,11 +18340,14 @@ module.exports.activate = function (coda) {
             return ((x.data && x.data.trackNumber) || 0) - ((y.data && y.data.trackNumber) || 0);
           });
           var out = album(rich);
+          var pArtCov = ensureArtistCovers(out.artists);   // 5.8.1：头像早点发，和下面的补全并行
           if (isLib) out.id = id;            // 宿主拿资料库 id 回来收藏/取消
           out.trackCount = tracks.length || out.trackCount;
           // 5.2.8：专辑详情里的曲目关系同样不带 albums，宿主拿到的专辑 id 是 0，
           // 从这些曲目进播放页后点封面回不到专辑页。这一页的专辑 id 是确定的，直接补齐。
           for (var iAlb = 0; iAlb < songsOut.length; iAlb++) albumFillSong(songsOut[iAlb], id, out.title || out.name);
+          // 5.8.1：专辑页头的圆头像取 album.artists[0].coverUrl，宿主自己不会去补
+          try { await raceMs(pArtCov, 700, null); } catch (eAC) { }
           try { out.isLiked = await pLiked; } catch (e3) { }
           try { await ensureDurations(songsOut, 500); } catch (eED3) { }
           return { album: out, songs: songsOut };
