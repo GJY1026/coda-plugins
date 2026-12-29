@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.6.9';
+var PLUGIN_VERSION = '5.8.0';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -3516,6 +3516,34 @@ module.exports.activate = function (coda) {
     var n = String(name || '').trim();
     return n ? SYNTH_ARTIST + n : '';
   }
+  /** 5.6.10：网页货架（SSR）与榜单卡片只带艺人**名字**、没有目录 id。宿主那边
+   *  ArtistRef.id == 0 的歌手名是死文字（TrackList.swift:367「artist.id != 0」才画成链接），
+   * 于是「有些艺人名点了不跳」。这里同步给 id：先查名字→id 记忆（30 天落盘，零请求），
+   * 认不出就用 am-an:名字 兜底（点开时 getArtistDetail 按名字现查真身），保证都可点。 */
+  function artistRefsByName(name) {
+    var raw = String(name || '').trim();
+    if (!raw) return [];
+    try { artNameLoadSaved(); } catch (eL) { }
+    var parts = raw.indexOf('/') >= 0 && raw.indexOf(' / ') >= 0 ? raw.split(/\s*\/\s*/) : splitArtistNames(raw);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var one = String(parts[i] || '').trim();
+      if (!one) continue;
+      var real = '';
+      try { real = catalogArtistId(artistIdByName[one] || ''); } catch (eR) { real = ''; }
+      if (!real) {
+        // 简化/繁体写法互换后也认一次：记忆里常是国区简体写法
+        try {
+          var alt = relayToSimplified(one);
+          if (alt && alt !== one) real = catalogArtistId(artistIdByName[alt] || '');
+        } catch (eA) { real = ''; }
+      }
+      out.push({ id: real || synthArtistId(one), name: one });
+    }
+    if (!out.length) out.push({ id: synthArtistId(raw), name: raw });
+    return out;
+  }
+
   function synthArtistName(id) {
     var s = String(id || '');
     return s.indexOf(SYNTH_ARTIST) === 0 ? s.slice(SYNTH_ARTIST.length) : '';
@@ -3654,7 +3682,11 @@ module.exports.activate = function (coda) {
     var rel = item.relationships && item.relationships.artists && item.relationships.artists.data;
     if (rel && rel.length) {
       return nameFallbackArtists(artFillNames(rel.map(function (a) {
-        return { id: catalogArtistId(a.id), name: (a.attributes && a.attributes.name) || '' };
+        var ridA = catalogArtistId(a.id);
+        var nmA2 = (a.attributes && a.attributes.name) || '';
+        // 5.6.10：顺手记一笔「名字 → 目录 id」，网页货架那些只有名字的行就能同步补上真 id
+        try { if (ridA && nmA2 && !artistIdByName[nmA2]) { artistIdByName[nmA2] = ridA; artNameSave(); } } catch (eNm) { }
+        return { id: ridA, name: nmA2 };
       })));
     }
     var name = item.attributes && item.attributes.artistName;
@@ -4551,10 +4583,22 @@ module.exports.activate = function (coda) {
     try {
       lgWarn('AM 艺人页：' + nm + ' 目录里没有这个艺人 → 按名字拼了 ' + list.length + ' 首');
     } catch (eL) { }
-    return {
-      artist: { id: synthArtistId(nm), name: nm, songCount: list.length, data: { kind: 'artists' } },
-      songs: list,
-    };
+    // 5.6.10：兜底页以前只给名字，艺人页就**没有头像**（宿主 ArtistSummary.picUrl 空）。
+    // 这里先按名字在目录里认一次，认到就用真 id + 官方头像；认不到也把目录搜索里的头像带上。
+    var hitFb = null;
+    try { hitFb = await findCatalogArtistByName(nm); } catch (eFb) { hitFb = null; }
+    var fbArtist = { id: synthArtistId(nm), name: nm };
+    if (hitFb) {
+      var fidFb = catalogArtistId(hitFb.id);
+      if (fidFb) fbArtist.id = fidFb;
+      var fnameFb = (hitFb.attributes && hitFb.attributes.name) || '';
+      if (fnameFb) fbArtist.name = fnameFb;
+      var fcovFb = resolveArtwork(hitFb.attributes && hitFb.attributes.artwork);
+      if (fcovFb) fbArtist.coverUrl = fcovFb;
+    }
+    fbArtist.songCount = list.length;
+    fbArtist.data = { kind: 'artists' };
+    return { artist: fbArtist, songs: list };
   }
 
   /** 专辑页兜底：目录里确实没有这张专辑时，按「专辑名 + 艺人名」搜歌拼一页 */
@@ -6777,7 +6821,8 @@ module.exports.activate = function (coda) {
     var out = {
       id: String(item.id),
       name: a.name || '',
-      coverUrl: resolveArtwork(a.artwork),
+      // 5.6.10：Apple 偶尔只回 editorialArtwork 不回 artwork，以前头像就是空白
+      coverUrl: resolveArtwork(a.artwork) || resolveArtwork(a.editorialArtwork && (a.editorialArtwork.musicContentSquareLogo || a.editorialArtwork.musicContentLogo || a.editorialArtwork)),
       data: { kind: kindOf(item) },
     };
     // 官方字标（brand wordmark）：只有带 extend=editorialArtwork 才返回，
@@ -8048,7 +8093,7 @@ module.exports.activate = function (coda) {
     return {
       id: String(id),
       title: item.title || '',
-      artists: artFillNames(artist ? [{ id: '', name: artist }] : []),
+      artists: artistRefsByName(artist),
       album: albHit && albHit.id ? { id: String(albHit.id), name: albHit.name || '' } : undefined,
       durationMs: dur > 0 ? dur : undefined,
       coverUrl: resolveArtwork(item.artwork),
@@ -8180,7 +8225,7 @@ module.exports.activate = function (coda) {
     return {
       id: String(id),
       title: (item.titleLinks && item.titleLinks[0] && item.titleLinks[0].title) || item.title || '',
-      artists: artFillNames(artist ? [{ id: '', name: artist }] : []),
+      artists: artistRefsByName(artist),
       coverUrl: resolveArtwork(item.artwork),
       trackCount: undefined,
     };
