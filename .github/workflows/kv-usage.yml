@@ -1,12 +1,18 @@
 name: kv-usage
 
-# 每小时给机器人记一次账：从 Cloudflare 统计里取「今天 KV 写了几次」，写进 KV 的 meta:kv_usage。
-# 机器人自检只读这个键，所以额度是 Cloudflare 官方数字，不是自己估的。
+# 每小时给机器人记一次账：从 Cloudflare 统计里取「今天 KV 的读/写/删/列各几次」，
+# 写进 KV 的 meta:kv_usage。机器人自检只读这个键，所以额度是 Cloudflare 官方数字，不是自己估的。
+# 只记写入是不够的：list 往往比写入先撞墙（投稿轮询每 5 分钟一轮，一天 288 次就吃掉三成）。
 # 单独开一个窗口是因为 tg-ingest 的 */5 定时被 GitHub 大量丢弃，靠它记账会长期不刷新。
 on:
   schedule:
     - cron: "7 * * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "跳过 45 分钟判重，立刻刷新（手动查账用）"
+        type: boolean
+        default: true
 
 concurrency:
   group: kv-usage
@@ -29,4 +35,4 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
-        run: python3 tools/kv_usage.py || true
+        run: python3 tools/kv_usage.py ${{ github.event.inputs.force == 'true' && '--force' || '' }} || true
