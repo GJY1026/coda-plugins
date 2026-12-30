@@ -1163,40 +1163,47 @@ export default {
       }
       if (url.pathname === HEALTH_PATH) {
         const runsKey = request.headers.get('x-selftest-key') || '';
+        // 这个路径写在公开仓库里，等于公开地址：不带 x-selftest-key 时只回最小健康状态。
+        // 以前不带钥匙也把后台面板原文、token 长度、待补交队列、cron 时间全吐出去，
+        // 谁 curl 一下就知道源里有几个插件、黑名单几个人、有几个投稿卡着。
+        const detailed = Boolean(env.WEBHOOK_SECRET) && runsKey === env.WEBHOOK_SECRET;
         const out = {
           ok: true,
           bindings: { kv: Boolean(env.STATS), ai: Boolean(env.AI), token: Boolean(env.TG_BOT_TOKEN), repo: Boolean(env.REPO) },
-          tokenLen: String(env.TG_BOT_TOKEN || '').length,
+          detailed,
         };
-        try {
-          const panel = await adminPanelText(env);
-          out.panelChars = panel.length;
-          out.panel = panel;
-        } catch (error) {
-          out.panelError = String((error && error.stack) || error);
-        }
-        try {
-          out.pollOffset = await env.STATS.get('meta:poll_offset');
-          out.cronAt = await env.STATS.get('meta:cron_at');
-          out.hookState = await env.STATS.get('meta:hook_state');
-          out.mailError = await env.STATS.get('meta:mail_error');
-        } catch (error) {
-          out.stateError = String(error);
-        }
-        out.donateLastError = donateLastError;
-        // 待补交队列：正常情况下应该是空的
-        try {
-          const pending = await readPendingDispatch(env);
-          out.pendingDispatch = pending.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
-        } catch (error) {
-          out.pendingError = String(error);
-        }
-        // KV 写额度满时投稿会暂存在缓存队列，这里一并报个数，方便自测确认
-        try {
-          const cached = await readPendingCache();
-          out.pendingCache = cached.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
-        } catch (error) {
-          out.pendingCacheError = String(error);
+        if (detailed) {
+          out.tokenLen = String(env.TG_BOT_TOKEN || '').length;
+          try {
+            const panel = await adminPanelText(env);
+            out.panelChars = panel.length;
+            out.panel = panel;
+          } catch (error) {
+            out.panelError = String((error && error.stack) || error);
+          }
+          try {
+            out.pollOffset = await env.STATS.get('meta:poll_offset');
+            out.cronAt = await env.STATS.get('meta:cron_at');
+            out.hookState = await env.STATS.get('meta:hook_state');
+            out.mailError = await env.STATS.get('meta:mail_error');
+          } catch (error) {
+            out.stateError = String(error);
+          }
+          out.donateLastError = donateLastError;
+          // 待补交队列：正常情况下应该是空的
+          try {
+            const pending = await readPendingDispatch(env);
+            out.pendingDispatch = pending.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
+          } catch (error) {
+            out.pendingError = String(error);
+          }
+          // KV 写额度满时投稿会暂存在缓存队列，这里一并报个数，方便自测确认
+          try {
+            const cached = await readPendingCache();
+            out.pendingCache = cached.map((item) => ({ id: item.id, tries: item.tries || 0, at: item.at }));
+          } catch (error) {
+            out.pendingCacheError = String(error);
+          }
         }
         // ?ailine=1 + x-selftest-key：看夸/怼今天放行了几条、某个人还在不在冷却（只读，不发消息）
         if (url.searchParams.has('ailine') && runsKey && runsKey === env.WEBHOOK_SECRET) {
@@ -1397,7 +1404,10 @@ export default {
     }
 
     const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
-    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) {
+    // 变量没绑也算不通过。以前是 `env.WEBHOOK_SECRET && ...`：一旦这个 secret 掉了（改名、漏配、哪天手滑删掉），
+    // 短路就让所有人进来 —— 任何人都能伪造 update，把 from.id 写成群主来当管理员用。
+    // 宁可配错时全线 403（立刻看得出来），也不要静默裸奔。
+    if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
       return new Response('forbidden', { status: 403 });
     }
 
@@ -5091,6 +5101,18 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这个平台还没开');
       return;
     }
+    // 点按钮的人必须是发这条包的人。这张卡是 ephemeral 只发本人，但按钮 data 是固定的，
+    // 少这一道就等于「谁点到谁就是作者」——而作者身份会进按 id 的名单。
+    // m:ask 是管理员替他认，上面已经用 isAdmin 拦过，不受这里影响。
+    if (data.startsWith('m:set:')) {
+      try {
+        const packOwner = await env.STATS.get(`modified-pend:${msgId}`);
+        if (packOwner && String(packOwner) !== String(who.id)) {
+          await answerCallback(env, cq.id, '这个按钮只对发这条包的人开放');
+          return;
+        }
+      } catch { /* 读不到就按老卡片放行，别把正常确认卡住 */ }
+    }
     // 已经指着这条了就别再来一遍：不改 KV、不给你发通知，只把卡片说清楚
     const before = plat
       ? ((await readModifiedPlatMap(env))[`${slotKey}:${plat}`] || null)
@@ -7055,6 +7077,11 @@ async function maybeAskModifiedUpdate(env, chat, message) {
         { text: '🚫 先不换', callback_data: 'm:skip' },
       ]],
     };
+    // 记下「这条包是谁发的」：这张卡只发给本人，但点按钮时也要认一次人，
+    // 不然谁拿到按钮（客户端异常、截图后手动构造 data）都能把自己写成该槽位的作者。
+    try {
+      await env.STATS.put(`modified-pend:${message.message_id}`, String(from.id), { expirationTtl: 7 * 24 * 3600 });
+    } catch { /* 存不下就按老卡片放行，别把正常流程卡死 */ }
     const delivered = await sendEphemeral(env, chat.id, from.id, text, kb)
       || await sendMessage(env, String(from.id), text, false, null, kb);
     return Boolean(delivered);
