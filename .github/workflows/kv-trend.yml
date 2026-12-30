@@ -1,0 +1,56 @@
+name: kv 七天趋势
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  u:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 查最近七天 KV 每日用量
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json, datetime, urllib.request
+          acct = os.environ["CF_ACCOUNT_ID"].strip()
+          tok = os.environ["CF_API_TOKEN"].strip()
+          today = datetime.datetime.now(datetime.timezone.utc).date()
+          start = today - datetime.timedelta(days=6)
+          d0, d1 = start.isoformat(), today.isoformat()
+          q = ('query{viewer{accounts(filter:{accountTag:"%s"}){'
+               'kvOperationsAdaptiveGroups(limit:1000,filter:{date_geq:"%s",date_leq:"%s"})'
+               '{count dimensions{actionType date}}}}}') % (acct, d0, d1)
+          req = urllib.request.Request(
+              "https://api.cloudflare.com/client/v4/graphql",
+              data=json.dumps({"query": q}).encode(),
+              headers={"Authorization": "Bearer " + tok,
+                       "Content-Type": "application/json",
+                       "User-Agent": "coda-kv-trend/1.0"},
+              method="POST")
+          with urllib.request.urlopen(req, timeout=30) as r:
+              d = json.loads(r.read().decode())
+          if d.get("errors"):
+              print("[报错]", d["errors"])
+          rows = d["data"]["viewer"]["accounts"][0]["kvOperationsAdaptiveGroups"] or []
+          days = {}
+          for g in rows:
+              dims = g.get("dimensions") or {}
+              day = dims.get("date"); act = dims.get("actionType")
+              days.setdefault(day, {"read": 0, "write": 0, "delete": 0, "list": 0})
+              days[day][act] = days[day].get(act, 0) + int(g.get("count") or 0)
+          print("| 日期(UTC) | read | write | delete | list | 写额度占用 |")
+          for day in sorted(days):
+              v = days[day]
+              w = v["write"] + v["delete"]
+              print(f"| {day} | {v['read']} | {v['write']} | {v['delete']} | {v['list']} | {w}/1000 = {w/10:.1f}% |")
+          PY
+      - name: 自删本文件
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@users.noreply.github.com"
+          git rm .github/workflows/kv-trend.yml
+          git commit -m "趋势查完，移除临时工作流"
+          git push
