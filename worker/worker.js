@@ -2201,9 +2201,25 @@ async function diagText(env) {
     const used = Math.max(0, Number(usage.value.writes) || 0);
     const ageMin = Math.max(0, Math.round((Date.now() / 1000 - Number(usage.value.at || 0)) / 60));
     const left = Math.max(limit - used, 0);
-    lines.push(`${left > 0 ? '✅' : '⚠️'} KV 写入余额：剩 ${left} / ${limit} · 今日已用 ${used} · ${ageMin} 分钟前统计 · 北京 8 点重置`);
+    const counts = usage.value.count || null;
+    const ways = counts ? `（写 ${Number(counts.write) || 0} + 删 ${Number(counts.delete) || 0}）` : '';
+    lines.push(`${left > 0 ? '✅' : '⚠️'} KV 写额度：剩 ${left} / ${limit} · 今日已用 ${used}${ways} · ${ageMin} 分钟前统计 · 北京 8 点重置`);
+    // 写额度还剩一半不代表安全：list 往往先撞墙，四项都得摆出来才有得看
+    if (counts) {
+      const caps = usage.value.limits || {};
+      const label = { read: '读', delete: '删', list: '列' };
+      const rows = ['list', 'delete', 'read'].map((kind) => {
+        const cap = Number(caps[kind]) || (kind === 'read' ? 100000 : 1000);
+        const gone = Number(counts[kind]) || 0;
+        return { kind, gone, cap, pct: cap ? Math.round((gone / cap) * 1000) / 10 : 0 };
+      });
+      const tight = usage.value.tightest || rows.slice().sort((a, b) => b.pct - a.pct)[0];
+      const tightName = label[tight.kind] || tight.kind;
+      const shown = rows.map((row) => `${label[row.kind]} ${row.gone}/${row.cap}（${row.pct}%）`).join(' · ');
+      lines.push(`${Number(tight.pct) >= 60 ? '⚠️' : '✅'} KV 其他额度：${shown} · 最紧「${tightName}」${tight.pct}%`);
+    }
   } else {
-    lines.push('⚠️ KV 写入余额：暂时查不到 · Actions 每小时记一次账 · 稍后再看');
+    lines.push('⚠️ KV 写额度：暂时查不到 · Actions 每小时记一次账 · 稍后再看');
   }
 
   // 6) Workers AI（弱命中复核用）
@@ -4493,7 +4509,18 @@ async function weeklyReportText(env) {
     if (res.ok && res.result) memberCount = Number(res.result) || 0;
   } catch { memberCount = 0; }
   let kvUsed = '';
-  try { kvUsed = (await env.STATS.get('meta:kv_usage')) || ''; } catch { kvUsed = ''; }
+  // 以前这里直接把 meta:kv_usage 的原文贴进周报，是一串 JSON。改成一句人话。
+  try {
+    const raw = await env.STATS.get('meta:kv_usage');
+    const row = raw ? JSON.parse(raw) : null;
+    if (row && row.count) {
+      const c = row.count;
+      const caps = row.limits || {};
+      kvUsed = `写 ${Number(row.writes) || 0}/${Number(row.limit) || 1000} · 列 ${Number(c.list) || 0}/${Number(caps.list) || 1000} · 读 ${Number(c.read) || 0}/${Number(caps.read) || 100000}`;
+    } else if (row) {
+      kvUsed = `写 ${Number(row.writes) || 0}/${Number(row.limit) || 1000}`;
+    }
+  } catch { kvUsed = ''; }
 
   const lines = [
     '🗓 群管周报（东八区）',
