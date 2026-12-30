@@ -41,6 +41,7 @@ jobs:
       - name: 处理这一条消息
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          MAIL_KEY: ${{ secrets.MAIL_KEY }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_ALLOWED_USERS: ${{ secrets.TG_ALLOWED_USERS }}
           TG_ALLOW_NEW_IDS: ${{ secrets.TG_ALLOW_NEW_IDS }}
@@ -114,6 +115,7 @@ jobs:
         if: success()
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          MAIL_KEY: ${{ secrets.MAIL_KEY }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
@@ -126,6 +128,7 @@ jobs:
         if: failure()
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          MAIL_KEY: ${{ secrets.MAIL_KEY }}
           TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
