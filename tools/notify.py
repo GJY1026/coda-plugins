@@ -48,7 +48,8 @@ ICON = {"更新": "✅", "新增": "🆕", "跳过": "⏭", "失败": "❌", "�
 # ---------------- Telegram ----------------
 
 def api(method, **params):
-    token = (os.environ.get("MAIL_KEY") or os.environ.get("TG_BOT_TOKEN") or "").strip()
+    # 只认机器人 token。MAIL_KEY 是邮件口自己的口令，拼成 api.telegram.org/bot<MAIL_KEY> 就是 401
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("缺少 TG_BOT_TOKEN")
     url = f"https://api.telegram.org/bot{token}/{method}"
