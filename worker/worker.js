@@ -619,6 +619,300 @@ async function groupChatId(env) {
 }
 
 /**
+ * 全部命令的中文按钮表：每一个能用的命令都在这里有一个中文按钮。
+ * data 指到已有 callback（a:*）的直接复用；指到 c:<key> 的由 cmdButton 分发。
+ * 加新命令时先加一行到这里，面板上就自动有入口 —— 「面板没入口」不该靠人记得补。
+ * 两列一行：inline 键盘一行塞三个中文按钮，客户端会挤成两行小字，一屏看不清。
+ */
+const ADMIN_CMDS = [
+  {
+    group: '看与查',
+    items: [
+      { label: '📊 运行状态', data: 'a:status' },
+      { label: '🎵 插件清单', data: 'a:plugins' },
+      { label: '🔗 插件源地址', data: 'c:source' },
+      { label: '📄 文件后缀说明', data: 'c:install' },
+      { label: '📜 同步日志', data: 'c:log' },
+      { label: '📥 投稿记录', data: 'c:feed' },
+      { label: '🗂 待审投稿', data: 'a:inbox' },
+      { label: '🎉 欢迎卡', data: 'c:welcome' },
+      { label: '🗓 本周周报', data: 'a:weekly' },
+      { label: '📋 申诉记录', data: 'a:appeals' },
+      { label: '🩺 自检', data: 'a:diag' },
+      { label: '📜 运行记录', data: 'a:run' },
+    ],
+  },
+  {
+    group: '广告拦截',
+    items: [
+      { label: '🛡 拦截状态', data: 'a:spam' },
+      { label: '✅ 打开拦截', data: 'c:spamon' },
+      { label: '⏸ 关闭拦截', data: 'c:spamoff' },
+      { label: '🔤 关键词', data: 'a:rules' },
+      { label: '🧾 白名单', data: 'c:white' },
+      { label: '🧪 试判一条', data: 'c:test' },
+    ],
+  },
+  {
+    group: '处罚',
+    items: [
+      { label: '📤 导出处罚CSV', data: 'a:csv' },
+      { label: '🗑 一键解封', data: 'a:unbanall' },
+      { label: '📋 待封清单', data: 'c:sweep' },
+      { label: '🧹 清空待封清单', data: 'c:banclear' },
+      { label: '🧹 清扫用法（四条命令怎么用）', data: 'c:banhelp' },
+      { label: '🚫 封一个人', data: 'c:ban' },
+      { label: '🚫 批量封', data: 'c:banall' },
+      { label: '↩️ 解封一个人', data: 'c:unban' },
+      { label: '➕ 加白名单', data: 'c:whiteadd' },
+      { label: '➖ 删白名单', data: 'c:whitedel' },
+    ],
+  },
+  {
+    group: '其它',
+    items: [
+      { label: '🔄 现在核对上游', data: 'a:sync' },
+      { label: '📌 重发群入口', data: 'a:pin' },
+      { label: '🧩 二改版指向', data: 'a:mod' },
+      { label: '👀 预览消息', data: 'a:preview' },
+      { label: '收件开关', data: 'pause', dynamic: true },
+    ],
+  },
+];
+
+/** 注册表摊平（「暂停收件 / 恢复收件」共用一个位置，方向跟着真实状态写） */
+function adminCmdFlat(paused = false) {
+  const out = [];
+  for (const group of ADMIN_CMDS) {
+    for (const item of group.items) {
+      if (item.dynamic) out.push({ label: paused ? '▶️ 恢复收件' : '⏸ 暂停收件', data: paused ? 'a:resume' : 'a:pause' });
+      else out.push({ label: item.label, data: item.data });
+    }
+  }
+  return out;
+}
+
+function adminCmdKeyboard(paused = false) {
+  const flat = adminCmdFlat(paused).concat([{ label: '⬅️ 回后台面板', data: 'a:panel' }]);
+  const rows = [];
+  for (let i = 0; i < flat.length; i += 2) {
+    const row = [{ text: flat[i].label, callback_data: flat[i].data }];
+    if (flat[i + 1]) row.push({ text: flat[i + 1].label, callback_data: flat[i + 1].data });
+    rows.push(row);
+  }
+  return { inline_keyboard: rows };
+}
+
+function adminCmdText() {
+  const groups = ADMIN_CMDS.map((g) => `· ${g.group}：${g.items.length} 条`);
+  return [
+    '🧾 全部命令（每个按钮就是一条命令）',
+    '',
+    `一共 ${adminCmdFlat(false).length} 条，分四组：`,
+    ...groups,
+    '',
+    '能直接跑的点一下就出结果；需要你补一句的（封谁、解封谁、加谁进白名单）会弹一张中文说明，写清把哪句话发给我。',
+    '',
+    '也不用记：面板上都有。',
+  ].join('\n');
+}
+
+/** 需要你补一句的那几条：给一张中文说明卡，不假装能替你点名 */
+function adminCmdHintText(key) {
+  const common = {
+    inline_keyboard: [
+      [{ text: '📋 全部命令', callback_data: 'c:list' }, { text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
+    ],
+  };
+  if (key === 'test') {
+    return {
+      text: [
+        '🧪 试判一条',
+        '',
+        '发「/测 原文」或者「广告 原文」，把要试的那句话贴进来就行。',
+        '例：/测 专业博彩平台 日赚千元',
+        '',
+        '我会告诉你：命中哪一条规则、会怎么处置（删 / 移出 / 封）、会不会给你发卡。',
+        '试判不改任何状态，也不给你发卡——纯预演。',
+      ].join('\n'),
+      kb: common,
+    };
+  }
+  if (key === 'ban') {
+    return {
+      text: [
+        '🚫 封一个人',
+        '',
+        '在群里「回复」他发的那条消息，然后发 /ban —— 我封人，并把他在群里发过的消息一起撤掉。',
+        '这条必须在群里发：要带上「回复的是谁」这个信息，私聊没有可回复的对象。',
+        '',
+        '不在群里也能办：把他的任意一条消息「多选转发」给我，攒好清单后点「🚫 批量封」。',
+      ].join('\n'),
+      kb: {
+        inline_keyboard: [
+          [{ text: '📋 待封清单', callback_data: 'c:sweep' }, { text: '🚫 批量封', callback_data: 'c:banall' }],
+          [{ text: '📋 全部命令', callback_data: 'c:list' }],
+        ],
+      },
+    };
+  }
+  if (key === 'banall') {
+    return {
+      text: [
+        '🚫 批量封',
+        '',
+        '1）把要清的人的消息「多选转发」到我这儿（转一条就够，我认得出是谁）；',
+        '2）转完点「📋 待封清单」，看一眼名单对不对；',
+        '3）在清单上点「全部封禁」，我逐个封并撤历史消息。',
+        '',
+        '封完如实报：成功几个、失败几个、失败的为什么。',
+      ].join('\n'),
+      kb: {
+        inline_keyboard: [
+          [{ text: '📋 待封清单', callback_data: 'c:sweep' }, { text: '🧹 清空待封清单', callback_data: 'c:banclear' }],
+          [{ text: '📋 全部命令', callback_data: 'c:list' }],
+        ],
+      },
+    };
+  }
+  if (key === 'unban') {
+    return {
+      text: [
+        '↩️ 解封一个人',
+        '',
+        '发「/unban 数字id」（id 在待封清单里、申诉卡上、或者他自己发你）。',
+        '解封是一整套：解开 + 摘黑名单 + 违规次数清零 + 7 天名字豁免——少一样，他一进群就会被同一个外语昵称再踢一次。',
+        '',
+        '要一次解一批（比如黑名单里几百个）：点「🗑 一键解封」，先确认再动手。',
+      ].join('\n'),
+      kb: {
+        inline_keyboard: [
+          [{ text: '🗑 一键解封', callback_data: 'a:unbanall' }, { text: '📋 待封清单', callback_data: 'c:sweep' }],
+          [{ text: '📋 全部命令', callback_data: 'c:list' }],
+        ],
+      },
+    };
+  }
+  if (key === 'whiteadd' || key === 'whitedel') {
+    const add = key === 'whiteadd';
+    return {
+      text: [
+        add ? '➕ 加白名单' : '➖ 删白名单',
+        '',
+        add
+          ? '发「/white add 数字id」。加完立刻生效：他发消息、进群都不判。'
+          : '发「/white del 数字id」。删完立刻生效，下一次发消息就按正常规则判。',
+        '',
+        '白名单里的人不删不封、也不进进群洪水窗口；但黑名单优先级更高——被你拉黑过的号，就算在白名单里也照删。',
+      ].join('\n'),
+      kb: {
+        inline_keyboard: [
+          [{ text: '🧾 白名单', callback_data: 'c:white' }, { text: '📋 全部命令', callback_data: 'c:list' }],
+        ],
+      },
+    };
+  }
+  return { text: '这条按钮没认出来，回「全部命令」重挑一个。', kb: common };
+}
+
+/** 清空待封清单：破坏性动作，先要一次明确的点 */
+function sweepClearConfirm() {
+  return {
+    text: [
+      '🧹 清空待封清单',
+      '',
+      '清单里现在的人会被全部丢掉，**一个都不封**。',
+      '这一步不能撤销（要再封只能重新把消息转发给我）。',
+    ].join('\n'),
+    kb: {
+      inline_keyboard: [[
+        { text: '🧹 确认清空', callback_data: 'ub:clear' },
+        { text: '⬅️ 算了', callback_data: 'c:list' },
+      ]],
+    },
+  };
+}
+
+/**
+ * 面板上那些没有独立 callback 的命令，统一在这里执行。
+ * 返回 true 表示已经处理完（调用方直接 return）。
+ */
+async function cmdButton(env, cq, adminChat, data) {
+  const key = data.startsWith('c:') ? data.slice(2) : data.slice(3);
+
+  if (key === 'list') {
+    await sendMessage(env, adminChat, adminCmdText(), false, null, adminCmdKeyboard(await intakePaused(env)));
+    return;
+  }
+  if (key === 'source') {
+    await sendMessage(env, adminChat, await sourceText(), false, null, await backKb(env));
+    return;
+  }
+  if (key === 'install') {
+    await sendMessage(env, adminChat, installText(), false, null, await backKb(env));
+    return;
+  }
+  if (key === 'log') {
+    for (const part of await logText(env, '')) await sendMessage(env, adminChat, part, false, null, RUN_KEYBOARD);
+    return;
+  }
+  if (key === 'feed') {
+    for (const part of await feedText(env, '')) await sendMessage(env, adminChat, part, false, null, RUN_KEYBOARD);
+    return;
+  }
+  if (key === 'welcome') {
+    await sendMessage(env, adminChat, welcomeText(), false, null, PANEL_KEYBOARD);
+    return;
+  }
+  if (key === 'white') {
+    await sendMessage(env, adminChat, await whiteListText(env), false, null, await backKb(env));
+    return;
+  }
+  if (key === 'sweep') {
+    const list = await sweepRead(env);
+    if (!list.length) {
+      await sendMessage(env, adminChat, [
+        '📋 待封清单是空的。',
+        '',
+        '把群里要清的人的消息「多选转发」到我这儿，转一条就够，我认得出是谁；转完回这里看名单。',
+      ].join('\n'), false, null, await backKb(env));
+      return;
+    }
+    await sendMessage(env, adminChat, sweepCard(list), false, null, SWEEP_KEYBOARD);
+    return;
+  }
+  if (key === 'banclear') {
+    const card = sweepClearConfirm();
+    await sendMessage(env, adminChat, card.text, false, null, card.kb);
+    return;
+  }
+  if (key === 'spamon' || key === 'spamoff') {
+    const toOff = key === 'spamoff';
+    const switched = await spamSwitch(env, toOff);
+    if (!switched) {
+      // 写不进 KV 就别嘴上说「已关」——最危险的一种撒谎
+      await sendMessage(env, adminChat, '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, spamKb(await spamOff(env)));
+      return;
+    }
+    await sendMessage(env, adminChat, await spamStatusText(env), false, null, spamKb(toOff));
+    return;
+  }
+  if (key === 'banhelp') {
+    await sendMessage(env, adminChat, sweepHelpText(), false, null, await backKb(env));
+    return;
+  }
+  if (key === 'clear') {
+    await sweepWrite(env, []);
+    await sendMessage(env, adminChat, '🧹 清单已清空，没有封任何人。', false, null, await backKb(env));
+    return;
+  }
+
+  // 剩下的是「要你补一句」的：给中文说明卡，不假装能替你点名
+  const hint = adminCmdHintText(key);
+  await sendMessage(env, adminChat, hint.text, false, null, hint.kb);
+}
+
+/**
  * 后台键盘：只放每天真要点的六件 + 一个「更多」。
  * 低频的（插件清单、状态、预览消息、二改版指向）收进二级，首屏不再一屏铺九行。
  * 「暂停收件」两个方向共用一个位置，状态直接写在按钮上，不会点错。
@@ -629,7 +923,7 @@ function adminKeyboard(paused = false) {
       [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }, { text: '🛡 广告拦截', callback_data: 'a:spam' }],
       [{ text: '📜 运行记录', callback_data: 'a:run' }, { text: '🩺 自检', callback_data: 'a:diag' }],
       [{ text: '📌 重发群入口', callback_data: 'a:pin' }, { text: '🧰 更多', callback_data: 'a:more' }],
-      [{ text: paused ? '▶️ 恢复收件' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
+      [{ text: '🧾 全部命令', callback_data: 'c:list' }, { text: paused ? '▶️ 恢复收件' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
     ],
   };
 }
@@ -642,6 +936,7 @@ const ADMIN_MORE_KEYBOARD = {
     [{ text: '🧩 二改版指向', callback_data: 'a:mod' }, { text: '📋 申诉记录', callback_data: 'a:appeals' }],
     [{ text: '🔤 关键词', callback_data: 'a:rules' }, { text: '📤 导出处罚CSV', callback_data: 'a:csv' }],
     [{ text: '🗑 一键解封', callback_data: 'a:unbanall' }, { text: '🗓 本周周报', callback_data: 'a:weekly' }],
+    [{ text: '🧾 全部命令（一条都不用记）', callback_data: 'c:list' }],
     [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
   ],
 };
@@ -5289,6 +5584,20 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 管理员面板的中文按钮：一个按钮就是一条命令。
+  // 能直接跑的就地跑；需要你补一句的（封谁、解封谁、加谁进白名单）给一张中文说明卡。
+  // 回执一律发到你的私聊（ADMIN_CHAT_ID），不按 cq.message.chat——套餐面板里的按钮偶尔不带 chat，
+  // 兜底逻辑会把它当成群 id，那样后台输出就发到群里去了。
+  if (data.startsWith('c:') || data.startsWith('ub:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这个按钮只对管理员开放');
+      return;
+    }
+    await cmdButton(env, cq, String(env.ADMIN_CHAT_ID), data);
+    await answerCallback(env, cq.id, null);
+    return;
+  }
+
   // 申诉卡：确认误封 / 维持处理。只有你能点，点完两边都有回音
   if (data.startsWith('ap:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
@@ -7044,6 +7353,40 @@ async function sweepBanMany(env, chatId, list) {
  * 清扫入口。不是管理员一律返回 false，原链路照走，群友一点感觉都没有。
  * 群内：回复目标发 /ban。私聊：转发收集、/banall、/banclear、/unban、/banhelp。
  */
+/** 清扫用法说明。命令 /banhelp 和面板「🧹 清扫用法」共用一份 */
+function sweepHelpText() {
+  return [
+    '🧹 清扫用法',
+    '',
+    '1）单条：在群里「回复」刷屏那条消息，发 /ban',
+    '2）批量：把要清的消息多选转发到这儿，转完发 /banall，点「全部封禁」',
+    '3）误封：/unban 123456789（顺手给你 7 天名字豁免，他重进不会被名字再踢）',
+    '4）白名单：/white 看名单 · /white add 数字id · /white del 数字id',
+    '5）开关：/广告开 /广告关 /广告 看自动拦截状态',
+    '',
+    '机器人不自己判谁是广告，只在你点名之后动手。',
+  ].join('\n');
+}
+
+/** 白名单名册正文。命令 /white 和面板按钮 c:white 共用一份，不各写一套（两套迟早写成两个口径） */
+async function whiteListText(env) {
+  const raw = await spamExemptManual(env);
+  const list = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
+  const authors = MODIFIED_SLOTS
+    .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
+    .filter(Boolean)
+    .map((hit) => hit[1]);
+  const lines = ['🧾 群管白名单', ''];
+  lines.push(`· 写死的：匿名管理员、频道转发、你自己（${env.ADMIN_CHAT_ID || '未配'}）`);
+  lines.push(`· 二改作者（自动，uid 绑定）：${authors.length ? authors.join('、') : '没有已绑 uid 的作者'}`);
+  lines.push(`· 群主+管理员：每次现拉，缓存 10 分钟`);
+  lines.push(`· 手写名单（${list.length} 个）：${list.length ? list.join('、') : '空'}`);
+  lines.push('', '加人：/white add 123456789', '删人：/white del 123456789（面板上也有「➕ 加白名单」「➖ 删白名单」）');
+  lines.push('', '白名单只在「发消息」和「进群」两处生效；这里的人不删不封、也不进洪水窗口。');
+  lines.push('黑名单优先级更高：被你拉黑过的号，就算在白名单里也会被删。');
+  return lines.join('\n');
+}
+
 async function handleSweep(message, env) {
   const from = message.from || {};
   if (!sweepOwner(env, from.id)) return false;
@@ -7118,19 +7461,7 @@ async function handleSweep(message, env) {
       let list = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
 
       if (!action || action === 'list') {
-        const authors = MODIFIED_SLOTS
-          .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
-          .filter(Boolean)
-          .map((hit) => hit[1]);
-        const lines = ['🧾 群管白名单', ''];
-        lines.push(`· 写死的：匿名管理员、频道转发、你自己（${env.ADMIN_CHAT_ID || '未配'}）`);
-        lines.push(`· 二改作者（自动，uid 绑定）：${authors.length ? authors.join('、') : '没有已绑 uid 的作者'}`);
-        lines.push(`· 群主+管理员：每次现拉，缓存 10 分钟`);
-        lines.push(`· 手写名单（${list.length} 个）：${list.length ? list.join('、') : '空'}`);
-        lines.push('', '加人：/white add 123456789', '删人：/white del 123456789');
-        lines.push('', '白名单只在「发消息」和「进群」两处生效；这里的人不删不封、也不进洪水窗口。');
-        lines.push('黑名单优先级更高：被你拉黑过的号，就算在白名单里也会被删。');
-        await sendMessage(env, chat.id, lines.join('\n'));
+        await sendMessage(env, chat.id, await whiteListText(env));
         return true;
       }
 
@@ -7170,17 +7501,7 @@ async function handleSweep(message, env) {
     }
 
     if (command === 'banhelp') {
-      await sendMessage(env, chat.id, [
-        '🧹 清扫用法',
-        '',
-        '1）单条：在群里「回复」刷屏那条消息，发 /ban',
-        '2）批量：把要清的消息多选转发到这儿，转完发 /banall，点「全部封禁」',
-        '3）误封：/unban 123456789（顺手给你 7 天名字豁免，他重进不会被名字再踢）',
-        '4）白名单：/white 看名单 · /white add 数字id · /white del 数字id',
-        '5）开关：/广告开 /广告关 /广告 看自动拦截状态',
-        '',
-        '机器人不自己判谁是广告，只在你点名之后动手。',
-      ].join('\n'));
+      await sendMessage(env, chat.id, sweepHelpText());
       return true;
     }
   }
