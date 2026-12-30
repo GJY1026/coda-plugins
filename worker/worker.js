@@ -2760,7 +2760,7 @@ async function spamStatusText(env) {
     '纯拉丁字母的「拉私聊/要联系方式」（dm、whatsapp、telegram、mensaje…）同样一票封。',
     '不含汉字才判：贴外语歌词来问「这是什么意思」不会被封；日文、韩文一律不动（群里天天贴歌名）。',
     '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
-    '进群洪水：同一条邀请链接 10 分钟内进 6 个人 = 农场在批量导人，这一波连同刚进来的全封（撤历史消息），链接标脏 24 小时，之后从它进来的一律直接封；进到 12 个我直接把链接撤掉。管理员自己建的链接不算。卡上「当成正常」可以把链接洗白。',
+    '进群洪水：同一条邀请链接 10 分钟内进来 6 个、里面就有好几个名字是外语，按农场处理，这一波一起封（撤历史消息）。链接我不撤也不标，后面再涌进来照样一批一批按人封。',
     '开关：「/广告关」「/广告开」。',
   ].join('\n');
 }
@@ -3962,33 +3962,88 @@ async function handleCallback(cq, env) {
       return;
     }
 
-    if (action === 'clean') {
-      // 洪水卡上点的「当成正常」：是我自己在放人，把这条链接洗白，别再把进来的人当农场
-      const hash = argA;
-      let targetChat = null;
+    if (action === 'del') {
+      const list = await audioAutoList(env);
+      const next = list.filter((x) => String(x.msgId) !== String(arg));
+      const done = await audioAutoSave(env, next);
+      if ((cq.message || {}).chat && (cq.message || {}).message_id) {
+        await editCard(
+          env, cq.message.chat.id, cq.message.message_id,
+          done ? '🗑 已从音源卡撤掉这个按钮。' : '⚠️ 没写进 KV，再点一次试试。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, done ? '已撤掉' : '没写进去');
+      return;
+    }
+    await answerCallback(env, cq.id, '没认出来');
+    return;
+  }
+
+  // 广告拦截卡：只有管理员能点。动作都很具体——删一条、拉黑一个人、或者承认误判
+  if (data.startsWith('s:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const [, action, argA, argB, argC] = data.split(':');
+    const cardChatId = (cq.message || {}).chat ? cq.message.chat.id : null;
+    const cardMsgId = (cq.message || {}).message_id || null;
+
+    if (action === 'ok') {
+      if (cardChatId && cardMsgId) {
+        await editCard(env, cardChatId, cardMsgId, '✅ 放行了，原消息没动。', { inline_keyboard: [] });
+      }
+      await answerCallback(env, cq.id, '好，放行');
+      return;
+    }
+
+    if (action === 'ban') {
+      const done = await spamAddBlock(env, argA);
+      if (cardChatId && cardMsgId) {
+        await editCard(
+          env, cardChatId, cardMsgId,
+          done
+            ? `🚫 已把 ${argA} 拉黑：以后这个号发什么都会被删。\n要解除跟我说一句，我清掉 meta:spam_block 里的记录。`
+            : '⚠️ 没写进 KV，可能抽风了，再点一次试试。',
+          { inline_keyboard: [] },
+        );
+      }
+      await answerCallback(env, cq.id, done ? '已拉黑' : '没写进去');
+      return;
+    }
+
+    if (action === 'rev') {
+      // 进群洪水卡上点的：把那条邀请链接撤掉，新点它的人就进不来
+      let link = '';
+      let targetChat = chat && chat.id;
       try {
-        const raw = await env.STATS.get(`spam-link:${hash}`);
-        if (raw) targetChat = JSON.parse(raw).chat || null;
-      } catch { /* 不知道群 id 就只洗脏标记 */ }
-      try { await env.STATS.delete(`spam-dirty:${hash}`); } catch { /* 删不掉就靠缓存那条空值顶 60 秒 */ }
-      try { await env.STATS.delete(`spam-floodtotal:${hash}`); } catch { /* 总数清不掉也没关系 */ }
-      await rememberValue(`spam-dirty:${hash}`, '', 60);
-      // 洪水计数也要归零，否则下一次进来 count 直接又过线，链接立刻重新变脏
-      if (targetChat) {
-        await rememberValue(`spam-join:${targetChat}:${hash}`, JSON.stringify({ at: Date.now(), ids: [] }), 5);
+        const raw = await env.STATS.get(`spam-link:${argA}`);
+        if (raw) {
+          const saved = JSON.parse(raw);
+          link = saved.link || '';
+          targetChat = saved.chat || targetChat;
+        }
+      } catch { /* 读不到就当作撤不了，卡片里会说清楚 */ }
+      let revoked = false;
+      if (/^https?:\/\/t\.me\//.test(link) && targetChat) {
+        revoked = await tgCall(env, 'revokeChatInviteLink', { chat_id: targetChat, invite_link: link });
       }
       if (cardChatId && cardMsgId) {
         await editCard(
           env,
           cardChatId,
           cardMsgId,
-          '✅ 这条链接已洗白：算你自己在放人。\n从它进来的人不再自动封，只按名字和正文判。',
+          revoked
+            ? '🔗 这条邀请链接已经撤掉，新点的人进不来。\n已经进群的不受影响，谁贴广告我照样删。'
+            : '⚠️ 没撤掉：多半是我没有「邀请用户」权限，或者这条链接是别人建的。到群设置里手动撤销更快。',
           { inline_keyboard: [] },
         );
       }
-      await answerCallback(env, cq.id, '已洗白');
+      await answerCallback(env, cq.id, revoked ? '已撤掉' : '没撤掉');
       return;
     }
+
 
     if (action === 'del') {
       const targetChat = argA || (chat && chat.id);
@@ -5074,10 +5129,13 @@ const SWEEP_KEYBOARD = {
 };
 
 const LINK_FLOOD_WINDOW = 600;   // 10 分钟
-const LINK_FLOOD_LIMIT = 6;      // 同一条链接 10 分钟进 6 个人 = 农场在批量导人
-const LINK_FLOOD_REVOKE = 12;    // 到 12 个就直接把链接撤掉止血
+const LINK_FLOOD_LIMIT = 6;      // 同一条邀请链接 10 分钟进 6 个人
+const LINK_FLOOD_SUSPECT = 3;    // 这一批里至少 3 个名字就可疑，才按农场处理
 
-/** 一条邀请链接的进群节奏：{ linkHash, ids, count }，窗口过了自动重开 */
+/**
+ * 一条邀请链接的进群节奏：{ ids: [{id, bad, n}], count, bad }，窗口过了自动重开。
+ * 只记人，不记链接的好坏 —— 链接一个字都不动，撤和标脏都不做。
+ */
 async function linkFloodMark(env, chat, inviteLink, user) {
   const linkHash = spamHash(inviteLink);
   const key = `spam-join:${chat.id}:${linkHash}`;
@@ -5090,48 +5148,25 @@ async function linkFloodMark(env, chat, inviteLink, user) {
   if (!state || !Array.isArray(state.ids) || Date.now() - state.at > LINK_FLOOD_WINDOW * 1000) {
     state = { at: Date.now(), ids: [] };
   }
-  if (!state.ids.includes(String(user.id))) state.ids.push(String(user.id));
+  const named = [user.first_name, user.last_name].filter(Boolean).join(' ') || (user.username ? '@' + user.username : '某人');
+  if (!state.ids.some((x) => String(x.id) === String(user.id))) {
+    // 只把「昵称是外语」算进可疑数：带推广词/随机串的判定留给他发话那一层，
+    // 拿它们凑数会在正常放人时把一批真人一起封掉。
+    state.ids.push({ id: String(user.id), bad: spamNameHit(user) === '昵称是外语' ? 1 : 0, n: named.slice(0, 24) });
+  }
   state.ids = state.ids.slice(-40);
   await rememberValue(key, JSON.stringify(state), LINK_FLOOD_WINDOW);
-  // 同一条链接 24 小时内的总人数（窗口会重置，撤销判断要看总数，不然永远到不了线）
-  let total = 0;
-  try {
-    total = (Number(await env.STATS.get(`spam-floodtotal:${linkHash}`)) || 0) + 1;
-    await env.STATS.put(`spam-floodtotal:${linkHash}`, String(total), { expirationTtl: 86400 });
-  } catch {
-    total = state.ids.length;
-  }
-  return { linkHash, ids: state.ids, count: state.ids.length, total };
+  return {
+    linkHash,
+    ids: state.ids,
+    count: state.ids.length,
+    bad: state.ids.filter((x) => x.bad).length,
+  };
 }
 
-/** 脏链接：判过之后 24 小时，从它进来的一律直接封（缓存 + KV 双份，缓存被驱逐也不会漏） */
-async function linkIsDirty(env, linkHash) {
-  if (await recall(`spam-dirty:${linkHash}`)) return true;
-  try {
-    return Boolean(await env.STATS.get(`spam-dirty:${linkHash}`));
-  } catch {
-    return false;
-  }
-}
-
-async function markLinkDirty(env, chat, inviteLink, linkHash) {
-  await rememberValue(`spam-dirty:${linkHash}`, '1', 86400);
-  try {
-    await env.STATS.put(
-      `spam-dirty:${linkHash}`,
-      JSON.stringify({ link: inviteLink, chat: (chat || {}).id, at: Date.now() }),
-      { expirationTtl: 86400 },
-    );
-  } catch {
-    // 存不下就靠缓存那 24 小时
-  }
-}
-
-/** 链接是管理员/群主自己建的就当正经放人，不判洪水 */
-async function linkOwnedByAdmin(env, chat, linkObj) {
-  const creator = (linkObj && linkObj.creator) || null;
-  if (!creator || !creator.id) return false;
-  return spamExemptId(env, (chat || {}).id, creator.id);
+/** 封完一批就把窗口清零，让下一波重新数（不然每进来一个人就把整批再封一遍） */
+async function clearLinkFlood(env, chat, linkHash) {
+  await rememberValue(`spam-join:${chat.id}:${linkHash}`, JSON.stringify({ at: Date.now(), ids: [] }), 5);
 }
 
 /** 把这一波已经进来的全封掉，返回真正封掉的个数 */
@@ -5144,84 +5179,19 @@ async function banFloodBatch(env, chat, ids) {
   return done;
 }
 
-/** 一条脏链接带进来的人到两位数就别再挡了，直接把它撤掉止血（撤了之后没人能再点） */
-async function revokeDirtyLink(env, chat, inviteLink, linkHash, total) {
-  if (!linkHash) return false;
-  if (await recall(`spam-revoked:${linkHash}`)) return true;
-  await rememberValue(`spam-revoked:${linkHash}`, '1', 86400);
-  const revoked = await tgCall(env, 'revokeChatInviteLink', { chat_id: (chat || {}).id, invite_link: inviteLink });
-  if (revoked && env.ADMIN_CHAT_ID) {
-    await sendMessage(
-      env,
-      String(env.ADMIN_CHAT_ID),
-      `🔗 这条链接今天已经送进来 ${total} 个号，我直接撤了：${inviteLink}\n进来到现在的一律封过，后面点它的人进不来。要放人重新建一条链接，别用这条。`,
-      false,
-      null,
-      null,
-      true,
-    );
-  }
-  return revoked;
-}
-
-/** 脏链接首次判定时的一张卡：说清楚为什么，带一键撤销 */
-async function floodAlert(env, chat, inviteLink, linkHash, count) {
+/** 一波按农场处理后的通知：链接一个字没动，只说人 */
+async function floodAlert(env, inviteLink, count, badCount, names) {
   if (!env.ADMIN_CHAT_ID) return;
-  try {
-    await env.STATS.put(
-      `spam-link:${linkHash}`,
-      JSON.stringify({ link: inviteLink, chat: (chat || {}).id }),
-      { expirationTtl: 86400 },
-    );
-  } catch {
-    // 存不下只是没有撤销按钮，提示照发
-  }
-  await sendMessage(
-    env,
-    String(env.ADMIN_CHAT_ID),
-    [
-      `🚪 同一条邀请链接 10 分钟内进了 ${count} 个人，按农场批量导人处理`,
-      `链接：${inviteLink}`,
-      '',
-      `这一波已经进来的 ${count} 个全封了（连他们发过的消息一起撤）。`,
-      '这条链接我已标脏，往后从它进来的一律直接封，不再一个个等发话。',
-      '如果是你自己在放人，点右边「当成正常」把它洗白；链接本身要是不想留了，点左边撤掉。',
-    ].join('\n'),
-    false,
-    null,
-    {
-      inline_keyboard: [[
-        { text: '🔗 撤掉这条链接', callback_data: `s:rev:${linkHash}` },
-        { text: '✅ 当成正常（洗白）', callback_data: `s:clean:${linkHash}` },
-      ]],
-    },
-    false,
-  );
-}
-
-/** 脏链接每挡住一个人就更新这一条，绝不刷屏 */
-async function floodTick(env, chat, user, linkHash, how) {
-  if (!env.ADMIN_CHAT_ID) return;
-  const key = 'meta:flood_notice';
-  const countKey = 'meta:flood_count';
-  let prev = null;
-  let round = 0;
-  try {
-    prev = await env.STATS.get(key);
-    round = (Number(await env.STATS.get(countKey)) || 0) + 1;
-    await env.STATS.put(countKey, String(round), { expirationTtl: 86400 });
-  } catch {}
-  const text = [
-    `⛔ 挡下一个（${how}）`,
-    `谁：${sweepLabel(user)}（${user.id}）`,
+  const lines = [
+    `🚪 同一条邀请链接 10 分钟内进来 ${count} 个，其中 ${badCount} 个名字就可疑`,
+    `链接（我没动它）：${inviteLink}`,
     '',
-    `这条脏链接今天已经挡住 ${round} 个，全部删消息 + 封号。封错了私聊 /unban ${user.id}。`,
-  ].join('\n');
-  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, null, true);
-  if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
-  if (sent && sent !== true) {
-    try { await env.STATS.put(key, String(sent)); } catch {}
-  }
+    `这一波 ${count} 个全封了，连他们发过的消息一起撤。`,
+  ];
+  if (names.length) lines.push(`他们是谁：${names.join('、')}`);
+  lines.push('封错了私聊 /unban 数字id。');
+  lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null, false);
 }
 
 /**
@@ -5479,29 +5449,16 @@ async function handleChatMember(change, env) {
     return;
   }
 
-  // 进群洪水：一批号攥着同一条邀请链接在十分钟里涌进来，是刷广告最顺手的入口。
-  // 2026-12-31 这波就是这样：同一个 t.me/+pn4N… 几分钟送进来四十多个阿语号，
-  // 光靠「昵称是外语」一个个封太被动 —— 链接一旦判脏，之后从它进来的一律直接封。
+  // 进群洪水：一批号攥着同一条邀请链接十分钟里涌进来，是刷广告最顺手的入口。
+  // 链接本身一个字都不动（不撤、不标脏）—— 只按人处置：这一波里已经有好几个名字暴露了，
+  // 就把这一波一起封掉，省得一个个等他开口。
   const inviteLink = (change.invite_link && change.invite_link.invite_link) || '';
   if (inviteLink) {
     const rush = await linkFloodMark(env, chat, inviteLink, user);
-    if (await linkIsDirty(env, rush.linkHash)) {
-      // 脏链接里出来的，不看名字不看正文，进来就封
-      await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: user.id, revoke_messages: true });
-      await floodTick(env, chat, user, rush.linkHash, '走已标脏的邀请链接');
-      if (rush.total >= LINK_FLOOD_REVOKE) {
-        await revokeDirtyLink(env, chat, inviteLink, rush.linkHash, rush.total);
-      }
-      return;
-    }
-    if (rush.count >= LINK_FLOOD_LIMIT && !(await linkOwnedByAdmin(env, chat, change.invite_link))) {
-      await markLinkDirty(env, chat, inviteLink, rush.linkHash);
-      // 这一波已经在窗口里进来的，连同当前这个一起封
-      const doneCount = await banFloodBatch(env, chat, rush.ids);
-      await floodAlert(env, chat, inviteLink, rush.linkHash, doneCount);
-      if (rush.total >= LINK_FLOOD_REVOKE) {
-        await revokeDirtyLink(env, chat, inviteLink, rush.linkHash, rush.total);
-      }
+    if (rush.count >= LINK_FLOOD_LIMIT && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
+      const doneCount = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
+      await clearLinkFlood(env, chat, rush.linkHash);
+      await floodAlert(env, inviteLink, doneCount, rush.bad, rush.ids.map((x) => x.n).filter(Boolean));
       return;
     }
   }
