@@ -682,20 +682,24 @@ async function intakePaused(env) {
   try { return (await env.STATS.get('meta:intake')) === 'paused'; } catch { return false; }
 }
 
+// 面板上「待审 n 个」每次都是现数的：这个数字直接决定你去不去处理积压，
+// 宁可多花一次 list 额度，也不能让它停在半分钟前的样子（刚收下的投稿还写着「等你确认」）。
+// KV 的 list 额度是 1000 次/天，面板一天点不到 20 次，离上限很远。
+async function panelReviewCount(env) {
+  if (!env.STATS) return '';
+  try {
+    const res = await env.STATS.list({ prefix: 'review:', limit: 50 });
+    const n = (res.keys || []).length;
+    return n ? (res.list_complete ? `${n} 个` : `${n}+ 个`) : '';
+  } catch { return ''; }
+}
+
 /** 面板首屏就把该知道的说完：源多大、收件开没开、拦截开没开、上轮干了什么、有没有积压 */
 async function adminPanelText(env) {
   // 八件事互不依赖，一次并发问完。以前是「两个并发 → 暂停一路 → 待补交一路」串四趟，
   // 每趟都得等一个网络往返，首屏要慢一秒多。
   // 待审只做一次轻量 list（不逐条 get）：够判断「有没有积压」，不把首屏拖重。
-  const reviewProbe = (async () => {
-    if (!env.STATS) return '';
-    try {
-      const res = await env.STATS.list({ prefix: 'review:', limit: 50 });
-      const n = (res.keys || []).length;
-      if (!n) return '';
-      return res.list_complete ? `${n} 个` : `${n}+ 个`;
-    } catch { return ''; }
-  })();
+  const reviewProbe = panelReviewCount(env);
   const [index, state, paused, pending, blocked, queue, off, reviewCount] = await Promise.all([
     fetchJson(INDEX_URL),
     stateJson(env, 'telegram'),
@@ -2756,13 +2760,18 @@ async function modifiedAuthorMeta(env) {
   return meta;
 }
 
+const DYN_SLOT_RE = /^dyn-(\d+)$/;   // 预编译：这条以前每条群消息都新建两次正则
+let AUTHOR_IDS_ONCE = null;          // MODIFIED_SLOTS / MODIFIED_TAGS 是常量，算一遍就够
+
 function spamExemptAuthorIds() {
-  return [...new Set(
+  if (AUTHOR_IDS_ONCE) return AUTHOR_IDS_ONCE;
+  AUTHOR_IDS_ONCE = [...new Set(
     [...MODIFIED_SLOTS.map((slot) => slot.key), ...Object.keys(MODIFIED_TAGS)]
-      .map((key) => /^dyn-(\d+)$/.exec(key || ''))
+      .map((key) => DYN_SLOT_RE.exec(key || ''))
       .filter(Boolean)
-      .map((hit) => hit[1]),
-  )].map((id) => String(id));
+      .map((hit) => String(hit[1])),
+  )];
+  return AUTHOR_IDS_ONCE;
 }
 
 /**
@@ -2775,7 +2784,7 @@ async function spamExemptAuthor(env, message) {
   const name = [from.first_name, from.last_name, from.username].filter(Boolean).join(' ');
   const { slots } = await modifiedAuthorMeta(env);
   return MODIFIED_SLOTS.some((slot) => slot.hint
-    && !/^dyn-\d+$/.test(slot.key || '')
+    && !DYN_SLOT_RE.test(slot.key || '')
     && !slots.has(String(slot.key))
     && slot.hint.test(name));
 }
@@ -2795,6 +2804,19 @@ const SPAM_ADMIN_TTL = 600;
  * getChatAdministrators、读一次 KV 名单。一天几千条消息就白白烧掉一大半 KV 读额度。
  * 内存层只在一个 isolate 内有效（不能当持久缓存用），所以 TTL 只给到 1～2 分钟，
  * 作用是「同一批消息共用一次结果」，而不是「长期记住」。
+ *
+ * 缓存一共四层，「上一层命中就不往下走」：
+ *   1) 模块内存（isolate 内，30 秒～2 分钟）：挡同一批消息里的重复读，最便宜
+ *   2) caches.default（同机房共享，分钟级）：挡同机房不同 isolate
+ *   3) KV（全局，唯一真相）：跨机房、跨 isolate 都认它
+ *   4) KV 的 list()（spam-block: / panel: / review: 这些前缀）：只在第 3 层没有汇总值时兜底
+ *
+ * ⚠️ 两条硬边界，改代码时别踩：
+ *   - caches.default 按机房各存一份，跨机房挡不住重复 —— 只给「重复一次代价很小」的节流用
+ *     （多提示一句、多一张二手卡）。申诉次数/升级标记/冷却这类重复一次就出错的，一律走 KV。
+ *   - KV 的 list() 是最终一致的（跨机房滞后通常几十秒到一分钟），
+ *     任何「先 list 再据结果写回」的逻辑都不能当强一致用；
+ *     名单/计数一律维护一个汇总 key（`spam-block-list` 这种）来读，list 只做迁移与兜底。
  */
 const SPAM_MEMO = new Map();
 const SPAM_MEMO_MAX = 400;
@@ -2999,9 +3021,14 @@ async function spamOff(env) {
 const SPAM_BLOCK_PREFIX = 'spam-block:';
 const SPAM_BLOCK_LEGACY_MAX = 200;
 
+// 名单改过之后边缘 key 里只留这个标记，谁读到谁去 KV 重建：
+// 拉黑是「读旧名单 → 加一个人 → 写回」，两个人同时拉黑时后写的会把前一个盖掉，
+// 被盖掉的那个照样发言、照样发广告。留标记不读内容，就没有「覆盖」这回事。
+const SPAM_BLOCK_STALE = '!';
+
 async function spamBlockList(env) {
   const hit = await recall('spam-block-list');
-  if (hit) return hit === '-' ? [] : hit.split(',');
+  if (hit && hit !== SPAM_BLOCK_STALE) return hit === '-' ? [] : hit.split(',');
   try {
     let users = [];
     try {
@@ -3034,10 +3061,9 @@ async function spamAddBlock(env, uid) {
   try {
     // 只写这一个人的这一条，不碰别人的
     await env.STATS.put(SPAM_BLOCK_PREFIX + uidText, '1');
-    // 顺手把读缓存对齐，管理员点完「拉黑」下一次就生效，不用等 5 分钟
-    const list = await spamBlockList(env);
-    const next = list.includes(uidText) ? list : [...list, uidText].slice(-SPAM_BLOCK_LEGACY_MAX);
-    await rememberValue('spam-block-list', next.length ? next.join(',') : '-', 300);
+    // 边缘层打失效标记：下一个读的人去 KV 重建，谁也不用「读旧再写回」
+    await rememberValue('spam-block-list', SPAM_BLOCK_STALE, 5);
+    await spamBlockList(env);
     return true;
   } catch {
     return false;
@@ -3065,10 +3091,9 @@ async function spamRemoveBlock(env, uid) {
         }
       }
     } catch { /* 老名单读不到不影响 per-uid key 已经删掉这件事 */ }
-    // 边缘缓存对齐：删完立刻生效，不用等 5 分钟
-    const list = await spamBlockList(env);
-    const next = list.filter((x) => x !== uidText);
-    await rememberValue('spam-block-list', next.length ? next.join(',') : '-', 300);
+    // 同样走失效标记：删完立刻生效，也不会因为并发把别人的条目写没
+    await rememberValue('spam-block-list', SPAM_BLOCK_STALE, 5);
+    await spamBlockList(env);
     return true;
   } catch {
     return false;
@@ -3786,8 +3811,12 @@ async function handleAppeal(env, chatId, message) {
   // 这些是「百分百确定」那一类，再走复核只会把噪声搬到你面前，也让号知道申诉这条路通着。
   if (rec && rec.appealable === false) return true;
 
+  // 冷却走 KV 而不是 caches.default：caches.default 按机房各存一份，
+  // 他换个出口 IP 落到别的机房，6 小时冷却就白设了，重点是你会被同一件事刷两遍。
   const coolKey = `appeal-cool:${uid}`;
-  if (await cached(coolKey)) {
+  let cooled = false;
+  try { cooled = Boolean(await env.STATS.get(coolKey)); } catch { cooled = false; }
+  if (cooled) {
     await sendMessage(env, chatId, '这条申诉我刚收到了，正在等群主拍板，不用再发一遍。');
     return true;
   }
@@ -3837,7 +3866,7 @@ async function handleAppeal(env, chatId, message) {
     return true;
   }
 
-  await remember(coolKey, APPEAL_COOL);
+  try { await env.STATS.put(coolKey, '1', { expirationTtl: APPEAL_COOL }); } catch { /* 写不进去最多再收一条 */ }
 
   if (!rec) {
     await sendMessage(env, chatId, [
@@ -8626,7 +8655,13 @@ async function editCard(env, chatId, messageId, text, keyboard) {
   return true;
 }
 
-/** 轻量去重：借边缘缓存记一笔，不必额外建 KV */
+/**
+ * 轻量去重：借边缘缓存记一笔，不必额外建 KV。
+ * 只记「这个 key 出现过吗」（不记内容）。
+ * ⚠️ 它按机房各存一份，跨机房挡不住重复：只用在「重复一次代价很小」的节流上
+ * （同一件事多提示一句、多一张二手卡）。凡是「重复一次就出错」的状态
+ * （申诉次数、申诉升级标记、冷却），一律走 KV，别用这个。
+ */
 async function cached(key) {
   try {
     const hit = await caches.default.match(new Request(`https://coda-bot.internal/${encodeURIComponent(key)}`));
@@ -8680,7 +8715,9 @@ function commandEntities(text) {
   let offset = 0;
   for (const line of text.split('\n')) {
     const head = line.split(' ')[0];
-    if (/^\/[A-Za-z0-9_]+$/.test(head)) {
+    // 群里发的 `/ban@codaxiaozhulibot` 也整串算一个命令：以前只认 `/ban`，
+    // 带 @ 的那半截就不高亮，面板里点不动。
+    if (/^\/[A-Za-z0-9_]+(@[A-Za-z0-9_]+)?$/.test(head)) {
       entities.push({ type: 'bot_command', offset, length: head.length });
     }
     offset += line.length + 1;
