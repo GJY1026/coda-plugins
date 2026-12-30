@@ -1,0 +1,85 @@
+name: kv 用量快照
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  u:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 查当天全部 KV 指标
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
+        run: |
+          python3 - <<'PY'
+          import os, json, datetime, urllib.request
+          acct = os.environ["CF_ACCOUNT_ID"].strip()
+          tok = os.environ["CF_API_TOKEN"].strip()
+          ns = os.environ.get("CF_KV_NAMESPACE", "").strip()
+          now = datetime.datetime.now(datetime.timezone.utc)
+          day = now.strftime("%Y-%m-%d")
+
+          def gql(query):
+              req = urllib.request.Request(
+                  "https://api.cloudflare.com/client/v4/graphql",
+                  data=json.dumps({"query": query}).encode(),
+                  headers={"Authorization": "Bearer " + tok,
+                           "Content-Type": "application/json",
+                           "User-Agent": "coda-kv-snapshot/1.0"},
+                  method="POST")
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          print(f"|NOW {now.isoformat()} UTC | DAY {day}")
+
+          q = ('query{viewer{accounts(filter:{accountTag:"%s"}){'
+               'kvOperationsAdaptiveGroups(limit:100,filter:{date_geq:"%s",date_leq:"%s"})'
+               '{count dimensions{actionType date}}}}}') % (acct, day, day)
+          try:
+              d = gql(q)
+              if d.get("errors"):
+                  print("[ops] 报错:", d["errors"])
+              acc = d["data"]["viewer"]["accounts"][0]["kvOperationsAdaptiveGroups"] or []
+              per = {}
+              for g in acc:
+                  dims = g.get("dimensions") or {}
+                  per[dims.get("actionType")] = per.get(dims.get("actionType"), 0) + int(g.get("count") or 0)
+              print("[ops]", json.dumps(per, ensure_ascii=False))
+          except Exception as e:
+              print("[ops] 失败:", e)
+
+          q2 = ('query{viewer{accounts(filter:{accountTag:"%s"}){'
+                'kvStorageAdaptiveGroups(limit:10,filter:{date_geq:"%s",date_leq:"%s"})'
+                '{max{byteCount} dimensions{date}}}}}') % (acct, day, day)
+          try:
+              d2 = gql(q2)
+              if d2.get("errors"):
+                  print("[storage] 报错:", json.dumps(d2["errors"], ensure_ascii=False))
+              else:
+                  acc2 = d2["data"]["viewer"]["accounts"][0]["kvStorageAdaptiveGroups"] or []
+                  for g in acc2:
+                      print("[storage]", g["dimensions"].get("date"), "maxByte", (g.get("max") or {}).get("byteCount"))
+          except Exception as e:
+              print("[storage] 失败:", e)
+
+          if ns:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.cloudflare.com/client/v4/accounts/{acct}/storage/kv/namespaces/{ns}/keys?limit=1000",
+                      headers={"Authorization": "Bearer " + tok, "User-Agent": "coda-kv-snapshot/1.0"})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      kd = json.loads(r.read().decode())
+                  print("[keys] 键数量（首屏上限1000）:", len(kd.get("result") or []))
+              except Exception as e:
+                  print("[keys] 失败:", e)
+          PY
+      - name: 自删本文件
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@users.noreply.github.com"
+          git rm .github/workflows/kv-snapshot.yml
+          git commit -m "快照完成，移除临时工作流"
+          git push
