@@ -1559,6 +1559,8 @@ async function handlePrivate(message, env) {
   // 群友私聊：只给「源 / 清单 / 装法 / 面板」，后台指令一律不给。
   // 顺手把话说明白 —— 之前这里回「不接受外部指令」，但群里又提示「点我头像发 /start」，自相矛盾。
   if (env.ADMIN_CHAT_ID && chatId !== String(env.ADMIN_CHAT_ID)) {
+    // 被判过的人先私聊我申诉：我先把当初的判定理清，再交给你拍板（比让他去找群主快一步）
+    if (await handleAppeal(env, chatId, message)) return;
     // 从群里「💬 领收款码」进来的人带的是 /start donate —— 进门就把码发给他，不用再点按钮
     const raw = String(message.text || '').trim();
     const [head, ...rest] = raw.split(/\s+/);
@@ -2984,6 +2986,37 @@ async function spamAddBlock(env, uid) {
   }
 }
 
+/** 确认误封之后要从黑名单里摘掉他：不然他一进群就被「黑名单里的号又进来了」再封一次 */
+async function spamRemoveBlock(env, uid) {
+  const uidText = String(uid || '');
+  if (!uidText) return false;
+  try {
+    await env.STATS.delete(SPAM_BLOCK_PREFIX + uidText);
+    // 升级前的老名单里也摘掉，否则下次迁移又把他写回来
+    try {
+      const raw = await env.STATS.get(SPAM_BLOCK_KEY);
+      if (raw) {
+        let legacy = [];
+        try { legacy = JSON.parse(raw); } catch { legacy = []; }
+        if (Array.isArray(legacy)) {
+          const next = legacy.map(String).filter((x) => x !== uidText);
+          if (next.length !== legacy.length) {
+            if (next.length) await env.STATS.put(SPAM_BLOCK_KEY, JSON.stringify(next));
+            else await env.STATS.delete(SPAM_BLOCK_KEY);
+          }
+        }
+      }
+    } catch { /* 老名单读不到不影响 per-uid key 已经删掉这件事 */ }
+    // 边缘缓存对齐：删完立刻生效，不用等 5 分钟
+    const list = await spamBlockList(env);
+    const next = list.filter((x) => x !== uidText);
+    await rememberValue('spam-block-list', next.length ? next.join(',') : '-', 300);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------- 累计违规：发广告超过 N 次直接踢 ----------------
 // 只数「已经确认是广告」的那几类（硬特征命中、模型也判是、黑名单命中），
 // 拿不准但没删的一律不计数，免得误伤攒成踢人。
@@ -3536,7 +3569,7 @@ async function spamPlanStrike(env, chatId, uid, opts = {}) {
     count = (await spamStrikeCount(env, chatId, uid)) + 1;
   } catch { /* 读不到就按第 1 次说，别把次数编大 */ }
   const action = opts.banNow && base > 0 ? 'ban' : (limit && count >= limit ? 'kick' : 'delete');
-  return { count, limit, action };
+  return { count, limit, action, appealable: opts.appealable === true };
 }
 
 /**
@@ -3553,6 +3586,9 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
   const tellKey = `spam-tell:${chat.id}:${target.id}`;
   if (action === 'delete' && plan.kind !== 'manual' && (await cached(tellKey))) return false;
   await remember(tellKey, 300);
+
+  // 顺手记一份处置档案：他等下来申诉，我得说得出「当初为什么」
+  await spamCaseSave(env, chat, target, plan, quote);
 
   const lines = [];
   const isJoinish = plan.kind === 'join' || plan.kind === 'flood';
@@ -3571,7 +3607,7 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
       ? '处理：已经把你封掉，不能再加进来。'
       : '处理：按刷屏处理——这条删掉，号也一起封，之后不能再加回来。');
   } else if (action === 'kick') {
-    lines.push('', `处理：累计第 ${plan.count} 次——这条删掉，人也移出群；想回来要让群主重新邀请。`);
+    lines.push('', `处理：累计第 ${plan.count} 次——这条删掉，人也移出群。`);
   } else if (plan.kind === 'manual') {
     lines.push('', '处理：这条已经删掉了。');
   } else if (plan.limit) {
@@ -3580,13 +3616,234 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
     lines.push('', '处理：这条删掉。');
   }
 
-  lines.push('', plan.tail || (isJoinish || action === 'ban'
-    ? `这个群只聊 Coda。真人被误封的话，让群主私聊发 /unban ${target.id} 放回来。`
-    : '这里只聊 Coda：招募、拉人、带单、导流到私聊一律不留。'));
+  const tellTail = isJoinish || action === 'ban' || action === 'kick'
+    ? (plan.appealable === true
+      ? `这个群只聊 Coda。觉得是误封，直接私聊 @${BOT_USERNAME} 发一句「申诉」，我先把当初的判定理清再交给群主定。`
+      : '这个群只聊 Coda：招募、拉人、带单、导流到私聊一律不留。')
+    : '这里只聊 Coda：招募、拉人、带单、导流到私聊一律不留。';
+  lines.push('', plan.tail || tellTail);
 
   const shown = await sendEphemeral(env, chat.id, target.id, lines.join('\n'));
   if (!shown) console.log('处置说明没递到本人', target.id, action);
   return shown;
+}
+
+// ---------------- 误封申诉：他先找我，我再找你 ----------------
+// 以前文案让被处置的人「去找群主」，等于把活推给一个不在场的人。
+// 现在他私聊我发一句「申诉」，我先把当初怎么判的、判得站不站得住理清，
+// 再连着他的原话一起放到你面前 —— 你只需要点一下「放他回来」或「维持」。
+const CASE_PREFIX = 'spam-case:';
+const CASE_TTL = 30 * 24 * 3600;      // 30 天内都答得出「当初为什么」
+const APPEAL_COOL = 6 * 3600;         // 同一个人 6 小时只受理一次
+const APPEAL_MAX = 3;                 // 一个人最多申诉 3 次，别拿它当骚扰通道
+const APPEAL_TIMES_TTL = 30 * 24 * 3600;
+// 只记事实：什么时候、按什么判的、原文、第几次。不记猜测，也不记他申诉了几次以外的画像。
+async function spamCaseSave(env, chat, target, plan, quote = '') {
+  if (!chat || !chat.id || !target || !target.id) return false;
+  const rec = {
+    chat: Number(chat.id),
+    at: Date.now(),
+    action: plan.action || 'delete',
+    reason: String(plan.reason || ''),
+    quote: String(quote || '').slice(0, 200),
+    count: Number(plan.count) || 0,
+    limit: Number(plan.limit) || 0,
+    // 判死的那几档（硬特征、语种、黑名单、洪水、你亲手点的）不留申诉口子：
+    // 他自己发过来我也不接、不回，省得把「百分百确定」也拖进复核流程。
+    appealable: plan.appealable === true,
+  };
+  try {
+    await env.STATS.put(`${CASE_PREFIX}${target.id}`, JSON.stringify(rec), { expirationTtl: CASE_TTL });
+    return true;
+  } catch {
+    return false;   // 档案写不进去就算了，别让申诉功能连累处置本身
+  }
+}
+
+async function spamCaseRead(env, uid) {
+  try {
+    const raw = await env.STATS.get(`${CASE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const rec = JSON.parse(raw);
+    return rec && rec.at ? rec : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 「申诉 / 误封 / 我没发广告」这十来种说法都认；长段话当提问，不吸进申诉 */
+function appealIntent(text) {
+  const raw = String(text || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (/^\/(申诉|appeal|误封|解封)(@\w+)?$/.test(raw)) return true;
+  if (raw.length > 60) return false;
+  return /申诉|误封|误判|冤枉|我没发广告|我没发过广告|解除封禁|放我回|解封我/.test(raw);
+}
+
+/** 初筛：只看记录，不装判案。三档 + 一句为什么 */
+function appealTone(rec) {
+  const why = String((rec && rec.reason) || '');
+  if (/外语昵称|外语正文|语种|昵称是外语/.test(why)) {
+    return { tone: 'high', note: '判的是语种或昵称，而真人用外文昵称很常见，这一类最容易误伤' };
+  }
+  if (/黑名单|被群主标记/.test(why)) {
+    return { tone: 'low', note: '这个号是你之前亲手拉黑的，除非那一次拉错人，否则不算误封' };
+  }
+  if (/同款广告|邀请链接|博彩|币圈|兑换|收益|带单|拉人|拉私聊|随机串/.test(why)) {
+    return { tone: 'low', note: '命中的是硬特征（链接、拉人、兑换这类），这类规则很少冤枉人' };
+  }
+  if (/模型|疑似/.test(why)) {
+    return { tone: 'mid', note: '这条是模型判的，模型会看走眼' };
+  }
+  return { tone: 'mid', note: '这类规则我没法只凭记录判死，得你看一眼原文' };
+}
+
+const APPEAL_TONE_TEXT = {
+  high: '看起来更像误封',
+  mid: '我拿不准，得你定',
+  low: '看着判得没错',
+};
+
+function appealActionText(action) {
+  if (action === 'ban') return '封号';
+  if (action === 'kick') return '移出群';
+  return '删消息';
+}
+
+/**
+ * 私聊申诉入口。命中申诉意图返回 true（这条私聊我接了），否则 false 让原链路继续。
+ * 关键：不主动编结论。三档初筛都写了依据，卡片上明说「只是初筛，不是结论」。
+ */
+async function handleAppeal(env, chatId, message) {
+  const from = message.from || {};
+  const uid = String(from.id || '');
+  if (!uid) return false;
+  const text = String(message.text || '').trim();
+  if (!appealIntent(text)) return false;
+
+  const rec = await spamCaseRead(env, uid);
+  // 判死的档（硬特征、语种、黑名单、洪水、你亲手点的）：不接、不回、不给你发卡。
+  // 这些是「百分百确定」那一类，再走复核只会把噪声搬到你面前，也让号知道申诉这条路通着。
+  if (rec && rec.appealable === false) return true;
+
+  const coolKey = `appeal-cool:${uid}`;
+  if (await cached(coolKey)) {
+    await sendMessage(env, chatId, '这条申诉我刚收到了，正在等群主拍板，不用再发一遍。');
+    return true;
+  }
+
+  const timesKey = `appeal-times:${uid}`;
+  let times = 0;
+  try { times = Number(await env.STATS.get(timesKey)) || 0; } catch { times = 0; }
+  if (times >= APPEAL_MAX) {
+    await sendMessage(env, chatId, [
+      `你已经申诉过 ${times} 次，前面几次群主都看过。`,
+      '',
+      '要是情况有变化（比如当时不是你在用这个号、或者有截图为证），让群主私聊你，或者他在群里发 /unban 加你的数字id。',
+    ].join('\n'));
+    return true;
+  }
+
+  await remember(coolKey, APPEAL_COOL);
+
+  if (!rec) {
+    await sendMessage(env, chatId, [
+      '我这边没有你的处置记录。',
+      '',
+      '可能是没被处理过、记录超过 30 天已经清掉了，或者你是批量清理那一批（一次几十个，我不会逐个留档）。',
+      '要是你确实被踢了或封了，把当时的提示截图发给群主，或者让他把你的数字 id 发我一句 /unban。',
+    ].join('\n'));
+    return true;
+  }
+
+  const tone = appealTone(rec);
+  const when = new Date(rec.at + 8 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+  const actionText = appealActionText(rec.action);
+  const why = rec.reason || '广告特征';
+  const strikeText = rec.limit && rec.count ? `（累计第 ${rec.count}/${rec.limit} 次）` : '';
+
+  try { await env.STATS.put(timesKey, String(times + 1), { expirationTtl: APPEAL_TIMES_TTL }); } catch {}
+
+  // 先回他：说清当初是按什么判的，别让申诉像扔进水里
+  await sendMessage(env, chatId, [
+    '📮 收到，我把当初的情况理清了：',
+    '',
+    `时间：${when}（东八区）`,
+    `当时判定：${why}`,
+    `处置：${actionText}${strikeText}`,
+    rec.quote ? `原文：${rec.quote.slice(0, 80)}` : null,
+    '',
+    tone.tone === 'high'
+      ? '我这边看，这一类确实容易误伤真人。情况已经发给群主，他确认后你就能回来。'
+      : (tone.tone === 'low'
+        ? '我这边看，当初那一条判得不算冤。还是发给群主了，由他定。'
+        : '我这边判不准，已经把原文和记录发给群主了，他看一眼就能定。'),
+  ].filter((x) => x !== null && x !== undefined).join('\n'));
+
+  if (!env.ADMIN_CHAT_ID) return true;
+
+  const who = from.username ? `@${from.username}` : (from.first_name || '某人');
+  const hourKey = `appeal-hour:${Math.floor(Date.now() / 3600000)}`;
+  let hourUsed = 0;
+  try { hourUsed = Number(await env.STATS.get(hourKey)) || 0; } catch { hourUsed = 0; }
+  try { await env.STATS.put(hourKey, String(hourUsed + 1), { expirationTtl: 3600 }); } catch {}
+
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+    '📮 有人申诉了，你定',
+    '',
+    `谁：${who}（${uid}）`,
+    `他说的：${text.slice(0, 200)}`,
+    '',
+    `当初判定：${why}`,
+    `处置：${actionText}${strikeText}`,
+    rec.quote ? `原文：${rec.quote.slice(0, 200)}` : null,
+    '',
+    `我的初筛：${APPEAL_TONE_TEXT[tone.tone]} —— ${tone.note}`,
+    '（只是初筛，不是结论；原文就在上面，你一眼能看出来）',
+  ].filter((x) => x !== null && x !== undefined).join('\n'), false, null, {
+    inline_keyboard: [[
+      { text: '↩️ 确认误封，放他回来', callback_data: `ap:ok:${uid}` },
+      { text: '✅ 维持处理', callback_data: `ap:no:${uid}` },
+    ]],
+  }, hourUsed >= 8); // 一小时超过 8 张就静默发：申诉不丢，私聊不被震成筛子
+  return true;
+}
+
+/**
+ * 给他一扇门：一次性入群链接（只能进 1 个人、7 天有效）。
+ * 解封只是「不拦他」，他手上未必还有能用的邀请链接 —— 不给门，等于放回来了还进不来。
+ * 一人一条，也不会被进群洪水当成「同一波人攥着同一条链接涌进来」。
+ */
+async function appealInviteLink(env, chatId, uid) {
+  if (!chatId) return '';
+  const res = await tgResult(env, 'createChatInviteLink', {
+    chat_id: Number(chatId),
+    name: `申诉放回 ${uid}`.slice(0, 32),
+    expire_date: Math.floor(Date.now() / 1000) + 7 * 24 * 3600,
+    member_limit: 1,
+  });
+  const link = res.ok && res.result && res.result.invite_link ? String(res.result.invite_link) : '';
+  if (!link) console.error('申诉放回：生成入群链接失败', res.error || '无返回');
+  return link;
+}
+
+/**
+ * 确认误封：解封 + 撤黑名单 + 次数清零 + 7 天名字豁免 + 一条一次性入群链接。
+ * 五件事是一套：少任何一件都会变成「说放回来了，但他还是进不来 / 一进来又被封」。
+ */
+async function appealUnban(env, uid, rec = null) {
+  const groupId = (rec && rec.chat) || (await env.STATS.get('meta:group'));
+  if (!groupId) return { ok: false, error: '还不知道是哪个群' };
+  const res = await tgResult(env, 'unbanChatMember', {
+    chat_id: Number(groupId), user_id: Number(uid), only_if_banned: true,
+  });
+  if (!res.ok) return res;
+  await spamRemoveBlock(env, uid);   // 平反就要把标记一起撤，否则他进群立刻又被封
+  await spamPassSet(env, uid);
+  await spamClearStrike(env, Number(groupId), String(uid));
+  try { await env.STATS.delete(`${CASE_PREFIX}${uid}`); } catch { /* 删不掉也不影响解封 */ }
+  const link = await appealInviteLink(env, groupId, uid);
+  return { ok: true, link };
 }
 
 /**
@@ -3657,7 +3914,8 @@ async function guardGroupSpam(message, env) {
   const verdict = await spamJudge(env, text);
   if (verdict.verdict === false) return false;
   if (verdict.verdict === true) {
-    const plan = await spamPlanStrike(env, chat.id, from.id);
+    // 这一条是「规则只是弱信号、模型也说是广告」——模型会看走眼，给他留一条申诉的路
+    const plan = await spamPlanStrike(env, chat.id, from.id, { appealable: true });
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
     const told = ok ? await spamTellTarget(env, chat, from, { ...plan, reason: hitRule.reason }, text) : false;
@@ -4378,6 +4636,68 @@ async function handleCallback(cq, env) {
         );
       }
       await answerCallback(env, cq.id, done ? '已撤掉' : '没写进去');
+      return;
+    }
+    await answerCallback(env, cq.id, '没认出来');
+    return;
+  }
+
+  // 申诉卡：确认误封 / 维持处理。只有你能点，点完两边都有回音
+  if (data.startsWith('ap:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const [, action, argUid] = data.split(':');
+    const cardChat = (cq.message || {}).chat;
+    const cardMsg = (cq.message || {}).message_id;
+    if (!argUid) { await answerCallback(env, cq.id, '没认出来'); return; }
+    const rec = await spamCaseRead(env, argUid);
+    const head = rec
+      ? `当初：${rec.reason || '广告特征'}（${appealActionText(rec.action)}${rec.limit && rec.count ? `，第 ${rec.count}/${rec.limit} 次` : ''}）`
+      : '档案已过期（超过 30 天）';
+
+    if (action === 'ok') {
+      const res = await appealUnban(env, argUid, rec);
+      // 主动私聊他：他刚申诉过，会话还在，正常能发到；发不到就如实写在卡上
+      const toHim = res.ok
+        ? [
+          '✅ 群主确认是误封，封禁已经撤了。',
+          '',
+          res.link
+            ? `这是给你一个人的入群链接（只能进 1 个人，7 天内有效）：\n${res.link}`
+            : '入群链接我没能生成（我在群里可能没有「邀请用户」权限），让群主在群设置里发你一条。',
+          '',
+          '进来之后正常说话就行：违规次数已清零，另外给了 7 天名字豁免——这期间再进群、再说话都不会拿昵称判你（正文是外语照旧删）。',
+        ].join('\n')
+        : `群主确认是误封，但解封没成功：${res.error}\n把这句话截图发给群主，让他手动解。`;
+      const notified = await sendMessage(env, String(argUid), toHim);
+      if (cardChat && cardMsg) {
+        await editCard(env, cardChat.id, cardMsg, [
+          res.ok
+            ? '↩️ 已确认误封：解封、撤黑名单、次数清零、7 天名字豁免。'
+            : `⚠️ 确认了误封，但没解开：${res.error}`,
+          res.ok
+            ? (res.link ? '已私聊他一条一次性入群链接（1 人、7 天）。' : '⚠️ 入群链接没生成：检查我有没有「邀请用户」权限。')
+            : '',
+          notified ? '消息递到他手里了。' : '没能通知到他（他可能把我删了）。',
+          head,
+        ].filter(Boolean).join('\n'), { inline_keyboard: [] });
+      }
+      await answerCallback(env, cq.id, res.ok ? '已放回来' : '没解开');
+      return;
+    }
+
+    if (action === 'no') {
+      const notified = await sendMessage(env, String(argUid), '群主看过了，维持原来的处理。\n要是你有新证据（截图、当时不是你本人在用这个号），让群主私聊你，或者他在群里发 /unban 加你的数字id。');
+      if (cardChat && cardMsg) {
+        await editCard(env, cardChat.id, cardMsg, [
+          '✅ 已维持处理。',
+          notified ? '也私聊通知他了。' : '没能通知到他（他可能把我删了）。',
+          head,
+        ].join('\n'), { inline_keyboard: [] });
+      }
+      await answerCallback(env, cq.id, '维持');
       return;
     }
     await answerCallback(env, cq.id, '没认出来');
@@ -5998,8 +6318,14 @@ async function handleSweep(message, env) {
       const res = await tgResult(env, 'unbanChatMember', { chat_id: Number(groupId), user_id: Number(arg), only_if_banned: true });
       // 顺手给一张 7 天的名字豁免：他再进来时名字不判，免得刚放回来又被同一个外语昵称踢出去
       if (res.ok) await spamPassSet(env, arg);
+      // 黑名单也一起摘掉：解封的语义就是「我判错了」，留着标记他一进群又会被封（和申诉卡同一个道理）
+      const unbanned = res.ok ? await spamRemoveBlock(env, arg) : false;
       await sendMessage(env, chat.id, res.ok
-        ? `已解封 ${arg}。\n名字豁免给了 7 天：这期间他再进群、再说话，都不拿名字判他（正文是外语照旧删）。`
+        ? [
+          `已解封 ${arg}。`,
+          unbanned ? '如果他在黑名单里，标记也一起摘掉了（不然他一进群又会被当成「黑名单的号又回来了」再封一次）。' : '',
+          '名字豁免给了 7 天：这期间他再进群、再说话，都不拿名字判他（正文是外语照旧删）。',
+        ].filter(Boolean).join('\n')
         : `解封失败：${res.error}`);
       return true;
     }
