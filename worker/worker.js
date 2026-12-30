@@ -2518,7 +2518,9 @@ function spamExemptAuthor(message) {
   const from = message.from || {};
   if (!from.id || from.is_bot) return true;
   const name = [from.first_name, from.last_name, from.username].filter(Boolean).join(' ');
-  return MODIFIED_SLOTS.some((slot) => slot.hint && slot.hint.test(name));
+  // 只在「这个槽位还没绑 uid」时按昵称认人。
+  // 绑了 uid 的槽位走 id 判定，改昵称蹭不到豁免（README 里那些作者名是公开的）。
+  return MODIFIED_SLOTS.some((slot) => slot.hint && !/^dyn-\d+$/.test(slot.key || '') && slot.hint.test(name));
 }
 
 // 白名单：群主、管理员、二改作者、主人自己发的东西一律不判。
@@ -2564,20 +2566,67 @@ async function spamAdminIds(env, chatId) {
   return ids;
 }
 
+const SPAM_EXEMPT_CACHE = 'spam-exempt-manual';
+const SPAM_EXEMPT_TTL = 60;
+
+/** KV 手写名单（原始字符串）。改名单时要把缓存打掉，否则 60 秒内不生效 */
+async function spamExemptManual(env) {
+  const hit = await recall(SPAM_EXEMPT_CACHE);
+  if (hit !== null) return hit === '-' ? '' : hit;
+  let raw;
+  try {
+    raw = (await env.STATS.get(SPAM_EXEMPT_KEY)) || '';
+  } catch {
+    // KV 抖了一下：这一次当空名单，但不写缓存，免得把故障当成「名单真的空」记 60 秒
+    return '';
+  }
+  await rememberValue(SPAM_EXEMPT_CACHE, raw || '-', SPAM_EXEMPT_TTL);
+  return raw;
+}
+
 /** 白名单 id：面板里登记的二改作者 + KV 手写名单（逗号/空格/换行分隔） */
 async function spamExemptIds(env) {
   const authorIds = MODIFIED_SLOTS
     .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
     .filter(Boolean)
     .map((hit) => hit[1]);
-  let manual = [];
-  try {
-    const raw = await env.STATS.get(SPAM_EXEMPT_KEY);
-    if (raw) manual = String(raw).split(/[\s,，]+/).filter(Boolean);
-  } catch {
-    // 读不到就只按作者名单走
-  }
+  const raw = await spamExemptManual(env);
+  const manual = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
   return [...authorIds, ...manual];
+}
+
+/**
+ * 你亲手 /unban 过的号：7 天内名字不再判（正文照判）。
+ * 不然解封一个人，他再进群还是那个外语昵称，当场又被封回去 —— 解封等于没解。
+ */
+const SPAM_PASS_TTL = 604800;
+
+async function spamPassed(env, uid) {
+  const id = String(uid || '');
+  if (!id) return false;
+  try {
+    return Boolean(await env.STATS.get(`spam-pass:${id}`));
+  } catch {
+    return false;
+  }
+}
+
+async function spamPassSet(env, uid) {
+  try {
+    await env.STATS.put(`spam-pass:${uid}`, String(Date.now()), { expirationTtl: SPAM_PASS_TTL });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function spamPassClear(env, uid) {
+  try {
+    await env.STATS.delete(`spam-pass:${uid}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function spamExemptId(env, chatId, uid) {
@@ -5068,16 +5117,22 @@ async function banFloodBatch(env, chat, ids) {
 }
 
 /** 一波按农场处理后的通知：链接一个字没动，只说人 */
-async function floodAlert(env, inviteLink, count, badCount, names) {
+async function floodAlert(env, inviteLink, count, badCount, people) {
   if (!env.ADMIN_CHAT_ID) return;
+  const rows = Array.isArray(people) ? people : [];
   const lines = [
     `🚪 同一条邀请链接 10 分钟内进来 ${count} 个，其中 ${badCount} 个名字就可疑`,
     `链接（我没动它）：${inviteLink}`,
     '',
     `这一波 ${count} 个全封了，连他们发过的消息一起撤。`,
   ];
-  if (names.length) lines.push(`他们是谁：${names.join('、')}`);
-  lines.push('封错了私聊 /unban 数字id。');
+  if (rows.length) {
+    lines.push('他们是谁：');
+    rows.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
+    if (rows.length > 20) lines.push(`…另外 ${rows.length - 20} 个`);
+  }
+  lines.push('');
+  lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免。');
   lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
   await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null, false);
 }
@@ -5203,7 +5258,68 @@ async function handleSweep(message, env) {
         return true;
       }
       const res = await tgResult(env, 'unbanChatMember', { chat_id: Number(groupId), user_id: Number(arg), only_if_banned: true });
-      await sendMessage(env, chat.id, res.ok ? `已解封 ${arg}` : `解封失败：${res.error}`);
+      // 顺手给一张 7 天的名字豁免：他再进来时名字不判，免得刚放回来又被同一个外语昵称踢出去
+      if (res.ok) await spamPassSet(env, arg);
+      await sendMessage(env, chat.id, res.ok
+        ? `已解封 ${arg}。\n名字豁免给了 7 天：这期间他再进群、再说话，都不拿名字判他（正文是外语照旧删）。`
+        : `解封失败：${res.error}`);
+      return true;
+    }
+
+    if (command === 'white') {
+      const parts = text.split(/\s+/).slice(1);
+      const action = (parts[0] || '').toLowerCase();
+      const arg = (parts[1] || '').replace(/^@/, '');
+      const raw = await spamExemptManual(env);
+      let list = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
+
+      if (!action || action === 'list') {
+        const authors = MODIFIED_SLOTS
+          .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
+          .filter(Boolean)
+          .map((hit) => hit[1]);
+        const lines = ['🧾 群管白名单', ''];
+        lines.push(`· 写死的：匿名管理员、频道转发、你自己（${env.ADMIN_CHAT_ID || '未配'}）`);
+        lines.push(`· 二改作者（自动，uid 绑定）：${authors.length ? authors.join('、') : '没有已绑 uid 的作者'}`);
+        lines.push(`· 群主+管理员：每次现拉，缓存 10 分钟`);
+        lines.push(`· 手写名单（${list.length} 个）：${list.length ? list.join('、') : '空'}`);
+        lines.push('', '加人：/white add 123456789', '删人：/white del 123456789');
+        lines.push('', '白名单只在「发消息」和「进群」两处生效；这里的人不删不封、也不进洪水窗口。');
+        lines.push('黑名单优先级更高：被你拉黑过的号，就算在白名单里也会被删。');
+        await sendMessage(env, chat.id, lines.join('\n'));
+        return true;
+      }
+
+      if (action !== 'add' && action !== 'del') {
+        await sendMessage(env, chat.id, '用法：/white 看名单 · /white add 数字id · /white del 数字id');
+        return true;
+      }
+      if (!/^\d{4,}$/.test(arg)) {
+        await sendMessage(env, chat.id, `用法：/white ${action} 数字id`);
+        return true;
+      }
+
+      if (action === 'add') {
+        if (list.includes(arg)) {
+          await sendMessage(env, chat.id, `${arg} 已经在手写名单里了（共 ${list.length} 个）。`);
+          return true;
+        }
+        list.push(arg);
+        await env.STATS.put(SPAM_EXEMPT_KEY, list.join(','));
+        await rememberValue(SPAM_EXEMPT_CACHE, list.join(','), SPAM_EXEMPT_TTL);
+        await sendMessage(env, chat.id, `已加进白名单：${arg}（共 ${list.length} 个）。立刻生效，他发消息、进群都不判。`);
+        return true;
+      }
+
+      if (!list.includes(arg)) {
+        await sendMessage(env, chat.id, `${arg} 不在手写名单里（共 ${list.length} 个）。\n看名单：/white`);
+        return true;
+      }
+      list = list.filter((item) => item !== arg);
+      if (list.length) await env.STATS.put(SPAM_EXEMPT_KEY, list.join(','));
+      else await env.STATS.delete(SPAM_EXEMPT_KEY);
+      await rememberValue(SPAM_EXEMPT_CACHE, list.length ? list.join(',') : '-', SPAM_EXEMPT_TTL);
+      await sendMessage(env, chat.id, `已从白名单移除：${arg}（剩 ${list.length} 个）。`);
       return true;
     }
 
@@ -5213,8 +5329,9 @@ async function handleSweep(message, env) {
         '',
         '1）单条：在群里「回复」刷屏那条消息，发 /ban',
         '2）批量：把要清的消息多选转发到这儿，转完发 /banall，点「全部封禁」',
-        '3）误封：/unban 123456789',
-        '4）开关：/广告开 /广告关 /广告 看自动拦截状态',
+        '3）误封：/unban 123456789（顺手给你 7 天名字豁免，他重进不会被名字再踢）',
+        '4）白名单：/white 看名单 · /white add 数字id · /white del 数字id',
+        '5）开关：/广告开 /广告关 /广告 看自动拦截状态',
         '',
         '机器人不自己判谁是广告，只在你点名之后动手。',
       ].join('\n'));
@@ -5337,16 +5454,23 @@ async function handleChatMember(change, env) {
     return;
   }
 
+  // 自己人进群：主人、群主与管理员、二改作者（id 名单）。
+  // 这里要连洪水窗口都不入 —— 否则他们的外语昵称会被算成「可疑」，把同批真人一起带进批量封。
+  if (await spamExemptId(env, chat.id, user.id)) return;
+
+  // 你亲手解封过的人：名字不再判（正文照判）。不然他刚被放回来，一进群又被同一个名字踢出去。
+  const passed = await spamPassed(env, user.id);
+
   // 进群洪水：一批号攥着同一条邀请链接十分钟里涌进来，是刷广告最顺手的入口。
   // 链接本身一个字都不动（不撤、不标脏）—— 只按人处置：这一波里已经有好几个名字暴露了，
   // 就把这一波一起封掉，省得一个个等他开口。
   const inviteLink = (change.invite_link && change.invite_link.invite_link) || '';
-  if (inviteLink) {
+  if (inviteLink && !passed) {
     const rush = await linkFloodMark(env, chat, inviteLink, user);
     if (rush.count >= LINK_FLOOD_LIMIT && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
       const doneCount = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
       await clearLinkFlood(env, chat, rush.linkHash);
-      await floodAlert(env, inviteLink, doneCount, rush.bad, rush.ids.map((x) => x.n).filter(Boolean));
+      await floodAlert(env, inviteLink, doneCount, rush.bad, rush.ids);
       return;
     }
   }
@@ -5357,7 +5481,7 @@ async function handleChatMember(change, env) {
   // 先给管理员一张卡：他还没说话，不自动动他；点了「以后自动删此人」就进黑名单。
   const nameHit = spamNameHit(user);
   // 昵称是外语的：直接封，不等他开口（截图那批「❁ أمة الرحمن ❁」「৹ مزن ৸」全是这种）
-  if (nameHit === '昵称是外语') {
+  if (!passed && nameHit === '昵称是外语') {
     await foreignJoinBan(env, chat, user, '外语昵称');
     return;
   }
