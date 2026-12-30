@@ -8978,9 +8978,18 @@ async function pushUpdateToGitHub(env, update, extra = null) {
  * 旧数组（`meta:dispatch_pending`）不删：读到队列为空时迁一遍。
  */
 const PENDING_PREFIX = 'dispatch-pending:';
+// 队列空过一次就打「空」标记，稳态下每轮省掉一次 list：免费版 list 只有 1000 次/天，
+// 而这个 5 分钟巡检光 list 一天就要 288 次（三成额度花在「确认队列还是空的」上）。
+// 标记带 30 分钟 TTL 兜底：万一写入方没来得及清标记，最多延迟半小时也能把积压捞回来。
+const PENDING_IDLE_KEY = 'meta:dispatch_idle';
+const PENDING_IDLE_TTL = 30 * 60;
 
 async function readPendingDispatch(env) {
   try {
+    // 上一轮确认过是空的，就直接返回；这是为了不拿 list 额度去反复确认「队列还是空的」
+    let idle = null;
+    try { idle = await env.STATS.get(PENDING_IDLE_KEY); } catch { idle = null; }
+    if (idle === '1') return [];
     let list = [];
     const res = await env.STATS.list({ prefix: PENDING_PREFIX, limit: PENDING_MAX + 30 });
     for (const k of ((res && res.keys) || [])) {
@@ -8998,7 +9007,11 @@ async function readPendingDispatch(env) {
       // 升级前的整队列：搬成一条一条
       const raw = await env.STATS.get(PENDING_KEY);
       const legacy = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(legacy) || !legacy.length) return [];
+      if (!Array.isArray(legacy) || !legacy.length) {
+        // 连升级前的老队列也没有：这时才敢认定「真的是空的」，打上标记省掉后面每轮的 list
+        try { await env.STATS.put(PENDING_IDLE_KEY, '1', { expirationTtl: PENDING_IDLE_TTL }); } catch { /* 记不上就下一轮老实 list */ }
+        return [];
+      }
       for (const item of legacy) {
         if (!item || !item.id) continue;
         list.push(item);
@@ -9037,6 +9050,8 @@ async function writePendingDispatch(env, list) {
         try { await env.STATS.delete(name); } catch { /* 下次再删 */ }
       }
     }
+    // 动过队列就把「空」标记清掉，下一轮老实 list 一次再判定
+    try { await env.STATS.put(PENDING_IDLE_KEY, '0', { expirationTtl: PENDING_IDLE_TTL }); } catch { /* TTL 兜底 */ }
     return true;
   } catch (error) {
     console.error('写排队失败（多半是 KV 写额度用完了）', error);
@@ -9050,6 +9065,8 @@ async function enqueuePendingDispatch(env, update) {
   const item = { id, at: Math.floor(Date.now() / 1000), tries: 0, update };
   try {
     await env.STATS.put(PENDING_PREFIX + id, JSON.stringify(item));
+    // 有东西进队列了，「空」标记必须立刻失效，否则这条会被短路掉
+    try { await env.STATS.put(PENDING_IDLE_KEY, '0', { expirationTtl: PENDING_IDLE_TTL }); } catch { /* TTL 兜底 */ }
     // 顺手把超出上限的最旧几条清掉（update_id 递增，数值小的就是旧的）
     const res = await env.STATS.list({ prefix: PENDING_PREFIX, limit: PENDING_MAX + 30 });
     const names = ((res && res.keys) || []).map((k) => String((k && k.name) || '')).filter(Boolean);
