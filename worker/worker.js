@@ -8402,6 +8402,11 @@ async function forwardToGitHub(update, env) {
 
 const MAX_HOLD_BYTES = 8 * 1024 * 1024;
 const REVIEW_TTL = 7 * 24 * 3600;
+// 待审收件箱「空」标记：收件箱空过一次就打上，5 分钟巡检不再每轮 list 一遍
+// （免费版 list 只有 1000 次/天，这个巡检光 list 一天就是 288 次）。
+// 新投稿写入 review: 时会立刻把标记清成 0；标记带 30 分钟 TTL，万一没清掉最多迟半小时捞回。
+const REVIEW_IDLE_KEY = 'meta:review_idle';
+const REVIEW_IDLE_TTL = 30 * 60;
 
 /** 读 Telegram 上的文件（cloud API 单文件 20MB，我们自己的上限是 8MB） */
 async function tgFileBytes(env, fileId) {
@@ -8588,6 +8593,8 @@ async function sendReviewCard(env, item) {
   try {
     await env.STATS.put(`review:${item.uid}`, JSON.stringify(item), { expirationTtl: REVIEW_TTL });
     saved = true;
+    // 收件箱里来了新的，「空」标记必须立刻失效，否则催办巡检会被短路掉、看不到这条
+    try { await env.STATS.put(REVIEW_IDLE_KEY, '0', { expirationTtl: REVIEW_IDLE_TTL }); } catch { /* TTL 兜底 */ }
   } catch (error) {
     console.error('待审项存不进 KV（写额度可能用完了）', error && error.message);
   }
@@ -8750,8 +8757,14 @@ async function pendingReviews(env) {
 /** 待审超过一天还没处理：私聊提醒一次，别让投稿沉底 */
 async function remindPendingReviews(env) {
   if (!env.ADMIN_CHAT_ID || !env.STATS) return;
+  // 收件箱空过一次就打标记：稳态下每轮省掉一次 list。免费版 list 只有 1000 次/天，
+  // 这个 5 分钟巡检光 list 一天就要 288 次。新投稿写入时会立刻把标记清成 0。
+  try { if ((await env.STATS.get(REVIEW_IDLE_KEY)) === '1') return; } catch { /* 读不到就老实 list */ }
   const items = await pendingReviews(env);
-  if (!items.length) return;
+  if (!items.length) {
+    try { await env.STATS.put(REVIEW_IDLE_KEY, '1', { expirationTtl: REVIEW_IDLE_TTL }); } catch { /* 记不上就下一轮老实 list */ }
+    return;
+  }
   const now = Math.floor(Date.now() / 1000);
   const due = items.filter((item) => !item.reminded && now - Number(item.at || 0) >= 24 * 3600);
   if (!due.length) return;
