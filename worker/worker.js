@@ -2469,7 +2469,11 @@ const SPAM_HINT = /(?:私我|私信我|加我|名额|限时|免费领|领券|优
 // 不覆盖：日文假名、韩文谚文 —— 这个群天天有人贴日韩歌名歌词，一刀切会误封自己人。
 //       拉丁字母也不一刀切（英文提问是日常），只认「拉私聊/要联系方式」的强词。
 // 护栏：正文里出现汉字就不走这条路（贴阿语歌词来问「这是什么意思」不会被封）。
-const FOREIGN_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0590-\u05FF\u0400-\u04FF\u0530-\u058F\u10A0-\u10FF\u0E00-\u0E7F\u0E80-\u0EFF\u1780-\u17FF\u1000-\u109F\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u1200-\u137F]/;
+// 「这段文字像外语」的全部区块。缺一个区块，那一国的刷屏号就能整批混过去。
+// 2026-12-31 补齐南亚与阿拉伯表现形式：卡纳达/马拉雅拉姆/僧伽罗/奥里亚/古吉拉特/
+// 果鲁穆奇/藏文/缅甸扩展，以及阿语的 FB50-FDFF、FE70-FEFF（艺术字昵称常用这套连写形式，
+// 0600-06FF 认不到）。刻意不放进希腊 0370-03FF：音乐群有人拿 Ω、π 当装饰，会误伤。
+const FOREIGN_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0590-\u05FF\u0400-\u04FF\u0530-\u058F\u10A0-\u10FF\u0E00-\u0E7F\u0E80-\u0EFF\u1780-\u17FF\u1000-\u109F\u0900-\u09FF\u0A00-\u0AFF\u0B00-\u0BFF\u0C00-\u0CFF\u0D00-\u0DFF\u0F00-\u0FFF\u1200-\u137F\uAA60-\uAA7F\uFB50-\uFDFF\uFE70-\uFEFF]/;
 const VIET_SCRIPT = /[ăâđêôơưĂÂĐÊÔƠƯ]|[\u1EA0-\u1EF9]/;
 const HAS_HAN = /[\u4e00-\u9fff]/;
 const HAS_JA_KO = /[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/;
@@ -2531,6 +2535,49 @@ const TG_GROUP_ANON = '1087968824'; // 匿名管理员（GroupAnonymousBot）
 const TG_SERVICE_ID = '777000';     // 频道转发/系统消息
 const SPAM_ADMIN_TTL = 600;
 
+/**
+ * 热点名单的内存层。
+ * 为什么需要：caches.default 是按数据中心独立的，同一个人 A 机房写的缓存 B 机房读不到，
+ * 所以「按消息读名单」在这个 5,800 人的群上基本等于没缓存 —— 每条群消息都要打一次
+ * getChatAdministrators、读一次 KV 名单。一天几千条消息就白白烧掉一大半 KV 读额度。
+ * 内存层只在一个 isolate 内有效（不能当持久缓存用），所以 TTL 只给到 1～2 分钟，
+ * 作用是「同一批消息共用一次结果」，而不是「长期记住」。
+ */
+const SPAM_MEMO = new Map();
+const SPAM_MEMO_MAX = 400;
+
+function memoTake(key, ttlMs) {
+  const hit = SPAM_MEMO.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.at > ttlMs) {
+    SPAM_MEMO.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function memoPut(key, value, ttlMs) {
+  const now = Date.now();
+  SPAM_MEMO.set(key, { at: now, value });
+  if (SPAM_MEMO.size <= SPAM_MEMO_MAX) return;
+  for (const [k, item] of SPAM_MEMO) if (now - item.at > ttlMs) SPAM_MEMO.delete(k);
+  if (SPAM_MEMO.size <= SPAM_MEMO_MAX) return;
+  // 还超：按插入顺序砍掉最老的一半，别让 Map 无限长
+  let drop = Math.ceil(SPAM_MEMO.size / 2);
+  for (const k of [...SPAM_MEMO.keys()]) {
+    if (drop <= 0) break;
+    SPAM_MEMO.delete(k);
+    drop -= 1;
+  }
+}
+
+/** 名单被改过就清掉内存层，让当前 isolate 立刻用上新名单 */
+function memoClear(key) {
+  SPAM_MEMO.delete(key);
+}
+
+const SPAM_ADMIN_MEMO_TTL = 120000;
+
 /** 要读返回体的 Telegram 调用（tgCall 只回成功与否） */
 async function tgCallJson(env, method, payload) {
   if (!env.TG_BOT_TOKEN) return null;
@@ -2551,28 +2598,47 @@ async function tgCallJson(env, method, payload) {
   }
 }
 
-/** 群主 + 管理员 id（含 creator）。缓存 10 分钟，失败只缓存 60 秒，别每条消息都去撞 API */
+/**
+ * 群主 + 管理员 id（含 creator）。三级：内存 2 分钟 → 边缘缓存 10 分钟 → API。
+ * 拿不到时返回 null（而不是空数组）：空数组的意思是「这个群没有管理员」，
+ * 一旦把 API 抖动当成这个结论写进缓存，接下来 60 秒里所有管理员都会被当成外人判。
+ */
 async function spamAdminIds(env, chatId) {
   const cacheKey = `spam-admins:${chatId}`;
+  const memo = memoTake(cacheKey, SPAM_ADMIN_MEMO_TTL);
+  if (memo !== undefined) return memo;
   const cached = await recall(cacheKey);
-  if (cached !== null) return cached ? cached.split(',').filter(Boolean) : [];
+  if (cached !== null) {
+    const ids = cached ? cached.split(',').filter(Boolean) : [];
+    memoPut(cacheKey, ids, SPAM_ADMIN_MEMO_TTL);
+    return ids;
+  }
   const data = await tgCallJson(env, 'getChatAdministrators', { chat_id: chatId });
   if (!data || !data.ok || !Array.isArray(data.result)) {
-    await rememberValue(cacheKey, '', 60);
-    return [];
+    // 抖动：什么都不写，下一个请求再来一遍。
+    // 这里刻意不做「失败退避」——退避期间管理员会持续不被豁免，他发一条阿语歌名就被删，
+    // 代价比多撞一次 API 高得多。失败本身很少见，撞几次就能恢复。
+    return null;
   }
   const ids = data.result.map((item) => String((item.user || {}).id || '')).filter(Boolean);
   await rememberValue(cacheKey, ids.join(','), SPAM_ADMIN_TTL);
+  memoPut(cacheKey, ids, SPAM_ADMIN_MEMO_TTL);
   return ids;
 }
 
 const SPAM_EXEMPT_CACHE = 'spam-exempt-manual';
 const SPAM_EXEMPT_TTL = 60;
+const SPAM_EXEMPT_MEMO_TTL = 60000;
 
-/** KV 手写名单（原始字符串）。改名单时要把缓存打掉，否则 60 秒内不生效 */
+/** KV 手写名单（原始字符串）。三级：内存 60 秒 → 边缘缓存 60 秒 → KV。改名单时要把两层都打掉 */
 async function spamExemptManual(env) {
+  const memo = memoTake(SPAM_EXEMPT_CACHE, SPAM_EXEMPT_MEMO_TTL);
+  if (memo !== undefined) return memo === '-' ? '' : memo;
   const hit = await recall(SPAM_EXEMPT_CACHE);
-  if (hit !== null) return hit === '-' ? '' : hit;
+  if (hit !== null) {
+    memoPut(SPAM_EXEMPT_CACHE, hit === '-' ? '-' : hit, SPAM_EXEMPT_MEMO_TTL);
+    return hit === '-' ? '' : hit;
+  }
   let raw;
   try {
     raw = (await env.STATS.get(SPAM_EXEMPT_KEY)) || '';
@@ -2581,15 +2647,23 @@ async function spamExemptManual(env) {
     return '';
   }
   await rememberValue(SPAM_EXEMPT_CACHE, raw || '-', SPAM_EXEMPT_TTL);
+  memoPut(SPAM_EXEMPT_CACHE, raw || '-', SPAM_EXEMPT_MEMO_TTL);
   return raw;
 }
 
-/** 白名单 id：面板里登记的二改作者 + KV 手写名单（逗号/空格/换行分隔） */
+/**
+ * 白名单 id：面板里登记的二改作者 + KV 手写名单（逗号/空格/换行分隔）。
+ * 作者 id 要同时从 MODIFIED_SLOTS 和 MODIFIED_TAGS 里取 —— Jiu Meizi(8839627849) 和
+ * zhay(581826304) 只登记在 TAGS 里，以前不在 id 名单上：前者是群管理员还能靠 API 名单兜着
+ * （API 一抖就漏），后者连昵称 hint 都没有，等于完全没有豁免路径。
+ */
 async function spamExemptIds(env) {
-  const authorIds = MODIFIED_SLOTS
-    .map((slot) => /^dyn-(\d+)$/.exec(slot.key || ''))
-    .filter(Boolean)
-    .map((hit) => hit[1]);
+  const authorIds = [...new Set(
+    [...MODIFIED_SLOTS.map((slot) => slot.key), ...Object.keys(MODIFIED_TAGS)]
+      .map((key) => /^dyn-(\d+)$/.exec(key || ''))
+      .filter(Boolean)
+      .map((hit) => hit[1]),
+  )];
   const raw = await spamExemptManual(env);
   const manual = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
   return [...authorIds, ...manual];
@@ -2635,7 +2709,10 @@ async function spamExemptId(env, chatId, uid) {
   if (id === TG_GROUP_ANON || id === TG_SERVICE_ID) return true;
   if (env.ADMIN_CHAT_ID && id === String(env.ADMIN_CHAT_ID)) return true;
   if ((await spamExemptIds(env)).includes(id)) return true;
-  return (await spamAdminIds(env, chatId)).includes(id);
+  // 名单没拿到（API 抖动）时按「不是管理员」处理，和以前一样；
+  // 但只影响这一次判断，不再写成 60 秒的空白名单。
+  const admins = await spamAdminIds(env, chatId);
+  return Array.isArray(admins) ? admins.includes(id) : false;
 }
 
 function spamHash(text) {
@@ -5072,13 +5149,17 @@ const LINK_FLOOD_SUSPECT = 3;    // 这一批里至少 3 个名字就可疑，�
 /**
  * 一条邀请链接的进群节奏：{ ids: [{id, bad, n}], count, bad }，窗口过了自动重开。
  * 只记人，不记链接的好坏 —— 链接一个字都不动，撤和标脏都不做。
+ *
+ * 为什么用 KV 不用边缘缓存：caches.default 是按数据中心独立的，同一条链接涌进来的
+ * 一批人如果落在 3 个机房，就是 3 份互不相干的计数，每份永远攒不到 6 个 ——
+ * 洪水检测会整体失效。KV 有最终一致（偶尔丢一次计数），但至少是全局同一份账。
  */
 async function linkFloodMark(env, chat, inviteLink, user) {
   const linkHash = spamHash(inviteLink);
   const key = `spam-join:${chat.id}:${linkHash}`;
   let state = null;
   try {
-    state = JSON.parse((await recall(key)) || 'null');
+    state = JSON.parse((await env.STATS.get(key)) || 'null');
   } catch {
     state = null;
   }
@@ -5092,7 +5173,11 @@ async function linkFloodMark(env, chat, inviteLink, user) {
     state.ids.push({ id: String(user.id), bad: spamNameHit(user) === '昵称是外语' ? 1 : 0, n: named.slice(0, 24) });
   }
   state.ids = state.ids.slice(-40);
-  await rememberValue(key, JSON.stringify(state), LINK_FLOOD_WINDOW);
+  try {
+    await env.STATS.put(key, JSON.stringify(state), { expirationTtl: LINK_FLOOD_WINDOW });
+  } catch {
+    // KV 写不进去就这一波少记一个人，别把进群流程搞崩
+  }
   return {
     linkHash,
     ids: state.ids,
@@ -5103,38 +5188,103 @@ async function linkFloodMark(env, chat, inviteLink, user) {
 
 /** 封完一批就把窗口清零，让下一波重新数（不然每进来一个人就把整批再封一遍） */
 async function clearLinkFlood(env, chat, linkHash) {
-  await rememberValue(`spam-join:${chat.id}:${linkHash}`, JSON.stringify({ at: Date.now(), ids: [] }), 5);
+  try {
+    await env.STATS.put(
+      `spam-join:${chat.id}:${linkHash}`,
+      JSON.stringify({ at: Date.now(), ids: [] }),
+      { expirationTtl: LINK_FLOOD_WINDOW },
+    );
+  } catch {}
 }
 
-/** 把这一波已经进来的全封掉，返回真正封掉的个数 */
+/**
+ * 把这一波已经进来的全封掉。
+ * 返回 { done, ids }：done 是真封掉的个数，ids 是真封掉的那些 id。
+ * 分开返回是因为封号会失败（权限、对方已自行退群、API 抖动），
+ * 通知里不能把「进群数」当成「封掉数」写，否则数字对不上人。
+ */
 async function banFloodBatch(env, chat, ids) {
-  let done = 0;
+  const banned = [];
   for (const id of ids) {
     const ok = await tgCall(env, 'banChatMember', { chat_id: (chat || {}).id, user_id: Number(id), revoke_messages: true });
-    if (ok) done += 1;
+    if (ok) banned.push(String(id));
   }
-  return done;
+  return { done: banned.length, ids: banned };
 }
 
-/** 一波按农场处理后的通知：链接一个字没动，只说人 */
-async function floodAlert(env, inviteLink, count, badCount, people) {
+/**
+ * 一波按农场处理后的通知：链接一个字没动，只说人。
+ * 进来多少（seen）和封掉多少（banned）是两个数，必须分开写 ——
+ * 封号会失败（权限、对方已退群、API 抖动），把两者混成一个数就是在编数字。
+ */
+async function floodAlert(env, inviteLink, seen, banned, badCount, people, bannedIds) {
   if (!env.ADMIN_CHAT_ID) return;
   const rows = Array.isArray(people) ? people : [];
+  const doneIds = Array.isArray(bannedIds) ? bannedIds.map(String) : [];
   const lines = [
-    `🚪 同一条邀请链接 10 分钟内进来 ${count} 个，其中 ${badCount} 个名字就可疑`,
+    `🚪 同一条邀请链接 10 分钟内进来 ${seen} 个，其中 ${badCount} 个名字就可疑`,
     `链接（我没动它）：${inviteLink}`,
     '',
-    `这一波 ${count} 个全封了，连他们发过的消息一起撤。`,
   ];
+  if (banned >= seen) {
+    lines.push(`这一波 ${seen} 个全封了，连他们发过的消息一起撤。`);
+  } else {
+    lines.push(`这一波 ${seen} 个，封掉了 ${banned} 个，还有 ${seen - banned} 个没封成。`);
+    const missed = rows.filter((item) => !doneIds.includes(String(item.id)));
+    if (missed.length) {
+      lines.push(`没封成的是这几个（我自己再试一次，或你手动踢）：`);
+      missed.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
+    }
+  }
   if (rows.length) {
-    lines.push('他们是谁：');
-    rows.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
+    lines.push('这一波都有谁：');
+    rows.slice(0, 20).forEach((item) => {
+      const mark = doneIds.includes(String(item.id)) ? '已封' : '未封';
+      lines.push(`· ${item.n || '?'}（${item.id}）${mark}`);
+    });
     if (rows.length > 20) lines.push(`…另外 ${rows.length - 20} 个`);
   }
   lines.push('');
   lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免。');
   lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
   await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null, false);
+}
+
+/**
+ * 一批人攥着同一条链接进来，但名字都没暴露（Willow、Avery Abraham 这种纯英文名）——
+ * 判不了，也不能封。但静默是更差的选择：你只能靠肉眼发现。
+ * 所以这里只做「报一声」：不封任何人、不动链接、不清窗口，纯观测。
+ * 同一条链接 30 分钟只报一次，农场一直进人也只占你一屏一行。
+ */
+const FLOOD_NOTICE_TTL = 1800;
+
+async function floodNotice(env, chat, inviteLink, seen, badCount) {
+  if (!env.ADMIN_CHAT_ID) return;
+  const key = `meta:flood_note:${chat.id}:${spamHash(inviteLink)}`;
+  // 冷却也走 KV：边缘缓存是按机房独立的，同一波人落几个机房就会报几次，比静默更糟
+  try {
+    if (await env.STATS.get(key)) return;
+    await env.STATS.put(key, String(Date.now()), { expirationTtl: FLOOD_NOTICE_TTL });
+  } catch {
+    // KV 不可用就干脆不报：宁可少一条提示，也不能一波人刷你六屏
+    return;
+  }
+  await sendMessage(
+    env,
+    String(env.ADMIN_CHAT_ID),
+    [
+      `👀 同一条邀请链接 10 分钟内进来 ${seen} 个，只有 ${badCount} 个名字看得出来可疑`,
+      `链接（我没动它）：${inviteLink}`,
+      '',
+      '这批名字都是正常的英文名，我判不了，所以一个人都没动。',
+      '如果他们一开口就是外语或者引流，删+封照旧；名字这关他们绕过去了，只能等他们说话。',
+      '觉得整批不对：客户端多选转发给我，我 /banall 一起封。',
+    ].join('\n'),
+    false,
+    null,
+    null,
+    false,
+  );
 }
 
 /**
@@ -5307,6 +5457,7 @@ async function handleSweep(message, env) {
         list.push(arg);
         await env.STATS.put(SPAM_EXEMPT_KEY, list.join(','));
         await rememberValue(SPAM_EXEMPT_CACHE, list.join(','), SPAM_EXEMPT_TTL);
+        memoClear(SPAM_EXEMPT_CACHE);
         await sendMessage(env, chat.id, `已加进白名单：${arg}（共 ${list.length} 个）。立刻生效，他发消息、进群都不判。`);
         return true;
       }
@@ -5319,6 +5470,7 @@ async function handleSweep(message, env) {
       if (list.length) await env.STATS.put(SPAM_EXEMPT_KEY, list.join(','));
       else await env.STATS.delete(SPAM_EXEMPT_KEY);
       await rememberValue(SPAM_EXEMPT_CACHE, list.length ? list.join(',') : '-', SPAM_EXEMPT_TTL);
+      memoClear(SPAM_EXEMPT_CACHE);
       await sendMessage(env, chat.id, `已从白名单移除：${arg}（剩 ${list.length} 个）。`);
       return true;
     }
@@ -5467,12 +5619,15 @@ async function handleChatMember(change, env) {
   const inviteLink = (change.invite_link && change.invite_link.invite_link) || '';
   if (inviteLink && !passed) {
     const rush = await linkFloodMark(env, chat, inviteLink, user);
-    if (rush.count >= LINK_FLOOD_LIMIT && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
-      const doneCount = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
+    const enough = rush.count >= LINK_FLOOD_LIMIT;
+    if (enough && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
+      const result = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
       await clearLinkFlood(env, chat, rush.linkHash);
-      await floodAlert(env, inviteLink, doneCount, rush.bad, rush.ids);
+      await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids);
       return;
     }
+    // 进得够密、但名字都没暴露（纯英文名那一批）：一个人都不动，只报一声。
+    if (enough) await floodNotice(env, chat, inviteLink, rush.count, rush.bad);
   }
 
   if (!welcomeOnce(chat.id, user.id)) return;
