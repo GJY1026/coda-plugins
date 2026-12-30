@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.8.6';
+var PLUGIN_VERSION = '5.9.0';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2937,7 +2937,7 @@ module.exports.activate = function (coda) {
     return albIdxMap[albIdxNorm(name) + '|' + albIdxNorm(artist)] || null;
   }
 
-  async function catalogFetch(kindSegment, id, query, prefer) {
+  async function catalogFetch(kindSegment, id, query, prefer, extra) {
     var sf = await storefront();
     // 已知归属区服的歌单，优先去它自己的区服取（一次就中，少两次 404 往返）
     var isArtist = /^artists(\/|$)/.test(String(kindSegment || ''));
@@ -3019,7 +3019,7 @@ module.exports.activate = function (coda) {
       var path = '/v1/catalog/' + order[i] + '/' + kindSegment;
       if (id) path += '/' + id;
       try {
-        var res = await apiRaw(path, { query: query });
+        var res = await apiRaw(path, { query: query, coldProbe: !!(extra && extra.coldProbe), quiet: !!(extra && extra.quiet) });
         if (res.ok) {
           lastCatalogStorefront = order[i];
           // 5.6.0：跟随账号排第一，排到后面的区才取到＝账号区没有这条，日志要说清楚落到了哪个区
@@ -3522,12 +3522,86 @@ module.exports.activate = function (coda) {
    * 这里给「只有名字」的歌手/专辑发一个**名字 id**：宿主照常跳，插件在打开这一页时
    * 按名字现查目录；查得到就走真实艺人页/专辑页，查不到就按名字搜歌拼一页
    * （有歌可听、能播），从此不存在「点了没反应」。 */
-  var SYNTH_ARTIST = 'am-an:';
+  // 5.8.7：兜底 id 从「am-an:名字」改成「负数」。真机日志（1.7.1(139)）证实：
+  //   宿主把 id 转成数字再用（0 = 没有 id），字母前缀的兜底 id 被它当成 0，
+  //   于是播放页点歌手名 / 点封面「完全没反应」，插件连一次打开请求都收不到。
+  //   兜底 id 改成负数：宿主能转成数字、不为 0 → 行就能点；点进来时插件按这张表
+  //   还原出名字/专辑名，再走原来的「按名字认真身」流程，落到真实艺人页/专辑页。
+  //   负数还有一个好处：不可能和 Apple 的目录 id（纯正数）撞上。
+  var SYNTH_ARTIST = 'am-an:';      // 旧格式，只保留解析（装包前后的旧缓存行里还有）
   var SYNTH_ALBUM = 'am-al:';
   var SYNTH_SEP = '\u0001';
+  // 全局键（不带区服）：换区服、清会话槽都不能让已经发出去的兜底 id 变成死 id
+  var SYNID_KEY = 'am-synid:v1';
+  var synIdMap = null, synIdSavedAt = 0, synRev = null;
+  function synIdLoad() {
+    if (synIdMap) return synIdMap;
+    synIdMap = {};
+    try {
+      var saved = JSON.parse(coda.storage.get(SYNID_KEY, 'null'));
+      if (saved && saved.m) synIdMap = saved.m;
+    } catch (eSid0) { synIdMap = {}; }
+    synRev = null;
+    return synIdMap;
+  }
+  /** 反查表：同一组名字永远拿到同一个 id，不用每次线性扫全表 */
+  function synRevGet() {
+    if (synRev) return synRev;
+    var m = synIdLoad(), out = {};
+    var ks = Object.keys(m);
+    for (var i = 0; i < ks.length; i++) {
+      var e = m[ks[i]];
+      if (!e || !e.t || !e.n) continue;
+      out[e.t + '|' + e.n + '|' + (e.ar || '')] = ks[i];
+    }
+    synRev = out;
+    return synRev;
+  }
+  function synIdSave(force) {
+    try {
+      if (!force && Date.now() - synIdSavedAt < 5 * 1000) return;
+      synIdSavedAt = Date.now();
+      var m = synIdLoad(), keys = Object.keys(m);
+      if (keys.length > 20000) {
+        var arr = keys.map(function (k) { return [k, (m[k] && m[k].at) || 0]; });
+        arr.sort(function (a, b) { return a[1] - b[1]; });
+        var keep = {};
+        for (var i = arr.length - 20000; i < arr.length; i++) keep[arr[i][0]] = m[arr[i][0]];
+        synIdMap = keep; m = keep; synRev = null;
+      }
+      coda.storage.set(SYNID_KEY, JSON.stringify({ at: Date.now(), m: m }));
+    } catch (eSid1) { }
+  }
+  function synHash32(str, salt) {
+    var h = 0x811c9dc5 ^ (salt || 0);
+    var t = String(str || '');
+    for (var i = 0; i < t.length; i++) {
+      h ^= t.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return h >>> 0;
+  }
+  /** 名字 → 负数 id（同一组名字永远得到同一个数） */
+  function synNumId(kind, name, extra) {
+    var tag = kind + '|' + String(name || '') + '|' + String(extra || '');
+    var m = synIdLoad();
+    // 先看表里有没有同一组名字（保证确定性，且避免哈希撞车后两边摇摆）
+    var rev = synRevGet();
+    if (rev[tag]) return rev[tag];
+    // 5.8.7：控制在 32 位整数范围内（宿主若按 Int32 收也不会溢出归零），同时仍是负数
+    var hi = synHash32(tag, 0x9e3779b9), lo = synHash32(tag, 0x85ebca6b);
+    var v = 1 + ((((hi ^ lo) >>> 0) % 2147483646));
+    var id = '-' + String(v);
+    while (m[id]) { v += 1; id = '-' + String(v); }   // 撞车就往后挪一格
+    m[id] = { t: kind, n: String(name || ''), ar: String(extra || ''), at: Date.now() };
+    if (synRev) synRev[tag] = id;
+    synIdSave();
+    return id;
+  }
+  function isNumSynthId(v) { return /^-\d+$/.test(String(v || '')); }
   function synthArtistId(name) {
     var n = String(name || '').trim();
-    return n ? SYNTH_ARTIST + n : '';
+    return n ? synNumId('a', n, '') : '';
   }
   /* ===== 5.8.1：艺人头像记忆（专辑页头的圆头像要用它）=========================
    * 宿主专辑页的画法是把**专辑自带的那条艺人**（album.artists[0]）的 coverUrl 当头像
@@ -3620,14 +3694,22 @@ module.exports.activate = function (coda) {
 
   function synthArtistName(id) {
     var s = String(id || '');
+    if (isNumSynthId(s)) {
+      var e = synIdLoad()[s];
+      return (e && e.t === 'a' && e.n) ? e.n : '';
+    }
     return s.indexOf(SYNTH_ARTIST) === 0 ? s.slice(SYNTH_ARTIST.length) : '';
   }
   function synthAlbumId(name, artistName) {
     var n = String(name || '').trim();
-    return n ? SYNTH_ALBUM + n + SYNTH_SEP + String(artistName || '').trim() : '';
+    return n ? synNumId('l', n, String(artistName || '').trim()) : '';
   }
   function synthAlbumParts(id) {
     var s = String(id || '');
+    if (isNumSynthId(s)) {
+      var e = synIdLoad()[s];
+      return (e && e.t === 'l' && e.n) ? { name: e.n, artist: e.ar || '' } : null;
+    }
     if (s.indexOf(SYNTH_ALBUM) !== 0) return null;
     var rest = s.slice(SYNTH_ALBUM.length);
     var i = rest.indexOf(SYNTH_SEP);
@@ -3660,7 +3742,8 @@ module.exports.activate = function (coda) {
   /** 名字 id 也算「有 id」（宿主眼里可点），但补全逻辑只认纯数字，抓到真 id 就替换掉 */
   function anyArtistId(v) {
     var s = String(v || '');
-    return catalogArtistId(s) || (s.indexOf(SYNTH_ARTIST) === 0 ? s : '');
+    if (catalogArtistId(s)) return s;
+    return (isNumSynthId(s) || s.indexOf(SYNTH_ARTIST) === 0) ? s : '';
   }
   /* 5.5.1：合唱合名的拆分结果（整串名字 → 拆出来的歌手名数组），落盘 7 天。
    *  ☆ 为什么要在构造行的时候就拆（同步），而不是等补全跑完：宿主把队列里的曲目做成
@@ -4492,7 +4575,7 @@ module.exports.activate = function (coda) {
           var aa = sm.artists[qa];
           if (!aa || !aa.name) continue;
           if (!aa.id) bad = true;
-          else if (String(aa.id).indexOf(SYNTH_ARTIST) === 0) fbRow = true;
+          else if (isNumSynthId(aa.id) || String(aa.id).indexOf(SYNTH_ARTIST) === 0) fbRow = true;
           else continue;
           if (missNames.length < 6 && missNames.indexOf(aa.name) < 0) missNames.push(aa.name);
         }
@@ -5011,13 +5094,13 @@ module.exports.activate = function (coda) {
           var first = out.artists[0] || {};
           var firstId = first.id || '';
           // 5.5.1：名字兜底 id 是按旧名字生成的，名字换成国区写法后要跟着换
-          if (String(firstId).indexOf(SYNTH_ARTIST) === 0) firstId = synthArtistId(e.a);
+          if (isNumSynthId(firstId) || String(firstId).indexOf(SYNTH_ARTIST) === 0) firstId = synthArtistId(e.a);
           out.artists = [{ id: firstId, name: e.a }].concat(out.artists.slice(1));
         }
         // 2.4.22：专辑名一起换成国区写法（列表第二行是「艺人 - 专辑」）
         if (e.l && out.album && !zhHasHan(out.album.name || '')) {
           var albId = out.album.id;
-          if (String(albId || '').indexOf(SYNTH_ALBUM) === 0) {
+          if (isNumSynthId(albId) || String(albId || '').indexOf(SYNTH_ALBUM) === 0) {
             albId = synthAlbumId(e.l, (out.artists && out.artists[0] && out.artists[0].name) || '');
           }
           out.album = { id: albId, name: e.l };
@@ -6869,6 +6952,13 @@ module.exports.activate = function (coda) {
     artLogoMissSave(true);
   }
   /** 没字标就把 item.attributes.editorialArtwork 补上：落盘地址优先，其次六区并发问一次 */
+  /* 5.9.0：字标（官方 wordmark）改成「不挡页面」。
+   *   真机时序（艺人页 11 发 2.1 秒）：主请求已经把 extend=editorialArtwork 取回来了，
+   *   字标探测却还是从**当前区**重新问一遍，然后 us/hk/kr/jp/gb 一个接一个串着问，
+   *   六发 250ms 一跳，页面硬等 1.5 秒，最后多数艺人压根没有字标。
+   *   现在：当前区已知（主请求就是它），不再重复问；其它区放到后台问，
+   *   问到了写缓存 + changed()（宿主会把这一页刷成带字标），问不到记 7 天。
+   */
   async function artLogoEnsure(id, item) {
     var a = item && item.attributes;
     if (!a || !id) return;
@@ -6878,52 +6968,56 @@ module.exports.activate = function (coda) {
     if (cached) { a.editorialArtwork = { musicContentColorLogoTrimmed: { url: cached } }; return; }
     var misses = artLogoMissLoad();
     if (misses[id] && Date.now() - misses[id] < 7 * 864e5) return;
-    var cur = '';
-    try { cur = await storefront(); } catch (eSf) { cur = ''; }
-    var sfs = [], cand = [cur, 'us', 'hk', 'kr', 'jp', 'gb'];
-    for (var iSf = 0; iSf < cand.length; iSf++) {
-      if (cand[iSf] && sfs.indexOf(cand[iSf]) < 0) sfs.push(cand[iSf]);
-    }
-    // 5.8.6：六区改「按顺序问、命中即停」。以前是六个区一起发（并行 6 发），
-    //   真机上这 6 发会和艺人详情、队列刷新撞在同一秒里，直接吃 429，冷却期内整站报错；
-    //   而绝大多数艺人在当前区就有字标，第一发就命中——顺序问反而只花一跳。
-    //   只有「当前区没有」才继续问后面几个区，最坏六个区，全部打完记 7 天不再来。
-    var hitLg = '';
-    for (var iSf2 = 0; iSf2 < sfs.length; iSf2++) {
-      var sfOne2 = sfs[iSf2];
-      var lgOne = '';
-      try {
-        var rOne = await apiRaw('/v1/catalog/' + sfOne2 + '/artists/' + id, { query: { extend: 'editorialArtwork' } });
-        if (rOne && rOne.ok) {
-          var jOne = JSON.parse((await rOne.text()) || 'null');
-          var itOne = jOne && dataList(jOne)[0];
-          lgOne = (itOne && artistLogo(itOne.attributes || {})) || '';
-        }
-      } catch (eOne) { lgOne = ''; }
-      if (lgOne) {
-        hitLg = lgOne;
-        artLogoRemember(id, lgOne);
-        a.editorialArtwork = { musicContentColorLogoTrimmed: { url: lgOne } };
-        try { lgWarn('AM 字标：' + id + ' 由 ' + sfOne2 + ' 补回（第 ' + (iSf2 + 1) + ' 区）'); } catch (eLgl) { }
-        break;
-      }
-    }
-    if (hitLg) return;
-    artLogoMissRemember(id);
-    try { lgWarn('AM 字标：' + id + ' 六个区都没有字标，这一页按无字标渲染（记 7 天）'); } catch (eLg2) { }
+    artLogoProbeBg(id, item);
   }
-
-  // 字标地址随照片 URL 一起带给宿主（base64url，仅 ASCII 安全字符）：
-  // 0.1.8-beta2 这类没有字标字段的宿主，由注入件在图片下载层把字标合成进照片。
-  function b64url(s) {
-    var t = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', o = '', i, n, c;
-    var src = unescape(encodeURIComponent(s));
-    for (i = 0; i < src.length; i += 3) {
-      n = (src.charCodeAt(i) << 16) | ((src.charCodeAt(i + 1) || 0) << 8) | (src.charCodeAt(i + 2) || 0);
-      c = ((i + 1 < src.length) ? 3 : (i + 2 < src.length ? 2 : 1));
-      o += t.charAt((n >> 18) & 63) + t.charAt((n >> 12) & 63) + (c > 1 ? t.charAt((n >> 6) & 63) : '') + (c > 2 ? t.charAt(n & 63) : '');
-    }
-    return o;
+  var artLogoProbeBusy = {};
+  function artLogoProbeBg(id, item) {
+    if (!id || artLogoProbeBusy[id]) return;
+    artLogoProbeBusy[id] = 1;
+    var run = function () {
+      (async function () {
+        var cur = '';
+        try { cur = await storefront(); } catch (eSf) { cur = ''; }
+        var cand = ['us', 'hk', 'kr', 'jp', 'gb', cur];
+        var sfs = [];
+        for (var iSf = 0; iSf < cand.length; iSf++) {
+          var one = cand[iSf];
+          if (one && one !== cur && sfs.indexOf(one) < 0) sfs.push(one);
+        }
+        var hitLg = '';
+        for (var iSf2 = 0; iSf2 < sfs.length; iSf2++) {
+          var sfOne2 = sfs[iSf2], lgOne = '';
+          try {
+            var rOne = await apiRaw('/v1/catalog/' + sfOne2 + '/artists/' + id, { query: { extend: 'editorialArtwork' }, quiet: true });
+            if (rOne && rOne.ok) {
+              var jOne = JSON.parse((await rOne.text()) || 'null');
+              var itOne = jOne && dataList(jOne)[0];
+              lgOne = (itOne && artistLogo(itOne.attributes || {})) || '';
+            }
+          } catch (eOne) { lgOne = ''; }
+          if (lgOne) {
+            hitLg = lgOne;
+            artLogoRemember(id, lgOne);
+            var a2 = item && item.attributes;
+            if (a2) a2.editorialArtwork = { musicContentColorLogoTrimmed: { url: lgOne } };
+            try { lgWarn('AM 字标：' + id + ' 由 ' + sfOne2 + ' 后台补回（第 ' + (iSf2 + 1) + ' 区）'); } catch (eLgl) { }
+            break;
+          }
+        }
+        if (!hitLg) {
+          artLogoMissRemember(id);
+          try { lgWarn('AM 字标：' + id + ' 各区都没有字标，这一页按无字标渲染（记 7 天）'); } catch (eLg2) { }
+        }
+        delete artLogoProbeBusy[id];
+        if (hitLg) {
+          try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eCh2) { }
+        }
+      })();
+    };
+    try {
+      if (typeof setTimeout === 'function') setTimeout(run, 700);
+      else run();
+    } catch (ePg) { run(); }
   }
 
   function artist(item) {
@@ -8225,7 +8319,7 @@ module.exports.activate = function (coda) {
   /** 5.6.5：榜单 API 版的「歌单/歌曲卡片」。网页 browse 是 2.2MB 的 SSR，冷启动要 1.7~3s；
    *  首页/推荐页其实只需要几十张歌单卡 + 十来首歌，用 /v1/catalog/{sf}/charts 一句话就够，
    *  实测整个响应 ~50KB、几百毫秒。网页货架留给「探索」页那套分类行（那里才需要 SSR 的策展结构）。 */
-  var chartCardsMemo = null;   // { at, sf, playlists, songs }
+  var chartCardsMemo = null;   // { at, sf, playlists, songs, albums }
   var CHART_CARDS_KEY = 'am:charts:v1';
   var CHART_PERSIST_TTL_MS = 12 * 60 * 60 * 1000;
   var chartCardsLoading = null;
@@ -8238,7 +8332,7 @@ module.exports.activate = function (coda) {
       try {
         var raw = JSON.parse(coda.storage.get(CHART_CARDS_KEY, 'null'));
         if (raw && raw.playlists && raw.playlists.length && Date.now() - (raw.at || 0) < CHART_PERSIST_TTL_MS && (!raw.sf || raw.sf === sf)) {
-          chartCardsMemo = { at: 0, sf: raw.sf || sf, playlists: raw.playlists, songs: raw.songs || [] };
+          chartCardsMemo = { at: 0, sf: raw.sf || sf, playlists: raw.playlists, songs: raw.songs || [], albums: raw.albums || [] };
         }
       } catch (e) { /* 存坏了当没有 */ }
     }
@@ -8247,20 +8341,20 @@ module.exports.activate = function (coda) {
   function chartCardsSave(sf) {
     try {
       if (!chartCardsMemo || !chartCardsMemo.playlists.length) return;
-      coda.storage.set(CHART_CARDS_KEY, JSON.stringify({ at: chartCardsMemo.at || Date.now(), sf: sf || chartCardsMemo.sf || '', playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs || [] }));
+      coda.storage.set(CHART_CARDS_KEY, JSON.stringify({ at: chartCardsMemo.at || Date.now(), sf: sf || chartCardsMemo.sf || '', playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs || [], albums: chartCardsMemo.albums || [] }));
     } catch (e) { }
   }
   async function chartCards() {
     var sf = await storefront();
     if (chartCardsMemo && chartCardsMemo.sf === sf && chartCardsMemo.at && Date.now() - chartCardsMemo.at < 3 * 60 * 1000) {
-      return { playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs };
+      return { playlists: chartCardsMemo.playlists, songs: chartCardsMemo.songs, albums: chartCardsMemo.albums || [] };
     }
     // 5.6.5：有上次落盘的就先交，后台换新（换完 changed() 让宿主取新的）
     var saved = chartCardsSaved(sf);
     if (saved && Date.now() - (saved.at || 0) > 3 * 60 * 1000) {
       saved.at = Date.now();      // 先别重复排队
       chartFetch(sf).then(function () { if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (e) { } } }).catch(function () { });
-      return { playlists: saved.playlists, songs: saved.songs };
+      return { playlists: saved.playlists, songs: saved.songs, albums: saved.albums || [] };
     }
     if (chartCardsLoading) return chartCardsLoading;
     chartCardsLoading = chartFetch(sf);
@@ -8268,28 +8362,51 @@ module.exports.activate = function (coda) {
   }
 
   async function chartFetch(sf) {
-    var empty = { playlists: [], songs: [] };
+    var empty = { playlists: [], songs: [], albums: [] };
     var secs = [];
     try { secs = await regionChartSections(); } catch (e) { secs = []; }
-    var pl = [], sg = [];
+    var pl = [], sg = [], al = [];
     for (var i = 0; i < secs.length; i++) {
       var items = secs[i].items || [];
       for (var j = 0; j < items.length; j++) {
         var k = browseKind(items[j]);
         if (k === 'playlist') pl.push(browsePlaylist(items[j]));
         else if (k === 'song') sg.push(browseSong(items[j]));
+        else if (k === 'album') al.push(browseAlbum(items[j]));
       }
     }
-    pl = dedupById(pl); sg = dedupById(sg);
-    if (pl.length || sg.length) {
-      chartCardsMemo = { at: Date.now(), sf: sf, playlists: pl, songs: sg };
+    pl = dedupById(pl); sg = dedupById(sg); al = dedupById(al);
+    if (pl.length || sg.length || al.length) {
+      chartCardsMemo = { at: Date.now(), sf: sf, playlists: pl, songs: sg, albums: al };
       chartCardsSave(sf);
     }
-    if (!pl.length && !sg.length) return empty;
-    return { playlists: pl, songs: sg };
+    if (!pl.length && !sg.length && !al.length) return empty;
+    return { playlists: pl, songs: sg, albums: al };
   }
 
   /** 手上（内存/落盘）已有的网页货架，不发网络。没有就返回 null。 */
+
+  /* 5.9.0：网页货架（2.2MB SSR）只在「后台」抓：首页/推荐页先用榜单 API 出内容，
+   *   这份 HTML 等 2.5 秒后补，补完落盘 + changed()，下次开页面就是零网络的缓存。 */
+  var browseWarmAt = 0, browseWarmBusy = false;
+  function browseWarmSoon() {
+    if (browseWarmBusy) return;
+    if (browseWarmAt && Date.now() - browseWarmAt < 10 * 60 * 1000) return;
+    browseWarmAt = Date.now();
+    browseWarmBusy = true;
+    var kick = function () {
+      fetchBrowseSections().then(function (secs) {
+        browseWarmBusy = false;
+        if (!secs || !secs.length) return;
+        try { lgWarn('AM 货架：后台补上网页货架 ' + secs.length + ' 条'); } catch (eLW) { }
+        try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eCW) { }
+      }).catch(function () { browseWarmBusy = false; });
+    };
+    try {
+      if (typeof setTimeout === 'function') setTimeout(kick, 2500);
+      else kick();
+    } catch (eKW) { kick(); }
+  }
   function browseSectionsCached() {
     try { browseLoadSaved(); } catch (e) { }
     if (browseCache && browseCache.sections && browseCache.sections.length) return browseCache.sections;
@@ -16605,13 +16722,10 @@ module.exports.activate = function (coda) {
         ? [{ title: '热门歌单', items: ccE.playlists.slice(0, 24) }]
         : [];
       if (secs.length) {
-        try {
-          setTimeout(function () {
-            fetchBrowseSections().then(function () {
-              if (pluginHandle && pluginHandle.changed) { try { pluginHandle.changed(); } catch (eC1) { } }
-            }).catch(function () { });
-          }, 80);
-        } catch (eC2) { }
+        // 5.9.0：网页货架（2.2MB）不再 80ms 后就抢带宽——真机上它和第一首取流、
+        //   第一个页面请求撞在同一秒里，蜂窝下等于把首屏拖慢半秒到一秒。
+        //   统一交给 browseWarmSoon（2.5 秒后抓，抓完 changed() 让宿主换新）。
+        try { browseWarmSoon(); } catch (eC2) { }
       } else {
         secs = await browseShelves().catch(function () { return []; });
       }
@@ -16691,6 +16805,84 @@ module.exports.activate = function (coda) {
     return rows;
   }
 
+  /* ===== 5.8.9：429 冷却期也让详情页「点得开」================================
+   * 真机日志（1.7.1(139)，08:51:47 → 08:52:30）把因果链写得很清楚：
+   *   08:51:47.696 点专辑 → 宿主交进来了（id=1610335385）；
+   *   08:51:48.074 页面里那发搜索补名撞上 429 → 全局冷却 30 秒；
+   *   08:51:58 起用户连点 9 次歌手名，全被 5.8.8 新加的「冷却期直接拒绝」挡回去，
+   *   于是「点了完全没反应」。所以冷却期不能再一刀切拦住用户的点击，也不能再喂 429
+   *   把冷却越拉越长：详情页在冷却期照发一发（coldProbe，不计入退避次数），
+   *   发不通就用缓存里已落盘的曲目拼一页（封面、曲目、能播），保证点了有东西。
+   */
+  function cachedRowPool() {
+    var out = [], seen = {};
+    function take(list) {
+      if (!list || !list.length) return;
+      for (var i = 0; i < list.length; i++) {
+        var s0 = list[i];
+        if (!s0 || typeof s0 !== 'object') continue;
+        // 缓存里躺的是 Apple 原始 track（attributes…），这里现成一首宿主行
+        if (s0.attributes && !(s0.album && s0.artists)) { try { s0 = song(s0); } catch (eCv) { } }
+        var k0 = String(s0.id || '') || (String(s0.title || '') + '|' + String((s0.artists && s0.artists[0] && s0.artists[0].name) || ''));
+        if (seen[k0]) continue;
+        seen[k0] = 1;
+        out.push(s0);
+      }
+    }
+    try { Object.keys(plDetailCache).forEach(function (k) { take(plDetailCache[k] && plDetailCache[k].tracks); }); } catch (eP1) { }
+    try {
+      var idx = JSON.parse(coda.storage.get(plDiskIndexKey(), '[]')) || [];
+      for (var i = 0; i < idx.length; i++) {
+        var hit = plDiskGet(idx[i]);
+        if (hit) take(hit.tracks);
+      }
+    } catch (eP2) { }
+    return out;
+  }
+  function albumLitePage(id, nameHint) {
+    var pool = cachedRowPool(), rows = [], name = String(nameHint || ''), cover = '', arts = [];
+    for (var i = 0; i < pool.length; i++) {
+      var s = pool[i];
+      if (!s || !s.album) continue;
+      var sameId = String(s.album.id || '') === String(id);
+      var sameNm = nameHint ? (String(s.album.name || '') === String(nameHint)) : false;
+      if (!sameId && !sameNm) continue;
+      rows.push(s);
+      if (!name && s.album.name) name = String(s.album.name);
+      if (!cover && s.coverUrl) cover = String(s.coverUrl);
+      if (!arts.length && s.artists && s.artists.length) arts = s.artists;
+      if (rows.length >= 60) break;
+    }
+    if (!rows.length && !name) return null;
+    try { lgWarn('AM 专辑页：取不到网络，改用缓存拼一页（' + (name || id) + ' · ' + rows.length + ' 首）'); } catch (eLA) { }
+    return {
+      album: { id: String(id), name: name, title: name, coverUrl: cover, artists: arts, trackCount: rows.length },
+      songs: rows,
+    };
+  }
+  function artistLitePage(id, name) {
+    var pool = cachedRowPool(), rows = [], nm = String(name || '');
+    for (var i = 0; i < pool.length; i++) {
+      var s = pool[i], hit0 = false;
+      var ars = (s && s.artists) || [];
+      for (var j = 0; j < ars.length; j++) {
+        var a0 = ars[j];
+        if (!a0) continue;
+        if (nm && String(a0.name || '') === nm) hit0 = true;
+        else if (!nm && String(a0.id || '') === String(id)) hit0 = true;
+        if (hit0) break;
+      }
+      if (hit0) rows.push(s);
+      if (rows.length >= 60) break;
+    }
+    if (!nm && !rows.length) return null;
+    if (!nm && rows[0] && rows[0].artists && rows[0].artists[0]) nm = String(rows[0].artists[0].name || '');
+    try { lgWarn('AM 艺人页：取不到网络，改用缓存拼一页（' + (nm || id) + ' · ' + rows.length + ' 首）'); } catch (eLB) { }
+    return {
+      artist: { id: String(id || ''), name: nm, title: nm, coverUrl: (rows[0] && rows[0].coverUrl) || '' },
+      songs: rows,
+    };
+  }
   var __pluginDef = {
     id: 'applemusic',
     capabilities: {
@@ -17865,7 +18057,18 @@ module.exports.activate = function (coda) {
 
       'recommendations@1': {
         async getRecommendedCollections(limit) {
-          var parts = await Promise.all([recommendationItems(), browsePlaylists()]);
+          // 5.9.0：这里以前无条件 await browsePlaylists()，没有货架缓存时要现抓
+          //   music.apple.com 那份 2.2MB 的 SSR HTML（真机 1.6~2.2 秒），推荐页每次首开
+          //   都在等它。首页 5.6.5 早就改成「有缓存用缓存、没缓存用榜单打底」，推荐页
+          //   漏了这一步。现在同款：没缓存就用榜单 API 先出内容（200~600ms），
+          //   2.2MB 的网页货架挪到后台补，补完 changed() 让宿主自己换新。
+          var secsNow = null;
+          try { secsNow = browseSectionsCached(); } catch (eSn) { secsNow = null; }
+          var pubP = secsNow
+            ? Promise.resolve(playlistsFromSections(secsNow))
+            : chartCards().then(function (x) { return x.playlists; }).catch(function () { return []; });
+          if (!secsNow) { try { browseWarmSoon(); } catch (eBw) { } }
+          var parts = await Promise.all([recommendationItems(), pubP]);
           var recPl = parts[0].filter(function (c) { return c.type === 'playlists'; }).map(playlist);
           var out = dedupById(recPl.concat(parts[1]));
           if (!out.length) {
@@ -17879,7 +18082,25 @@ module.exports.activate = function (coda) {
         },
 
         async getRecommendedSongs() {
-          var parts = await Promise.all([recommendationItems(), browseSongs()]);
+          // 5.9.0：同上。网页货架里的曲目是 SSR 里的卡片，榜单 API 的曲目同样带
+          //   封面/艺名/id，先用它把这一屏填上，网页货架后台补。
+          var secsNow2 = null;
+          try { secsNow2 = browseSectionsCached(); } catch (eSn2) { secsNow2 = null; }
+          var secsRows = null;
+          if (secsNow2) {
+            secsRows = [];
+            secsNow2.forEach(function (sOne) {
+              (sOne.items || []).forEach(function (itOne) {
+                if (browseKind(itOne) === 'song') secsRows.push(browseSong(itOne));
+              });
+            });
+            secsRows = dedupById(secsRows);
+          }
+          var pubSg = secsRows
+            ? Promise.resolve(secsRows)
+            : chartCards().then(function (x) { return x.songs; }).catch(function () { return []; });
+          if (!secsNow2) { try { browseWarmSoon(); } catch (eBw2) { } }
+          var parts = await Promise.all([recommendationItems(), pubSg]);
           var recSg = parts[0].filter(function (c) { return c.type === 'songs'; }).map(song);
           var sgRec = await hydrateArtistIds(dedupById(recSg.concat(parts[1])));
           try { await ensureDurations(sgRec, 400); } catch (eED7) { }
@@ -17959,7 +18180,18 @@ module.exports.activate = function (coda) {
 
       'coda.browse@1': {
         async getNewAlbums(limit, offset) {
-          var albums = await browseAlbums();
+          // 5.9.0：以前无条件等 2.2MB 网页货架（真机 1.7~3 秒）。有缓存就用缓存；
+          //   没缓存先用榜单 API 里的专辑卡把这一屏填上，货架挪到后台补。
+          var secs0 = null;
+          try { secs0 = browseSectionsCached(); } catch (eNs) { secs0 = null; }
+          var albums;
+          if (secs0) {
+            albums = await browseAlbums().catch(function () { return []; });
+          } else {
+            albums = await chartCards().then(function (x) { return x.albums || []; }).catch(function () { return []; });
+            try { browseWarmSoon(); } catch (eNb) { }
+            if (!albums.length) albums = await browseAlbums().catch(function () { return []; });
+          }
           var start = offset || 0;
           return albums.slice(start, start + (limit || 50));
         },
@@ -18314,6 +18546,7 @@ module.exports.activate = function (coda) {
           };
         },
 
+
         async getAlbumDetail(al) {
           // 资料库专辑是 l.xxx，目录专辑是纯数字，两个端点不能混着问
           var id = keyOf(al);
@@ -18322,7 +18555,12 @@ module.exports.activate = function (coda) {
           // 5.5.1：名字兜底 id（am-al:专辑名␁艺人名）—— 先按名字在目录里认真身，
           // 认到就换成真 id 走正常流程；认不到就按名字搜歌拼一页（封面可点、
           // 专辑里的歌能听），绝不把「点了没反应」留给用户。
+          // 5.8.9：冷却期【不拒接】用户的点击——5.8.8 那样做就是新的「点了没反应」。
+          //   照发一发 coldProbe（不计入 429 退避次数，不会把冷却越拖越长），
+          //   取不到就用缓存里已落盘的曲目拼一页，至少封面、曲目、能播。
+          var coldAlb = paceCold();
           var sParts = synthAlbumParts(id);
+          try { if (isNumSynthId(id)) lgWarn('AM 兜底 id（专辑）：' + String(id) + ' → ' + (sParts ? (sParts.name + ' / ' + (sParts.artist || '未知艺人')) : '表里查不到，改用宿主传来的名字')); } catch (eLgB0) { }
           if (sParts) {
             var fallbackId = id;
             var realAlbId = '';
@@ -18337,22 +18575,47 @@ module.exports.activate = function (coda) {
               throw coda.sources.error('unsupported', '这张专辑在当前地区不可用');
             }
           }
+          // 5.8.7：兜底 id 表如果因为重装/清数据丢了，负数 id 会变成死 id。
+          //   宿主会顺手把名字传进来，就用名字重新认一次，别直接甩「不可用」。
+          if (isNumSynthId(id)) {
+            var nmSyn = String((al && (al.name || (al.data && al.data.name))) || '').trim();
+            var ridSyn = '';
+            if (nmSyn) {
+              try { ridSyn = await resolveAlbumIdByName(nmSyn, String((al && al.artistName) || '')); } catch (eSyn1) { ridSyn = ''; }
+            }
+            if (ridSyn) id = ridSyn;
+            else {
+              var fbSyn = null;
+              try { fbSyn = await albumFallbackPage(nmSyn, String((al && al.artistName) || ''), id); } catch (eSyn2) { fbSyn = null; }
+              if (fbSyn) return fbSyn;
+              if (!nmSyn) throw coda.sources.error('unsupported', '这张专辑需要从歌单里重新打开一次');
+            }
+          }
           if (!id) throw coda.sources.error('unsupported', '缺少专辑 id');
           var isLib = id.indexOf('l.') === 0;
           var json;
           try {
             json = isLib
               ? await api('/v1/me/library/albums/' + id, { query: { include: 'catalog,tracks' } })
-              : await catalogFetch('albums', id, { include: 'tracks,artists' }, libSfChain());
+              : await catalogFetch('albums', id, { include: 'tracks,artists' }, libSfChain(), { coldProbe: coldAlb });
           } catch (e) {
             // 各店面都 404 = 这张专辑在账号地区拿不到，不是网络故障
             if (e && /404/.test(String(e.message))) {
               throw coda.sources.error('unsupported', '这张专辑在当前地区不可用');
             }
+            // 5.8.9：限流/网络失败时别把整页丢掉，用缓存拼一页
+            var liteA = null;
+            try { liteA = albumLitePage(id, sParts ? sParts.name : ''); } catch (eLiteA) { liteA = null; }
+            if (liteA) return liteA;
             throw e;
           }
           var item = dataList(json)[0];
-          if (!item) throw coda.sources.error('unsupported', '这张专辑在当前地区不可用');
+          if (!item) {
+            var liteA2 = null;
+            try { liteA2 = albumLitePage(id, sParts ? sParts.name : ''); } catch (eLiteA2) { liteA2 = null; }
+            if (liteA2) return liteA2;
+            throw coda.sources.error('unsupported', '这张专辑在当前地区不可用');
+          }
           // 资料库侧的专辑只有封面/曲目，发行日期、版权、风格、碟号都在目录侧；
           // 拿 relationships.catalog 的 id 再问一次目录详情，原版那张信息表才填得满。
           var rich = item;
@@ -18367,7 +18630,7 @@ module.exports.activate = function (coda) {
           var tracksRel = (rich.relationships && rich.relationships.tracks) ||
             (item.relationships && item.relationships.tracks) || {};
           var tracks = tracksRel.data || [];
-          try { await libTracksLock(tracks); } catch (eLk3) { }
+          if (!coldAlb) { try { await libTracksLock(tracks); } catch (eLk3) { } }
           var songsOut = tracks.map(song);
           // 1.5.7：歌手 id 补全与「已加入资料库」的判定互不依赖，一起等；
           // 资料库专辑本来就在资料库里，直接算已收藏——省掉一次整份专辑索引（真机 1.0~1.4 秒）。
@@ -18398,6 +18661,8 @@ module.exports.activate = function (coda) {
         async getArtistDetail(ar) {
           var tArt0 = Date.now();
           var id = keyOf(ar);
+          // 5.8.9：同专辑页——冷却期照发一发 coldProbe，失败用缓存拼页
+          var coldArt = paceCold();
           // 5.8.6：打开艺人页时先记一行「宿主真的问进来了没有」。
           //   真机上「点歌手名完全没反应」只有两种可能：宿主没调这一路（点到的是死文字），
           //   或者调了但我们这边出错。有这一行就能一眼分开，不再靠猜。
@@ -18408,6 +18673,7 @@ module.exports.activate = function (coda) {
           if (id && !catalogArtistId(id)) {
             // 5.5.1：名字兜底 id（am-an:名字）→ 把名字捞出来，走下面「按名字认 id」
             var sArtName = synthArtistName(id);
+            try { if (isNumSynthId(id)) lgWarn('AM 兜底 id（艺人）：' + String(id) + ' → ' + (sArtName || '表里查不到，改用宿主传来的名字')); } catch (eLgA0) { }
             var sFirst5 = '';
             if (sArtName && !arName) arName = sArtName;
             // 5.5.3：合名兜底 id（am-an:林俊杰 & A-Lin、am-an:薛之谦 & 张靓颖）取**第一个歌手**
@@ -18463,12 +18729,15 @@ module.exports.activate = function (coda) {
           try {
             // 艺人资源默认只带 albums 关系，songs 要显式 include，否则艺人页一首歌都没有
             // 5.1.6：extend=editorialArtwork 才返回官方字标（透明底 PNG）
-            json = await catalogFetch('artists', id, { include: 'songs,albums', extend: 'editorialArtwork' });
+            json = await catalogFetch('artists', id, { include: 'songs,albums', extend: 'editorialArtwork' }, null, { coldProbe: coldArt });
           } catch (e) {
             lgWarn('AM 艺人页：' + id + ' 取详情失败 ' + (e && e.message));
             if (e && /404/.test(String(e.message))) {
               throw coda.sources.error('unsupported', '这个艺人在当前地区不可用');
             }
+            var liteAr = null;
+            try { liteAr = artistLitePage(id, arName); } catch (eLiteAr) { liteAr = null; }
+            if (liteAr) return liteAr;
             throw e;
           }
           var item = dataList(json)[0];
@@ -18486,6 +18755,9 @@ module.exports.activate = function (coda) {
           }
           if (!item) {
             lgWarn('AM 艺人页：' + id + (arName ? '（' + arName + '）' : '') + ' 在当前地区与美区都不可用');
+            var liteAr2 = null;
+            try { liteAr2 = artistLitePage(id, arName); } catch (eLiteAr2) { liteAr2 = null; }
+            if (liteAr2) return liteAr2;
             throw coda.sources.error('unsupported', '这个艺人在当前地区不可用');
           }
           try {
@@ -19371,6 +19643,76 @@ module.exports.activate = function (coda) {
     if (_cachedRows.length) EXPLORE_WARM_DELAY_MS = 120;
     exploreShelfSync([{ id: 'recommended', title: (isHantSf(sfNowSync()) ? hantWord('推荐歌单') : '推荐歌单'), tier: 'recommended' }].concat(_cachedRows));
   } catch (e) { }
+  /* ===== 5.8.8：把旧格式兜底 id 就地迁成宿主能路由的负数形态 =================
+   * 真机日志（1.7.1(139)）给出了决定性证据：装 5.8.7 之后「点专辑」终于进来了
+   *   （08:37:00 `AM 打开专辑页：id=6849057686`），而「点歌手名」依然一条日志都没有。
+   * 差别就在那一行数据本身：08:36:38 播放的《修·休》来自 **08:02 由 5.8.6 落盘的
+   * 歌单缓存**，行里的专辑 id 是真数字（能点），歌手 id 还是 5.8.6 写的 `am-an:` 字符串
+   * （宿主读成 0，还是死文字）。缓存不清，旧格式就会一直活到 30 分钟 TTL 之外。
+   * 所以在**每个能力出口**统一洗一遍：网络新来的、内存缓存的、磁盘落盘的，出门全是
+   * 宿主能读成数字的 id。
+   */
+  var migTotal = 0;
+  function migrateOldSynth(v) {
+    if (typeof v !== 'string' || v.length < 6) return '';
+    if (v.indexOf(SYNTH_ARTIST) === 0) {
+      var nm = v.slice(SYNTH_ARTIST.length);
+      return nm ? synthArtistId(nm) : '';
+    }
+    if (v.indexOf(SYNTH_ALBUM) === 0) {
+      var pr = synthAlbumParts(v);
+      return (pr && pr.name) ? synthAlbumId(pr.name, pr.artist) : '';
+    }
+    return '';
+  }
+  function migrateSynthDeep(v, depth) {
+    if (v === null || v === undefined || depth > 7) return v;
+    var t = typeof v;
+    if (t === 'string') {
+      var nv = migrateOldSynth(v);
+      if (nv) { migTotal++; return nv; }
+      return v;
+    }
+    if (t !== 'object') return v;
+    if (Array.isArray(v)) {
+      for (var i = 0; i < v.length; i++) v[i] = migrateSynthDeep(v[i], depth + 1);
+      return v;
+    }
+    var ks = Object.keys(v);
+    for (var j = 0; j < ks.length; j++) {
+      var kk = ks[j];
+      v[kk] = migrateSynthDeep(v[kk], depth + 1);
+    }
+    return v;
+  }
+  // 5.8.9：注册前先把每个能力包一层「出口迁移」，不碰参数、只洗返回值。
+  //   5.8.8 只包了一层，capabilities 是 `{'catalog@1': {...}, 'auth@1': {...}}`
+  //   这种「命名空间 → 方法」的结构，所以一个方法都没包上（真机日志里
+  //   `AM 打开艺人页 id=am-an:…` 证明旧格式还在往外走）。这里改成两层都扫。
+  try {
+    var __capsDef = __pluginDef && __pluginDef.capabilities;
+    Object.keys(__capsDef || {}).forEach(function (nsKey) {
+      var nsObj = __capsDef[nsKey];
+      if (!nsObj || typeof nsObj !== 'object') return;
+      Object.keys(nsObj).forEach(function (capKey) {
+        var capFn = nsObj[capKey];
+        if (typeof capFn !== 'function') return;
+        nsObj[capKey] = function () {
+          var before = migTotal;
+          var r = capFn.apply(this, arguments);
+          var done = function (out) {
+            try { out = migrateSynthDeep(out, 0); } catch (eMig) { }
+            if (migTotal > before) {
+              try { logOnce('mig:' + nsKey + '.' + capKey, 'AM id 迁移：' + nsKey + '.' + capKey + ' 出门时把 ' + (migTotal - before) + ' 个旧格式兜底 id 换成了数字形态', 60000); } catch (eMig2) { }
+            }
+            return out;
+          };
+          if (r && typeof r.then === 'function') return r.then(done);
+          return done(r);
+        };
+      });
+    });
+  } catch (eCapWrap) { }
   pluginHandle = coda.sources.register(__pluginDef);
   // 1.8.4：启动时把版本写进运行日志，装没装上新包一眼能看出来
   try {
