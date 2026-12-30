@@ -1138,7 +1138,11 @@ export default {
       const json = (body, status) => new Response(JSON.stringify(body), {
         status, headers: { 'Content-Type': 'application/json' },
       });
-      if (!env.TG_BOT_TOKEN || key !== env.TG_BOT_TOKEN) return json({ ok: false, error: 'forbidden' }, 403);
+      // 邮件口自己的钥匙优先；没配 MAIL_KEY 就回退 bot token（过渡期兼容）。
+      // 以前只有 bot token 当口令：换 token 时邮件口会跟着悄悄失效，token 进过一次日志也等于邮件口开了。
+      // 在 Actions 里配好 MAIL_KEY 之后，这里自动切过去，不用改代码。
+      const expectedKey = String(env.MAIL_KEY || '').trim() || String(env.TG_BOT_TOKEN || '').trim();
+      if (!expectedKey || key !== expectedKey) return json({ ok: false, error: 'forbidden' }, 403);
       try {
         const body = await request.json();
         const subject = String((body && body.subject) || 'Coda 插件源').slice(0, 120);
@@ -1604,11 +1608,17 @@ async function handlePrivate(message, env) {
   const command = text ? text.split(/\s+/)[0].toLowerCase() : '';
 
   // 私聊也认「广告 原文」这个前缀，跟群里 @我 广告 一致，省得两处记两套说法
-  if (/^广告[\s,，:：]/.test(text)) {
-    await sendMessage(env, chatId, await spamTestText(env, text.replace(/^广告[\s,，:：]+/, '').trim()), false, null, await backKb(env));
-  } else if (command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
-    const arg = text.replace(/^\/(?:测|测广告|spamtest|test)(?:@\w+)?\s*/i, '').trim();
-    await sendMessage(env, chatId, await spamTestText(env, arg), false, null, await backKb(env));
+  // 但只对群主生效：别人发过来以前能拿到真实判定，等于让所有人试出拦截规则在哪
+  const isOwnerHere = Boolean(env.ADMIN_CHAT_ID) && String(chatId) === String(env.ADMIN_CHAT_ID);
+  if (/^广告[\s,，:：]/.test(text) || command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
+    if (!isOwnerHere) {
+      await sendMessage(env, chatId, PROBE_PRIVATE_HINT, false, null, await backKb(env));
+    } else if (/^广告[\s,，:：]/.test(text)) {
+      await sendMessage(env, chatId, await spamTestText(env, text.replace(/^广告[\s,，:：]+/, '').trim()), false, null, await backKb(env));
+    } else {
+      const arg = text.replace(/^\/(?:测|测广告|spamtest|test)(?:@\w+)?\s*/i, '').trim();
+      await sendMessage(env, chatId, await spamTestText(env, arg), false, null, await backKb(env));
+    }
   } else if (command === '/广告关' || command === '/关广告' || command === '/spamoff') {
     const ok = await spamSwitch(env, true);
     // 关掉之后把「现在确实是关着的」连同开回来的按钮一起摆在屏上：
@@ -2719,14 +2729,55 @@ function spamText(message) {
   return text.slice(0, 1200);
 }
 
-/** 已知作者（二改作者、管理员）发的消息一律不判：他们的说法本来就像推广 */
-function spamExemptAuthor(message) {
+/**
+ * 已知作者（二改作者、管理员）发的消息一律不判：他们的说法本来就像推广。
+ * 已绑定 uid 的二改作者槽位 + 他们的 uid。
+ * 「绑定」= 作者自己点过确认卡（`meta:modified_author` 里记了 uid → 槽位）。
+ * 绑了之后这个槽位就只认 id，不再按昵称认人 —— 以前只排除 dyn- 开头的动态槽位，
+ * 内置那几个（7obu / robinson…）名字写在 README 里，改个昵称就能蹭免检。
+ * 三级缓存和名单同款：内存 2 分钟 → 边缘缓存 → KV（每条群消息都读一次 KV 太贵）。
+ */
+const MODIFIED_AUTHOR_CACHE = 'modified-authors-idx';
+const MODIFIED_AUTHOR_MEMO_TTL = 120000;
+
+async function modifiedAuthorMeta(env) {
+  const memo = memoTake(MODIFIED_AUTHOR_CACHE, MODIFIED_AUTHOR_MEMO_TTL);
+  if (memo !== undefined) return memo;
+  const authors = await readModifiedAuthors(env);
+  const slots = new Set();
+  const uids = new Set();
+  for (const [uid, item] of Object.entries(authors || {})) {
+    if (!uid) continue;
+    uids.add(String(uid));
+    if (item && item.slot) slots.add(String(item.slot));
+  }
+  const meta = { slots, uids };
+  memoPut(MODIFIED_AUTHOR_CACHE, meta, MODIFIED_AUTHOR_MEMO_TTL);
+  return meta;
+}
+
+function spamExemptAuthorIds() {
+  return [...new Set(
+    [...MODIFIED_SLOTS.map((slot) => slot.key), ...Object.keys(MODIFIED_TAGS)]
+      .map((key) => /^dyn-(\d+)$/.exec(key || ''))
+      .filter(Boolean)
+      .map((hit) => hit[1]),
+  )].map((id) => String(id));
+}
+
+/**
+ * 昵称兜底只留给「还没绑 uid」的槽位。绑过的槽位走 id 名单（见 spamExemptIds），
+ * 这样改昵称一字不差也蹭不到豁免。
+ */
+async function spamExemptAuthor(env, message) {
   const from = message.from || {};
   if (!from.id || from.is_bot) return true;
   const name = [from.first_name, from.last_name, from.username].filter(Boolean).join(' ');
-  // 只在「这个槽位还没绑 uid」时按昵称认人。
-  // 绑了 uid 的槽位走 id 判定，改昵称蹭不到豁免（README 里那些作者名是公开的）。
-  return MODIFIED_SLOTS.some((slot) => slot.hint && !/^dyn-\d+$/.test(slot.key || '') && slot.hint.test(name));
+  const { slots } = await modifiedAuthorMeta(env);
+  return MODIFIED_SLOTS.some((slot) => slot.hint
+    && !/^dyn-\d+$/.test(slot.key || '')
+    && !slots.has(String(slot.key))
+    && slot.hint.test(name));
 }
 
 // 白名单：群主、管理员、二改作者、主人自己发的东西一律不判。
@@ -2860,15 +2911,13 @@ async function spamExemptManual(env) {
  * （API 一抖就漏），后者连昵称 hint 都没有，等于完全没有豁免路径。
  */
 async function spamExemptIds(env) {
-  const authorIds = [...new Set(
-    [...MODIFIED_SLOTS.map((slot) => slot.key), ...Object.keys(MODIFIED_TAGS)]
-      .map((key) => /^dyn-(\d+)$/.exec(key || ''))
-      .filter(Boolean)
-      .map((hit) => hit[1]),
-  )];
+  const authorIds = spamExemptAuthorIds();
+  // 点过确认卡的二改作者按 uid 免检：以前只算 dyn- 槽位与手写名单，
+  // 内置槽位的真作者反而只能靠昵称豁免，一条改名就失效。
+  const { uids } = await modifiedAuthorMeta(env);
   const raw = await spamExemptManual(env);
   const manual = raw ? String(raw).split(/[\s,，、]+/).filter(Boolean) : [];
-  return [...authorIds, ...manual];
+  return [...authorIds, ...uids, ...manual];
 }
 
 /**
@@ -3340,7 +3389,7 @@ async function spamActOnReply(env, chat, target) {
 
   const newbie = from.id ? await spamNewbie(from.id) : false;
   const blocked = from.id ? (await spamBlockList(env)).includes(String(from.id)) : false;
-  const exempt = spamExemptAuthor(target);
+  const exempt = await spamExemptAuthor(env, target);
   const nameHit = spamNameHit(from);
   const hit = spamRules(text, newbie, nameHit);
   let willDelete = false;
@@ -3646,6 +3695,8 @@ const CASE_TTL = 30 * 24 * 3600;      // 30 天内都答得出「当初为什么
 const APPEAL_COOL = 6 * 3600;         // 同一个人 6 小时只受理一次
 const APPEAL_MAX = 3;                 // 一个人最多申诉 3 次，别拿它当骚扰通道
 const APPEAL_TIMES_TTL = 30 * 24 * 3600;
+// 第 4 次起只升级一次：挂过群主之后再来只回一句，别让他反复刷、也别反复震你
+const APPEAL_ESCALATE_TTL = 30 * 24 * 3600;
 // 只记事实：什么时候、按什么判的、原文、第几次。不记猜测，也不记他申诉了几次以外的画像。
 async function spamCaseSave(env, chat, target, plan, quote = '') {
   if (!chat || !chat.id || !target || !target.id) return false;
@@ -3745,11 +3796,44 @@ async function handleAppeal(env, chatId, message) {
   let times = 0;
   try { times = Number(await env.STATS.get(timesKey)) || 0; } catch { times = 0; }
   if (times >= APPEAL_MAX) {
-    await sendMessage(env, chatId, [
-      `你已经申诉过 ${times} 次，前面几次群主都看过。`,
-      '',
-      '要是情况有变化（比如当时不是你在用这个号、或者有截图为证），让群主私聊你，或者他在群里发 /unban 加你的数字id。',
-    ].join('\n'));
+    // 以前这里直接把人堵回去：真被误封的人到第 4 次就彻底没路了（他手上只剩「找群主」这一句）。
+    // 现在改成升级一次：把他单独挂到群主那儿，但不重复刷屏——挂过之后再来只回一句。
+    const escKey = `appeal-escalated:${uid}`;
+    let escalated = false;
+    try { escalated = Boolean(await env.STATS.get(escKey)); } catch { escalated = false; }
+    if (!escalated) {
+      // 走 KV 而不是边缘缓存：caches.default 按机房各存一份，跨机房挡不住「换台机器又升一级」
+      try { await env.STATS.put(escKey, '1', { expirationTtl: APPEAL_ESCALATE_TTL }); } catch { /* 写不进去也不拦他这一句 */ }
+      await sendMessage(env, chatId, [
+        `你已经申诉过 ${times} 次，前面几次群主都看过了。`,
+        '',
+        '这次我单独挂到群主那儿，他会再看一遍。挂上之后不用再发第 5 次。',
+      ].join('\n'));
+      if (env.ADMIN_CHAT_ID) {
+        const escWho = from.username ? `@${from.username}` : (from.first_name || '某人');
+        await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+          `📮 同一个人第 ${times + 1} 次申诉，我单独挂过来了`,
+          '',
+          `谁：${escWho}（${uid}）`,
+          `他说的：${text.slice(0, 200)}`,
+          '',
+          rec
+            ? `当初判定：${rec.reason || '广告特征'}（${appealActionText(rec.action)}）`
+            : '档案已过期（超过 30 天），只能 /unban 手动解',
+          rec && rec.quote ? `原文：${rec.quote.slice(0, 200)}` : null,
+          '',
+          '（反复申诉不代表他就对，也可能只是不甘心；原文在上面，你一眼能看出来）',
+        ].filter((x) => x !== null && x !== undefined).join('\n'), false, null,
+        rec ? {
+          inline_keyboard: [[
+            { text: '↩️ 确认误封，放他回来', callback_data: `ap:ok:${uid}` },
+            { text: '✅ 维持处理', callback_data: `ap:no:${uid}` },
+          ]],
+        } : undefined);
+      }
+      return true;
+    }
+    await sendMessage(env, chatId, '这次申诉已经挂在群主那儿了，不用再发——他看完会私聊你。');
     return true;
   }
 
@@ -3862,6 +3946,9 @@ async function appealUnban(env, uid, rec = null) {
 async function guardGroupSpam(message, env) {
   const chat = message.chat || {};
   if (!chat.id || chat.type === 'private') return false;
+  // 频道帖（channel_post）一律不管：它没有 from，以前是「恰好被 !from.id 豁免」躲过去，
+  // 但每条都要先读一次黑名单 KV 才走到那一步。这里直接挡在门口。
+  if (chat.type === 'channel') return false;
   if (!env.TG_BOT_TOKEN) return false;
   // 带文件的走投稿收件，这里一个都不碰
   if (message.document || message.video || message.audio || message.voice || message.animation) return false;
@@ -3870,7 +3957,7 @@ async function guardGroupSpam(message, env) {
   const blocked = (await spamBlockList(env)).includes(String(from.id));
   if (!blocked) {
     // 白名单：二改作者（id 名单 + 昵称兜底）、群主与管理员、匿名管理员、主人自己
-    if (spamExemptAuthor(message)) return false;
+    if (await spamExemptAuthor(env, message)) return false;
     if (await spamExemptId(env, chat.id, from.id)) return false;
     if (await spamOff(env)) return false;
   }
@@ -4575,8 +4662,17 @@ const PRIVATE_HELLO = `👋 欢迎使用 Coda 小助理
 本机器人由（锅小洋）提供相关支持
 使用中有bug或者有更好的优化建议请联系反馈`;
 
+/** 试判只给群主：别人私聊发 /测 以前能拿到真实判定，等于把拦截规则摊开给人研究 */
+const PROBE_PRIVATE_HINT = `🧪 试判是群主自测用的
+
+这条命令只在群主私聊里生效，判定过程不对外给。
+你要是想知道自己那条会不会被拦：正常发就行，真拦了我会单独告诉你原因。
+觉得判错了，私聊发「申诉」两个字给我。`;
+
 /** 卡片统一出口：字符串就是正文（配面板键盘）；对象 { text, kb } 可以自带按钮 */
 async function cardPayload(kind, env) {
+  // 试判没有「卡」：只有群主在私聊里看，别人问到就回一句为什么
+  if (kind === 'probe') return { text: PROBE_PRIVATE_HINT, kb: PANEL_KEYBOARD };
   const card = GROUP_CARDS.find((c) => c.kind === kind);
   const built = card ? await card.build(env) : HELP_GROUP;
   if (typeof built === 'string') return { text: built, kb: PANEL_KEYBOARD };
@@ -6110,14 +6206,24 @@ async function banFloodBatch(env, chat, ids) {
   let tellBudget = 3; // 一批可能十几个号：说明最多试 3 次，够让人知道，也不至于把 API 打满
   let tellReachable = true;
   for (const id of ids) {
+    const one = { id: Number(id) };
+    let toldThis = false;
     if (tellReachable && tellBudget > 0) {
       tellBudget -= 1;
       // 先说明再封：封完他就收不到群内消息了
-      const one = await spamTellTarget(env, chat, { id: Number(id) }, {
-        kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban',
+      toldThis = await spamTellTarget(env, chat, one, {
+        kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban', appealable: true,
       });
-      if (one) told += 1;
+      if (toldThis) told += 1;
       else tellReachable = false;
+    }
+    // 说明只发前 3 个（省 API），但档案要全员留：以前第 4 个人起来申诉，我只会回
+    // 「我这边没有你的处置记录」——真被朋友拉进那一波的人就彻底没路了。
+    // 洪水不算「百分百确定」，所以这一档也给申诉口子（判死的那几档仍然是 false）。
+    if (!toldThis) {
+      await spamCaseSave(env, chat, one, {
+        kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban', appealable: true,
+      });
     }
     const ok = await tgCall(env, 'banChatMember', { chat_id: (chat || {}).id, user_id: Number(id), revoke_messages: true });
     if (ok) banned.push(String(id));

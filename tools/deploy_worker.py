@@ -230,7 +230,7 @@ def main():
     # 现在只写「确实有值」的项，其余保持线上原值。
     print("[3/5] 写 secrets（只写有值的，空值跳过、不覆盖线上）")
     writes = {"REPO": os.environ.get("REPO", "").strip() or "GJY1026/coda-plugins"}
-    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "WEBHOOK_SECRET"):
+    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "WEBHOOK_SECRET", "MAIL_KEY"):
         value = os.environ.get(name, "").strip()
         if value:
             writes[name] = value
@@ -243,7 +243,7 @@ def main():
     for name, value in writes.items():
         put_secret(name, value)
         print("   -", name, "已写入")
-    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "ADMIN_CHAT_ID", "WEBHOOK_SECRET"):
+    for name in ("TG_BOT_TOKEN", "GITHUB_TOKEN", "ADMIN_CHAT_ID", "WEBHOOK_SECRET", "MAIL_KEY"):
         if name not in writes:
             print("   -", name, "跳过（没提供值，保留线上）")
 

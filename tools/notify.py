@@ -48,7 +48,7 @@ ICON = {"更新": "✅", "新增": "🆕", "跳过": "⏭", "失败": "❌", "�
 # ---------------- Telegram ----------------
 
 def api(method, **params):
-    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    token = (os.environ.get("MAIL_KEY") or os.environ.get("TG_BOT_TOKEN") or "").strip()
     if not token:
         raise RuntimeError("缺少 TG_BOT_TOKEN")
     url = f"https://api.telegram.org/bot{token}/{method}"
@@ -396,13 +396,15 @@ PUB_KEY = "pub:outbox"     # 还没发出去的公告都躺在 KV 里，多跑�
 PUB_WINDOW = 60            # 攒 60 秒再发：相册里连发三个包，只出一条公告
 PUB_MAX_GROUPS = 3         # 一轮最多处理几组，剩下的下一轮接着发
 
-# 收录回执邮件：Worker 那边存着 Resend 密钥，这里只把文案 POST 过去，口令用机器人 token
+# 收录回执邮件：Worker 那边存着 Resend 密钥，这里只把文案 POST 过去。
+# 口令优先用独立的 MAIL_KEY（配了就用它），没配才回退机器人 token——
+# 以前只有 token 当口令，换 token 邮件口就悄悄失效，token 泄漏也等于邮件口开了。
 MAIL_URL = "https://coda-plugins-bot.2849846457.workers.dev/__mail_9c4f2b7e"
 
 
 def send_mail(subject, text):
     """收录成功给维护者邮箱发一份；失败只打日志，绝不影响群里那条公告。"""
-    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    token = (os.environ.get("MAIL_KEY") or os.environ.get("TG_BOT_TOKEN") or "").strip()
     if not token or not text:
         return False
     body = json.dumps({"subject": subject, "text": text}, ensure_ascii=False).encode()
