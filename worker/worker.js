@@ -140,21 +140,95 @@ const AUDIO_AUTO_KEY = 'meta:audio_auto';
 // 卡面最多 8 个按钮（一行两个）：再往上加就翻不动了，新的进来把最老的顶掉
 const AUDIO_AUTO_MAX = 8;
 
+/**
+ * 音源卡：一条音源一个 key（`audio-auto:<msgId>`，metadata 里带 {name, kind, at, url, fromId, fromName}）。
+ *
+ * 原来整张卡是一个 JSON 数组，读出来 unshift 再写回。两个人同时发 .js 的时候，
+ * 后写的会把先写的那张整卡盖掉 —— 先发的那个人明明收到了「已接在卡最后」，
+ * 卡上却没有他的按钮。一条一条写之后，各写各的。
+ *
+ * 旧数组（`meta:audio_auto`）不删，读到空卡时迁一遍。
+ */
+const AUDIO_AUTO_PREFIX = 'audio-auto:';
+
 async function audioAutoList(env) {
   if (!env || !env.STATS) return [];
   try {
-    const raw = await env.STATS.get(AUDIO_AUTO_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    return Array.isArray(list) ? list.filter((x) => x && x.msgId && x.url) : [];
+    let list = [];
+    const res = await env.STATS.list({ prefix: AUDIO_AUTO_PREFIX, limit: AUDIO_AUTO_MAX + 20 });
+    for (const k of ((res && res.keys) || [])) {
+      const msgId = Number(String((k && k.name) || '').slice(AUDIO_AUTO_PREFIX.length)) || 0;
+      if (!msgId) continue;
+      const md = (k && k.metadata) || {};
+      if (!md.url) continue;
+      list.push({
+        msgId,
+        url: String(md.url),
+        kind: String(md.kind || 'js'),
+        name: String(md.name || '音源'),
+        at: Number(md.at) || 0,
+        fromId: Number(md.fromId) || 0,
+        fromName: String(md.fromName || ''),
+      });
+    }
+    list.sort((a, b) => b.at - a.at);   // 新的在前
+    if (!list.length) {
+      const raw = await env.STATS.get(AUDIO_AUTO_KEY);
+      const legacy = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(legacy) || !legacy.length) return [];
+      for (const item of legacy) {
+        if (!item || !item.msgId || !item.url) continue;
+        const rec = { ...item, msgId: Number(item.msgId), at: Number(item.at) || Date.now() };
+        list.push(rec);
+        try {
+          await env.STATS.put(AUDIO_AUTO_PREFIX + rec.msgId, '1', { metadata: audioMeta(rec) });
+        } catch { /* 迁不动下次再来 */ }
+      }
+      list.sort((a, b) => b.at - a.at);
+    }
+    return list.slice(0, AUDIO_AUTO_MAX);
   } catch { return []; }
 }
 
+function audioMeta(rec) {
+  return {
+    url: String(rec.url || '').slice(0, 200),
+    kind: String(rec.kind || 'js').slice(0, 8),
+    name: String(rec.name || '音源').slice(0, 40),
+    at: Number(rec.at) || Date.now(),
+    fromId: Number(rec.fromId) || 0,
+    fromName: String(rec.fromName || '').slice(0, 32),
+  };
+}
+
+/** 用 list 覆盖卡面：写进来的都写，不在里面的删掉（`ao:del` 移除也走这里） */
 async function audioAutoSave(env, list) {
   if (!env || !env.STATS) return false;
+  const keep = (list || []).slice(0, AUDIO_AUTO_MAX);
+  const keepIds = new Set(keep.map((x) => String(x.msgId)));
   try {
-    await env.STATS.put(AUDIO_AUTO_KEY, JSON.stringify((list || []).slice(0, AUDIO_AUTO_MAX)));
+    for (const rec of keep) {
+      await env.STATS.put(AUDIO_AUTO_PREFIX + String(rec.msgId), '1', { metadata: audioMeta(rec) });
+    }
+    const res = await env.STATS.list({ prefix: AUDIO_AUTO_PREFIX, limit: AUDIO_AUTO_MAX + 20 });
+    for (const k of ((res && res.keys) || [])) {
+      const name = String((k && k.name) || '');
+      const id = name.slice(AUDIO_AUTO_PREFIX.length);
+      if (id && !keepIds.has(id)) {
+        try { await env.STATS.delete(name); } catch { /* 下次再删 */ }
+      }
+    }
     return true;
   } catch { return false; }
+}
+
+/** 卡面只有 8 格：多人同时加的时候，把最旧的顶掉（每个人只删自己认为最旧的那条，删不干净也不会丢新的） */
+async function audioTrim(env) {
+  const list = await audioAutoList(env);
+  if (list.length <= AUDIO_AUTO_MAX) return;
+  for (const rec of list.slice(AUDIO_AUTO_MAX)) {
+    try { await env.STATS.delete(AUDIO_AUTO_PREFIX + String(rec.msgId)); } catch { /* 下次再删 */ }
+  }
 }
 
 /** 像不像音源：.js 一律算；zip 得文件名带「源」或者他配了说明，免得把插件包也收进来 */
@@ -175,8 +249,6 @@ function audioSourceCandidate(message) {
 async function audioAutoAdd(env, message, item) {
   const msgId = Number(message.message_id) || 0;
   if (!msgId) return null;
-  const list = await audioAutoList(env);
-  if (list.some((x) => Number(x.msgId) === msgId)) return null;
   const from = message.from || {};
   const rec = {
     msgId,
@@ -187,8 +259,13 @@ async function audioAutoAdd(env, message, item) {
     fromId: from.id || 0,
     fromName: from.username ? `@${from.username}` : (from.first_name || ''),
   };
-  list.unshift(rec);
-  return (await audioAutoSave(env, list)) ? rec : null;
+  try {
+    // 同一条消息（webhook 重投）写的是同一个 key，天然只算一次
+    if (await env.STATS.get(AUDIO_AUTO_PREFIX + msgId)) return null;
+    await env.STATS.put(AUDIO_AUTO_PREFIX + msgId, '1', { metadata: audioMeta(rec) });
+  } catch { return null; }
+  await audioTrim(env);
+  return rec;
 }
 
 const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
@@ -218,8 +295,19 @@ async function maybeTrackAudioSource(message, env) {
   const item = audioSourceCandidate(message);
   if (!item) return false;
   const from = message.from || {};
+  // 一个人一天最多往音源卡上加一条：卡面只有 8 格，
+  // 谁都能连发 .js 的话，一排按钮会被一个人的文件整排顶掉，主人的私聊还会被连着刷。
+  // 主人自己不受限（他要换音源是正事）。
+  const who = String(from.id || '');
+  const quotaKey = who && who !== String(env.ADMIN_CHAT_ID || '') ? `audio-add:${who}` : '';
+  if (quotaKey && await cached(quotaKey)) {
+    await sendEphemeral(env, chat.id, from.id,
+      '🎵 这个号今天已经加过一条音源了。\n卡面就 8 格，明天再来；急用的话直接把文件私聊发给主人。');
+    return true;
+  }
   const rec = await audioAutoAdd(env, message, item);
   if (!rec) return false;
+  if (quotaKey) await remember(quotaKey, 86400);
 
   await sendEphemeral(
     env, chat.id, from.id,
@@ -531,19 +619,47 @@ async function groupChatId(env) {
 }
 
 /**
- * 后台键盘：一行一件事。
+ * 后台键盘：只放每天真要点的六件 + 一个「更多」。
+ * 低频的（插件清单、状态、预览消息、二改版指向）收进二级，首屏不再一屏铺九行。
  * 「暂停收件」两个方向共用一个位置，状态直接写在按钮上，不会点错。
  */
 function adminKeyboard(paused = false) {
   return {
     inline_keyboard: [
-      [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }, { text: '🎵 插件清单', callback_data: 'a:plugins' }],
-      [{ text: '📜 运行记录', callback_data: 'a:run' }, { text: '👀 预览消息', callback_data: 'a:preview' }],
-      [{ text: '🩺 自检', callback_data: 'a:diag' }, { text: '📌 重发群入口', callback_data: 'a:pin' }],
-      [{ text: '🧩 二改版指向', callback_data: 'a:mod' }],
-      [{ text: paused ? '▶️ 恢复收件（现在暂停中）' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
+      [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }, { text: '🛡 广告拦截', callback_data: 'a:spam' }],
+      [{ text: '📜 运行记录', callback_data: 'a:run' }, { text: '🩺 自检', callback_data: 'a:diag' }],
+      [{ text: '📌 重发群入口', callback_data: 'a:pin' }, { text: '🧰 更多', callback_data: 'a:more' }],
+      [{ text: paused ? '▶️ 恢复收件' : '⏸ 暂停收件', callback_data: paused ? 'a:resume' : 'a:pause' }],
     ],
   };
+}
+
+/** 低频的那几个不占首屏，点「更多」才展开 */
+const ADMIN_MORE_KEYBOARD = {
+  inline_keyboard: [
+    [{ text: '🎵 插件清单', callback_data: 'a:plugins' }, { text: '📊 状态', callback_data: 'a:status' }],
+    [{ text: '🗂 待审投稿', callback_data: 'a:inbox' }, { text: '👀 预览消息', callback_data: 'a:preview' }],
+    [{ text: '🧩 二改版指向', callback_data: 'a:mod' }, { text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
+  ],
+};
+
+/**
+ * 回执该带的键盘：永远按当前收件状态现算。
+ * 以前几十处直接发 ADMIN_KEYBOARD（写死的「未暂停」），收件真暂停时会显示成
+ * 「⏸ 暂停收件」——点下去等于又暂停一次，而真正该点的「恢复」不在屏上。
+ */
+async function backKb(env) {
+  return adminKeyboard(await intakePaused(env));
+}
+
+/** 面板之间切换优先就地改这条消息，改不动（消息被删、太老）才新发一条，屏幕上不留一摞旧面板 */
+async function swapPanel(env, cq, chatId, text, keyboard) {
+  const msgId = Number(cq && cq.message && cq.message.message_id) || 0;
+  if (msgId && chatId) {
+    const edited = await editCard(env, chatId, msgId, text, keyboard);
+    if (edited) return true;
+  }
+  return await sendMessage(env, chatId, text, false, null, keyboard);
 }
 
 const ADMIN_KEYBOARD = adminKeyboard(false);
@@ -566,32 +682,59 @@ async function intakePaused(env) {
   try { return (await env.STATS.get('meta:intake')) === 'paused'; } catch { return false; }
 }
 
-/** 面板首屏就把该知道的说完：源多大、收件开没开、上轮干了什么 */
+/** 面板首屏就把该知道的说完：源多大、收件开没开、拦截开没开、上轮干了什么、有没有积压 */
 async function adminPanelText(env) {
-  const [index, state] = await Promise.all([fetchJson(INDEX_URL), stateJson(env, 'telegram')]);
+  // 八件事互不依赖，一次并发问完。以前是「两个并发 → 暂停一路 → 待补交一路」串四趟，
+  // 每趟都得等一个网络往返，首屏要慢一秒多。
+  // 待审只做一次轻量 list（不逐条 get）：够判断「有没有积压」，不把首屏拖重。
+  const reviewProbe = (async () => {
+    if (!env.STATS) return '';
+    try {
+      const res = await env.STATS.list({ prefix: 'review:', limit: 50 });
+      const n = (res.keys || []).length;
+      if (!n) return '';
+      return res.list_complete ? `${n} 个` : `${n}+ 个`;
+    } catch { return ''; }
+  })();
+  const [index, state, paused, pending, blocked, queue, off, reviewCount] = await Promise.all([
+    fetchJson(INDEX_URL),
+    stateJson(env, 'telegram'),
+    intakePaused(env),
+    readPendingDispatch(env),
+    spamBlockList(env),
+    sweepRead(env),
+    spamOff(env),
+    reviewProbe,
+  ]);
   const plugins = (index && index.plugins) || [];
-  const paused = await intakePaused(env);
   const last = (state && state.last_run) || null;
   const results = last && Array.isArray(last.results) ? last.results : [];
   const moved = results.filter(([a]) => a === '更新' || a === '新增').length;
   const lines = [
     PANEL_ADMIN,
     '',
-    plugins.length ? `源：${plugins.length} 个插件` : '源：清单没读到，点「🎵 插件清单」重试',
+    plugins.length ? `源：${plugins.length} 个插件` : '源：清单没读到（进「🧰 更多」→「🎵 插件清单」重试）',
     paused ? '收件：⏸ 已暂停，群里投稿不会转发（源不会变）' : '收件：正常，群里投稿会自动转发核对',
   ];
+  // 拦截开关是后台最该一眼看到的东西。以前只有 /广告 一条命令能看，
+  // 面板上不写就等于「后台看不见今天有没有在拦人」。
+  lines.push(off
+    ? '拦截：⏸ 已关，群里发广告不删也不问你'
+    : `拦截：✅ 开着 · 黑名单 ${blocked.length} 人 · 待封 ${queue.length} 人`);
   if (last && last.at) {
     const what = last.kind === 'sync' ? '巡检' : '收件';
     lines.push(`上轮：${what} · ${jst(last.at)}（${agoText(last.at)}）· ${results.length} 条${moved ? `，更新 ${moved} 个` : '，没动文件'}`);
   } else {
     lines.push('上轮：还没跑过，等第一条投稿');
   }
+  // 待审投稿比「待补交」更该先看到：压着不处理，群友就一直装不到
+  if (reviewCount) lines.push(`🗂 待审：${reviewCount}投稿等你确认（「🧰 更多」里处理）`);
   // 只有真的积压时才多这一行，平时不占地方
-  const pending = await readPendingDispatch(env);
-  if (pending.length) {
-    const oldest = Math.min(...pending.map((item) => Number(item.at || 0)).filter(Boolean));
+  const pendingQ = pending;
+  if (pendingQ.length) {
+    const oldest = Math.min(...pendingQ.map((item) => Number(item.at || 0)).filter(Boolean));
     lines.push(
-      `⚠️ 待补交：${pending.length} 条（转发 GitHub 失败过的投稿，${oldest ? agoText(oldest) : '刚刚'}开始排队，每 5 分钟自动再试）`,
+      `⚠️ 待补交：${pendingQ.length} 条（转发 GitHub 失败过的投稿，最早 ${oldest ? agoText(oldest) : '刚刚'}开始排队，每 5 分钟自动再试）`,
     );
   }
   lines.push('', '点按钮就行，不用记指令。');
@@ -771,9 +914,25 @@ async function amAudioResponse(request, url) {
 
   let upstream;
   try {
+    // 不能交给 fetch 自己 follow：那样 3xx 一跳就绕过了上面的域名白名单，
+    // 拿到签名的人可以把这一跳指到任意外站，这里就成了带 Referer 的通用代理。
+    // 自己跟，每一跳都重新过一遍 host 白名单。
     upstream = await fetch(target.toString(), {
-      method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'follow',
+      method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'manual',
     });
+    for (let hop = 0; hop < 3; hop += 1) {
+      if (!(upstream.status >= 300 && upstream.status < 400)) break;
+      const location = upstream.headers.get('location');
+      if (!location) break;
+      let next = null;
+      try { next = new URL(location, target); } catch { break; }
+      if (next.protocol !== 'https:' || !AM_AUDIO_HOSTS.test(next.hostname)) {
+        return deny(403, 'redirect host not allowed');
+      }
+      upstream = await fetch(next.toString(), {
+        method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers, redirect: 'manual',
+      });
+    }
   } catch (error) {
     return deny(502, 'upstream failed');
   }
@@ -1339,6 +1498,10 @@ async function route(update, env, ctx) {
 
   const message = update.message || update.channel_post || update.edited_message;
   if (!message) return;
+  // 编辑过的消息只借它的正文跑「拦截 / 命令 / 问答」，不重走收件：
+  // 收件口下游只认 update.message，拿一条只有 edited_message 的 update 去发 dispatch，
+  // Actions 那边解析不出来（白烧一次 run），日报里还会多一条「匿名、没文件」的空投稿。
+  const editedOnly = !update.message && !update.channel_post && Boolean(update.edited_message);
 
   try {
     // 管理员清扫命令（/ban、转发收集、/banall…）先过一遍：不是管理员直接放行，不影响任何人
@@ -1364,7 +1527,7 @@ async function route(update, env, ctx) {
       // 必须排在收件前面——他自己仓库的 release 链接不是插件投稿，别拿去问管理员
     } else if (await maybeTrackAudioSource(message, env)) {
       // 群里发了音源文件：已经记进音源卡，剩下的都不用管
-    } else if (looksLikeSubmission(message)) {
+    } else if (!editedOnly && looksLikeSubmission(message)) {
       // 源里没有的插件先拦下来私聊问管理员，别默默丢掉（见 holdUnknownPlugin）
       const held = await holdUnknownPlugin(update, env);
       if (!held) await forwardToGitHub(update, env);
@@ -1431,38 +1594,38 @@ async function handlePrivate(message, env) {
 
   // 私聊也认「广告 原文」这个前缀，跟群里 @我 广告 一致，省得两处记两套说法
   if (/^广告[\s,，:：]/.test(text)) {
-    await sendMessage(env, chatId, await spamTestText(env, text.replace(/^广告[\s,，:：]+/, '').trim()), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await spamTestText(env, text.replace(/^广告[\s,，:：]+/, '').trim()), false, null, await backKb(env));
   } else if (command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
     const arg = text.replace(/^\/(?:测|测广告|spamtest|test)(?:@\w+)?\s*/i, '').trim();
-    await sendMessage(env, chatId, await spamTestText(env, arg), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await spamTestText(env, arg), false, null, await backKb(env));
   } else if (command === '/广告关' || command === '/关广告' || command === '/spamoff') {
     const ok = await spamSwitch(env, true);
-    await sendMessage(env, chatId, ok
-      ? '⏸ 广告拦截已关。\n群里不会再删任何消息，也不会再拿可疑的来问你。\n要开回来发「/广告开」。'
-      : '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+    // 关掉之后把「现在确实是关着的」连同开回来的按钮一起摆在屏上：
+    // 以前只回一句文字、没有键盘，想开回去还得自己再记一条命令
+    if (!ok) await sendMessage(env, chatId, '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+    else await sendMessage(env, chatId, await spamStatusText(env), false, null, spamKb(true));
   } else if (command === '/广告开' || command === '/开广告' || command === '/spamon') {
     const ok = await spamSwitch(env, false);
-    await sendMessage(env, chatId, ok
-      ? '✅ 广告拦截已开。\n照旧：硬特征直接删，可疑的先问模型，拿不准的才发卡给你。'
-      : '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+    if (!ok) await sendMessage(env, chatId, '⚠️ 没写进 KV，开关没变。点「🩺 自检」看一眼 KV 绑定。');
+    else await sendMessage(env, chatId, await spamStatusText(env), false, null, spamKb(false));
   } else if (command === '/广告' || command === '/广告状态' || command === '/spam') {
-    await sendMessage(env, chatId, await spamStatusText(env), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await spamStatusText(env), false, null, spamKb(await spamOff(env)));
   } else if (['/start', '/help', '/menu', '/命令', '菜单', 'menu', '帮助', '面板', '小助手'].includes(command)) {
     // 面板 + 按钮一起发；万一按钮被 Telegram 拒了，退回纯文字也得让他看见东西
     const panel = await adminPanelText(env);
-    const sentOk = await sendMessage(env, chatId, panel, false, null, adminKeyboard(await intakePaused(env)));
+    const sentOk = await sendMessage(env, chatId, panel, false, null, await backKb(env));
     if (!sentOk) await sendMessage(env, chatId, `${panel}\n\n（按钮没发出去，先给你文字版：/status 看状态、/log 看记录）`);
   } else if (command === '/diag' || command === '/自检' || command === '自检') {
     await sendMessage(env, chatId, await diagText(env), false, null, DIAG_KEYBOARD);
   } else if (command === '/status') {
-    await sendMessage(env, chatId, await statusText(env), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await statusText(env), false, null, await backKb(env));
   } else if (command === '/plugins' || command === '/list' || command === '清单') {
-    await sendMessage(env, chatId, await pluginsText(), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await pluginsText(), false, null, await backKb(env));
   } else if (command === '/source' || command === '插件源' || command === '插件源链接'
              || (message.text || '').trim() === '插件源') {
-    await sendMessage(env, chatId, await sourceText(), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, await sourceText(), false, null, await backKb(env));
   } else if (command === '/install' || command === '装法' || command === '安装') {
-    await sendMessage(env, chatId, installText(), false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, chatId, installText(), false, null, await backKb(env));
   } else if (command === '/log' || command.startsWith('/log@') || command === '日志') {
     const arg = text.replace(/^\/?log(@\w+)?/i, '').replace(/^日志/, '').trim();
     const parts = await logText(env, arg);
@@ -1491,10 +1654,10 @@ async function handlePrivate(message, env) {
     // 直接把广告原文粘过来，就当他想让我试判——不用记命令。
     // 不是广告才走开场白，免得「发什么都是欢迎语」让人以为机器人没听
     if (spamRules(text, false)) {
-      await sendMessage(env, chatId, await spamTestText(env, text), false, null, ADMIN_KEYBOARD);
+      await sendMessage(env, chatId, await spamTestText(env, text), false, null, await backKb(env));
     } else {
       // 不认识的私聊内容 → 就是开场白（关于/简介用的是同一份，别让人三处看到三种话）
-      await sendMessage(env, chatId, PRIVATE_HELLO, false, null, ADMIN_KEYBOARD);
+      await sendMessage(env, chatId, PRIVATE_HELLO, false, null, await backKb(env));
     }
   }
 }
@@ -1605,22 +1768,8 @@ async function diagText(env) {
   if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 · ${mirror.ms}ms`);
   else lines.push(`⚠️ 清单镜像：读不到 · ${mirror.error} · 群友先用 GitHub 主地址也能装`);
 
-  // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
-  const kv = await timed(async () => {
-    if (!env.STATS) throw new Error('没绑 KV');
-    const key = `diag:${Date.now()}`;
-    await env.STATS.put(key, 'ok', { expirationTtl: 60 });
-    const back = await env.STATS.get(key);
-    await env.STATS.delete(key);
-    return back;
-  });
-  if (kv.value === 'ok') lines.push(`✅ KV 读写：正常 · ${kv.ms}ms`);
-  else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
-    lines.push('⚠️ KV 读写：写额度今天用完了 · 免费版每天 1000 次写 · UTC 0 点重置');
-    lines.push('ℹ️ KV 读写：读不受影响 · 少量记账写不进 · 机器人照常回消息');
-  } else lines.push(`❌ KV 读写：不可用 · ${kv.error || '读回来是空的'}`);
-
-  // KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读
+  // KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读。
+  // 先读它：下面的写探测本身要花掉一次写额度，余额快见底时不该让「自检」替谁烧掉最后一次。
   const usage = await timed(async () => {
     const raw = await env.STATS.get('meta:kv_usage');
     if (!raw) throw new Error('还没记账');
@@ -1628,6 +1777,28 @@ async function diagText(env) {
     if (!data || typeof data.writes !== 'number') throw new Error('记账格式不对');
     return data;
   });
+  const leftWrites = usage.value
+    ? Math.max((Number(usage.value.limit) || 1000) - (Number(usage.value.writes) || 0), 0)
+    : null;
+
+  // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
+  const skipKvWrite = leftWrites !== null && leftWrites <= 20;
+  const kv = skipKvWrite ? { value: null, ms: 0, skipped: true } : await timed(async () => {
+    if (!env.STATS) throw new Error('没绑 KV');
+    const key = `diag:${Date.now()}`;
+    await env.STATS.put(key, 'ok', { expirationTtl: 60 });
+    const back = await env.STATS.get(key);
+    await env.STATS.delete(key);
+    return back;
+  });
+  if (kv.skipped) {
+    lines.push(`⚠️ KV 读写：这次没探写 · 今天只剩 ${leftWrites} 次写，探一次就少一次 · 读不受影响`);
+  } else if (kv.value === 'ok') lines.push(`✅ KV 读写：正常 · ${kv.ms}ms`);
+  else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
+    lines.push('⚠️ KV 读写：写额度今天用完了 · 免费版每天 1000 次写 · UTC 0 点重置');
+    lines.push('ℹ️ KV 读写：读不受影响 · 少量记账写不进 · 机器人照常回消息');
+  } else lines.push(`❌ KV 读写：不可用 · ${kv.error || '读回来是空的'}`);
+
   if (usage.value) {
     const limit = Number(usage.value.limit) || 1000;
     const used = Math.max(0, Number(usage.value.writes) || 0);
@@ -1640,6 +1811,19 @@ async function diagText(env) {
 
   // 6) Workers AI（弱命中复核用）
   lines.push(`${env.AI ? '✅' : '⚠️'} Workers AI：${env.AI ? '已绑定' : '没绑，弱问句不会回'}`);
+
+  // 一屏十几个 ✅ 等于没结论：最后必须有一句「现在到底有没有事」
+  const labelOf = (line) => line.replace(/^(?:❌|⚠️|ℹ️|✅)\s*/, '').split('：')[0];
+  const badLines = lines.filter((line) => line.startsWith('❌'));
+  const warnLines = lines.filter((line) => line.startsWith('⚠️'));
+  lines.push('');
+  if (badLines.length) {
+    lines.push(`结论：有 ${badLines.length} 项不通（${badLines.map(labelOf).join('、')}），先修这一项，其余多半是连带`);
+  } else if (warnLines.length) {
+    lines.push(`结论：核心都通，${warnLines.length} 项提醒（${warnLines.map(labelOf).join('、')}），不影响群友用`);
+  } else {
+    lines.push('结论：全部正常，不用管');
+  }
 
   lines.push('', `⏱ 总耗时：${Date.now() - t0}ms`);
   return lines.join('\n');
@@ -1824,14 +2008,16 @@ const LOG_ALIASES = (() => {
   return map;
 })();
 
-/** 一条汇总 + 两个按钮：想自己催一次就点「现在核对」，要翻细节点「逐条明细」 */
+/** 一条汇总 + 三个按钮：想自己催一次就点「现在核对」，要翻细节点「逐条明细」，看完能回面板 */
 const LOG_KEYBOARD = { inline_keyboard: [
   [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }],
   [{ text: '📄 逐条明细', callback_data: 'l:all' }],
+  [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
 ] };
 const LOG_BACK_KEYBOARD = { inline_keyboard: [
   [{ text: '🔄 现在核对上游', callback_data: 'a:sync' }],
   [{ text: '↩️ 只看汇总', callback_data: 'l:refresh' }],
+  [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
 ] };
 
 /** 定时巡检每 6 小时整点（北京 2/8/14/20 点），算出下一次是几点 */
@@ -1962,7 +2148,9 @@ async function recordFeedRun(env) {
   if (runs.some((run) => Number(run.at) === Number(last.at))) return;
   runs.unshift({ at: Number(last.at), kind: last.kind || 'ingest', results: (last.results || []).slice(0, 40) });
   try {
-    await env.STATS.put(key, JSON.stringify({ runs: runs.slice(0, 60) }), { expirationTtl: 60 * 60 * 24 * 35 });
+    // 必须把 subs 一起带上：同一天里「投稿事件」和「处理结果」都在这一个 key 上，
+    // 这里只写 runs 会把当天已经记下的投稿整段抹掉，日报里就只剩处理结果、没有人。
+    await env.STATS.put(key, JSON.stringify({ ...feed, runs: runs.slice(0, 60) }), { expirationTtl: 60 * 60 * 24 * 35 });
   } catch (error) {
     console.error('写投稿记录失败', error && error.message);
   }
@@ -2064,7 +2252,10 @@ async function feedText(env, arg) {
       lines.push(items.length ? `  ⏭ ${items.length} 个全部同版本，没动` : '  （这一轮没有包）');
     }
   }
-  return [splitText(lines.join('\n')).join('\n')];
+  // 真的分开返回：以前这里 splitText(...) 之后又 join('\n')，等于没切，
+  // 一天几十轮处理 + 几十条投稿时整段会超过 Telegram 的 4096 字上限，一条都发不出去。
+  const pages = splitText(lines.join('\n'));
+  return pages.length > 1 ? pages.map((page, i) => `${page}\n（${i + 1}/${pages.length}）`) : pages;
 }
 
 async function logText(env, arg) {
@@ -2736,13 +2927,40 @@ async function spamOff(env) {
   }
 }
 
+/**
+ * 黑名单：一个号一条自己的 key（`spam-block:<uid>`），不再把所有人攒进一个 JSON 数组。
+ *
+ * 原来的写法是「读数组 → push → 写回」。KV 没有原子操作，两个管理员同时点「拉黑」、
+ * 或者拉黑和定时任务撞在一起时，后写的会把先写的那条盖掉——被拉黑的人凭空从名单里消失，
+ * 而他下一条广告照样发得出去。拆成一个号一条 key 之后，谁写谁的那条，永远不会互相覆盖。
+ *
+ * 旧数据（`meta:spam_block` 那个数组）保留原地不动，第一次读到空名单时顺手迁一遍。
+ */
+const SPAM_BLOCK_PREFIX = 'spam-block:';
+const SPAM_BLOCK_LEGACY_MAX = 200;
+
 async function spamBlockList(env) {
   const hit = await recall('spam-block-list');
   if (hit) return hit === '-' ? [] : hit.split(',');
   try {
-    const raw = await env.STATS.get(SPAM_BLOCK_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    const users = Array.isArray(list) ? list.map(String) : [];
+    let users = [];
+    try {
+      const out = await env.STATS.list({ prefix: SPAM_BLOCK_PREFIX, limit: SPAM_BLOCK_LEGACY_MAX });
+      users = ((out && Array.isArray(out.keys)) ? out.keys : [])
+        .map((k) => String((k && k.name) || '').slice(SPAM_BLOCK_PREFIX.length))
+        .filter(Boolean);
+    } catch {
+      users = [];
+    }
+    if (!users.length) {
+      // 一条 per-uid key 都没有：要么真没拉黑过人，要么是升级前的老名单——迁一遍
+      const raw = await env.STATS.get(SPAM_BLOCK_KEY);
+      const legacy = raw ? JSON.parse(raw) : [];
+      users = Array.isArray(legacy) ? legacy.map(String).filter(Boolean) : [];
+      for (const uid of users) {
+        try { await env.STATS.put(SPAM_BLOCK_PREFIX + uid, '1'); } catch { /* 迁不动下次再来 */ }
+      }
+    }
     await rememberValue('spam-block-list', users.length ? users.join(',') : '-', 300);
     return users;
   } catch {
@@ -2754,12 +2972,12 @@ async function spamAddBlock(env, uid) {
   const uidText = String(uid || '');
   if (!uidText) return false;
   try {
-    const list = await spamBlockList(env);
-    if (!list.includes(uidText)) list.push(uidText);
-    const next = list.slice(-200);
-    await env.STATS.put(SPAM_BLOCK_KEY, JSON.stringify(next));
+    // 只写这一个人的这一条，不碰别人的
+    await env.STATS.put(SPAM_BLOCK_PREFIX + uidText, '1');
     // 顺手把读缓存对齐，管理员点完「拉黑」下一次就生效，不用等 5 分钟
-    await rememberValue('spam-block-list', next.join(','), 300);
+    const list = await spamBlockList(env);
+    const next = list.includes(uidText) ? list : [...list, uidText].slice(-SPAM_BLOCK_LEGACY_MAX);
+    await rememberValue('spam-block-list', next.length ? next.join(',') : '-', 300);
     return true;
   } catch {
     return false;
@@ -2778,29 +2996,84 @@ function spamKickLimit(env) {
   return Math.floor(raw);
 }
 
+// 旧版本把次数攒成「一个数字」，留在原地当迁移源，不再写它
 function spamStrikeKey(chatId, uid) { return `adstrike:${chatId}:${uid}`; }
+// 新版本：一次违规一条 key，谁数谁的那条
+function spamStrikePrefix(chatId, uid) { return `adstrike2:${chatId}:${uid}:`; }
 
-async function spamStrikeCount(env, chatId, uid) {
-  try { return Number(await env.STATS.get(spamStrikeKey(chatId, uid))) || 0; } catch { return 0; }
+/**
+ * 违规次数：一次广告一条 key（`adstrike2:群:人:<id>`），数次数 = 数 key 条数。
+ *
+ * 原来是「get 数字 → +1 → put 回去」。同一个人连发两条广告（这恰恰是最常见的情形：
+ * 一条被删了不疼，接着再发），两条消息会并发读到同一个旧值，都写 N+1——次数少记一次，
+ * 于是该踢的没踢，他还留在群里。改成一次一条 key 后，两写互不覆盖，次数是真的。
+ *
+ * 旧的数字 key 在第一次读到空列表时迁过来（最多 9 次，够了，默认阈值才 3）。
+ */
+async function spamStrikeKeys(env, chatId, uid, limit = 24) {
+  try {
+    const out = await env.STATS.list({ prefix: spamStrikePrefix(chatId, uid), limit });
+    return ((out && Array.isArray(out.keys)) ? out.keys : []).map((k) => String((k && k.name) || '')).filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
-async function spamAddStrike(env, chatId, uid) {
-  const next = (await spamStrikeCount(env, chatId, uid)) + 1;
+async function spamStrikeCount(env, chatId, uid) {
+  let keys = await spamStrikeKeys(env, chatId, uid);
+  if (!keys.length) {
+    // 升级前的老数字：搬成一堆占位 key，之后统一按 key 数
+    try {
+      const legacy = Number(await env.STATS.get(spamStrikeKey(chatId, uid))) || 0;
+      if (legacy > 0) {
+        const n = Math.min(legacy, 9);
+        for (let i = 0; i < n; i += 1) {
+          await env.STATS.put(`${spamStrikePrefix(chatId, uid)}legacy${i}`, '1', { expirationTtl: SPAM_STRIKE_TTL });
+        }
+        await env.STATS.delete(spamStrikeKey(chatId, uid));
+        keys = await spamStrikeKeys(env, chatId, uid);
+      }
+    } catch { /* 迁不动就按 0 算，下一条广告重新开始数 */ }
+  }
+  return keys.length;
+}
+
+async function spamAddStrike(env, chatId, uid, eventId) {
+  const before = await spamStrikeCount(env, chatId, uid);
+  const stamp = `${eventId || 'e'}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   try {
-    await env.STATS.put(spamStrikeKey(chatId, uid), String(next), { expirationTtl: SPAM_STRIKE_TTL });
+    await env.STATS.put(`${spamStrikePrefix(chatId, uid)}${stamp}`, '1', { expirationTtl: SPAM_STRIKE_TTL });
   } catch (error) {
     console.error('记违规次数失败', error && error.message);
+    return before + 1;   // 写不进去也把这次算上，别让阈值当场失灵
   }
-  return next;
+  // 写后重数一次（同一机房立即可见）；看不见就退回「原来 + 1」
+  const after = await spamStrikeKeys(env, chatId, uid);
+  return Math.max(before + 1, after.length);
 }
 
 /** 管理员点「这条其实是误删」时把次数退回去，别让一次误判把人送上断头台 */
 async function spamReduceStrike(env, chatId, uid) {
-  const next = Math.max(0, (await spamStrikeCount(env, chatId, uid)) - 1);
-  try {
-    await env.STATS.put(spamStrikeKey(chatId, uid), String(next), { expirationTtl: SPAM_STRIKE_TTL });
-  } catch { /* 写不进去就算了，下次再点 */ }
-  return next;
+  let keys = await spamStrikeKeys(env, chatId, uid);
+  if (!keys.length) {
+    const left = await spamStrikeCount(env, chatId, uid);
+    keys = await spamStrikeKeys(env, chatId, uid);
+    if (!keys.length) return Math.max(0, left);
+  }
+  if (keys.length) {
+    // 退掉最早记的那一条（key 名里带时间，但顺序不重要，删一条就少一次）
+    try { await env.STATS.delete(keys[0]); } catch { /* 写不进去就算了，下次再点 */ }
+  }
+  return spamStrikeCount(env, chatId, uid);
+}
+
+/** 封号 / 自愈之后把一个人的违规记录整批清掉 */
+async function spamClearStrike(env, chatId, uid) {
+  try { await env.STATS.delete(spamStrikeKey(chatId, uid)); } catch { /* 旧的没有就算了 */ }
+  const keys = await spamStrikeKeys(env, chatId, uid, 40);
+  for (const key of keys) {
+    try { await env.STATS.delete(key); } catch { /* 单条删不掉不影响封号本身 */ }
+  }
 }
 
 /** 调一次 Bot API，只关心成不成；踢人这类操作用（删消息有专门的 deleteMessage） */
@@ -2836,7 +3109,7 @@ async function spamBanNow(env, chat, message) {
   const uid = Number((message.from || {}).id);
   if (!uid || !chat || !chat.id) return null;
   const banned = await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: uid, revoke_messages: true });
-  if (banned) await env.STATS.delete(spamStrikeKey(chat.id, uid)).catch(() => {});
+  if (banned) await spamClearStrike(env, chat.id, uid);
   return { count: 1, kicked: banned, limit: 1, banned: true };
 }
 
@@ -2847,7 +3120,7 @@ async function spamStrike(env, chat, message, escalate = false) {
   const base = spamKickLimit(env);
   // 新人发纯数字/随机串试水：第一次删、第二次直接踢，不陪着试到第 3 次
   const limit = escalate && base > 0 ? Math.min(base, 2) : base;
-  const count = await spamAddStrike(env, chat.id, uid);
+  const count = await spamAddStrike(env, chat.id, uid, (message || {}).message_id);
   if (!limit || count < limit) return { count, kicked: false, limit };
   const kicked = await spamKick(env, chat.id, uid);
   return { count, kicked, limit };
@@ -2865,30 +3138,60 @@ async function spamSwitch(env, off) {
   }
 }
 
+/**
+ * 拦截状态卡：只讲「现在是什么状态」。
+ * 原来十几行规则说明和状态挤在一张卡里，开关和黑名单反而被压到看不见。
+ */
 async function spamStatusText(env) {
-  const off = await spamOff(env);
-  const blocked = await spamBlockList(env);
+  const [off, blocked, queue] = await Promise.all([spamOff(env), spamBlockList(env), sweepRead(env)]);
+  const shown = blocked.slice(-6).reverse();
   return [
     '🛡 广告拦截',
     '',
     off ? '⏸ 已关——一条都不删，也不会来问你' : '✅ 开着',
-    `黑名单：${blocked.length ? blocked.join('、') : '空'}`,
+    blocked.length
+      ? `黑名单：${blocked.length} 人（${shown.join('、')}${blocked.length > shown.length ? ' …' : ''}）`
+      : '黑名单：空',
+    queue.length ? `待封：${queue.length} 人 · /banall 一次封完 · /banclear 清空` : '待封：空',
     spamKickLimit(env)
       ? `踢人：同一个号累计 ${spamKickLimit(env)} 条广告就踢出（30 天不犯自动清零，误删点卡片上的「误删」会退一次）`
       : '踢人：已关（AD_KICK_AFTER=0，只删不踢）',
     '',
-    '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
-    '名字可疑、正文正常的，发「/测 昵称：xxx 正文：yyy」，名字和正文一起判。',
-    '昵称是外语的号（截图里那批「❁ أمة الرحمن ❁」「৹ مزن ৸」一样）：进群直接封，不等他开口；发话也是秒删 + 封号。',
-    '昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
-    '新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
-    '正文是外语（阿语/俄语/泰语/印地/越南语等非中文语种）不管第几次、有没有联系方式词，都直接删消息 + 封号，不等累计。',
-    '纯拉丁字母的「拉私聊/要联系方式」（dm、whatsapp、telegram、mensaje…）同样一票封。',
-    '不含汉字才判：贴外语歌词来问「这是什么意思」不会被封；日文、韩文一律不动（群里天天贴歌名）。',
-    '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
-    '进群洪水：同一条邀请链接 10 分钟内进来 6 个、里面就有好几个名字是外语，按农场处理，这一波一起封（撤历史消息）。链接我不撤也不标，后面再涌进来照样一批一批按人封。',
-    '开关：「/广告关」「/广告开」。',
+    '外语昵称 / 外语正文 / 纯拉丁拉私聊：一票封，不等累计。',
+    '名字可疑但正文干净、纯数字试探号、进群洪水各有各的处理，细节点「📖 规则明细」。',
+    '',
+    '试判：把消息原文直接发我，先看拦不拦得住，再决定要不要加规则。',
   ].join('\n');
+}
+
+/** 规则明细：把原来压在状态卡里的那十来条搬出来，一条不少、也不加新说法 */
+function spamRuleText() {
+  return [
+    '📖 拦截规则明细',
+    '',
+    '· 外语昵称（阿语/俄语/泰语/印地/越南语等非中朝日韩语种）的号：进群直接封，不等他开口；发话也是秒删 + 封号。',
+    '· 正文是外语，不管第几次、有没有联系方式词，都直接删消息 + 封号。',
+    '· 纯拉丁字母的「拉私聊/要联系方式」（dm、whatsapp、telegram、mensaje…）同样一票封。',
+    '· 不含汉字才判：贴外语歌词来问「这是什么意思」不会被封；日文、韩文一律不动（群里天天贴歌名）。',
+    '· 昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不开口，也先让你知道。',
+    '· 新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
+    '· 黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
+    '· 进群洪水：同一条邀请链接 10 分钟内进来 6 个、里面好几个名字是外语，按农场处理，这一波一起封（撤历史消息）。链接我不撤也不标，后面再涌进来照样一批一批按人封。',
+    '',
+    '开关：「/广告关」「/广告开」，或点拦截卡上的按钮。',
+    '试判：群里 @我 发「/测 原文」，结论只有你看得见；名字也可疑就写「/测 昵称：xxx 正文：yyy」。',
+  ].join('\n');
+}
+
+/** 拦截卡键盘：开关按钮直接写「点了会变成什么」，不用先读文本再猜 */
+function spamKb(off) {
+  return {
+    inline_keyboard: [
+      [{ text: off ? '✅ 打开拦截' : '⏸ 关掉拦截', callback_data: off ? 'a:spamon' : 'a:spamoff' }],
+      [{ text: '📖 规则明细', callback_data: 'a:spamrule' }],
+      [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
+    ],
+  };
 }
 
 /**
@@ -3116,7 +3419,10 @@ function spamRules(text, newbie, nameHit = '', foreignText = false) {
 
 /** 只有「可疑但不确定」才请模型；结论缓存 6 小时，同一条文案不反复花钱 */
 async function spamJudge(env, text) {
-  if (!env.AI || !text) return { verdict: null };
+  if (!env.AI || !text) return { verdict: null, reason: 'no-ai' };
+  // 注意：没绑模型 / 调用失败都回 null，不许在这里静默放过 ——
+  // 静默放过等于「模型一挂，软广告就全放行」，比刷屏更危险。
+  // 上层已经做了去重（同一条文案 6 小时一次、每小时最多 5 张卡），不会刷屏。
   const key = `spam-ai:${spamHash(text)}`;
   const hit = await recall(key);
   if (hit === 'YES') return { verdict: true, cached: true };
@@ -3193,6 +3499,8 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
   }
   if (verdict.ai === true) lines.push('模型：也判成广告');
   if (verdict.ai === false) lines.push('模型：觉得是正常消息');
+  if (verdict.told === true) lines.push('告知：已单独告诉他一句（群里只有他能看到）');
+  else if (verdict.told === false) lines.push('告知：没递到他手里（多半已经不在群里了）');
   lines.push(`内容：${body}`);
   const rows = [];
   if (deleted && message.message_id) {
@@ -3201,7 +3509,7 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
       callback_data: `s:fail:${chat.id}:${message.message_id}:${from.id || 0}`,
     }]);
   } else if (message.message_id) {
-    rows.push([{ text: '🗑 删掉', callback_data: `s:del:${chat.id}:${message.message_id}` }]);
+    rows.push([{ text: '🗑 删掉', callback_data: `s:del:${chat.id}:${message.message_id}:${from.id || 0}` }]);
   }
   const tail = [];
   if (from.id) tail.push({ text: '🚫 以后自动删此人', callback_data: `s:ban:${from.id}` });
@@ -3210,39 +3518,75 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
   await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, { inline_keyboard: rows }, true);
 }
 
-// ---------------- 删完单独跟本人说一句 ----------------
+// ---------------- 动手之前先跟本人说清楚 ----------------
 // 删了不说话，被删的人只当消息「莫名其妙没了」，换个说法还会再来。
 // 只走群内 ephemeral：群里只有他一个人看得见，别人看不到，也不留痕。
 // 不碰私聊（陌生号一律 403，等于白写），也不开申诉入口。
-async function spamTellSender(env, chat, message, verdict, deleted) {
-  if (!deleted || !chat || !chat.id) return;
-  const from = message.from || {};
-  const uid = Number(from.id);
-  if (!uid || from.is_bot) return;
-  if (env.ADMIN_CHAT_ID && String(uid) === String(env.ADMIN_CHAT_ID)) return;
+//
+// 顺序是关键：必须排在「消息删掉之后、踢人封号之前」。
+// 人一旦被移出群，群内单人消息就递不到他手里（官方原文也只说不保证送达），
+// 这一句以前排在踢/封后面，所以被踢被封的人从来没收到过任何说明。
 
-  // 刷屏式发广告时别把提醒也发成刷屏：同一个人 5 分钟内只说一次，后面几条照样删
-  const tellKey = `spam-tell:${chat.id}:${uid}`;
-  if (await cached(tellKey)) return;
+/** 这一条会发生什么（只读，不改状态）：给他说明时得说准「第几次、会不会被移出」 */
+async function spamPlanStrike(env, chatId, uid, opts = {}) {
+  const base = spamKickLimit(env);
+  const limit = opts.escalate && base > 0 ? Math.min(base, 2) : base;
+  let count = 1;
+  try {
+    count = (await spamStrikeCount(env, chatId, uid)) + 1;
+  } catch { /* 读不到就按第 1 次说，别把次数编大 */ }
+  const action = opts.banNow && base > 0 ? 'ban' : (limit && count >= limit ? 'kick' : 'delete');
+  return { count, limit, action };
+}
+
+/**
+ * 群内单人说明。action = delete / kick / ban，kind = join（进群就被封，没有消息可删）。
+ * 返回 true 表示这句真递到本人手里了。
+ */
+async function spamTellTarget(env, chat, target, plan, quote = '') {
+  if (!chat || !chat.id || !target || !target.id) return false;
+  if (target.is_bot) return false;
+  if (env.ADMIN_CHAT_ID && String(target.id) === String(env.ADMIN_CHAT_ID)) return false;
+
+  const action = plan.action || 'delete';
+  // 刷屏时别把提醒发成刷屏；但「这次要踢/要封」一定要说 —— 那是他最后一次还在群里
+  const tellKey = `spam-tell:${chat.id}:${target.id}`;
+  if (action === 'delete' && plan.kind !== 'manual' && (await cached(tellKey))) return false;
   await remember(tellKey, 300);
 
-  const limit = spamKickLimit(env);
-  const strike = verdict.strike;
-  const lines = ['🔇 我是 Coda 小助理，刚把你那条当广告删了。', ''];
-  lines.push(`判定：${verdict.reason || '广告特征'}`);
-  const quote = spamText(message).slice(0, 120);
-  if (quote) lines.push(`原文：${quote}`);
+  const lines = [];
+  const isJoinish = plan.kind === 'join' || plan.kind === 'flood';
+  lines.push(plan.title || (plan.kind === 'join'
+    ? '🔇 我是 Coda 小助理，你的昵称看着像批量注册的推广号。'
+    : (plan.kind === 'flood'
+      ? '🔇 我是 Coda 小助理，你们这一批是拿着同一条邀请链接涌进来的。'
+      : '🔇 我是 Coda 小助理，你这条当广告处理了。')));
   lines.push('');
-  lines.push('这里只聊 Coda：招募、拉人、带单、导流到私聊，一律不留。');
-  if (strike) {
-    if (strike.banned) lines.push('这条按刷屏处理：消息已删，号也封了，不能再加回来。');
-    else if (strike.kicked) lines.push(`这已经是第 ${strike.count} 次，所以把你移出群了。`);
-    else if (limit) lines.push(`这是第 ${strike.count}/${limit} 次，满 ${limit} 次会自动移出。`);
-    else lines.push(`这是第 ${strike.count} 次。`);
+  if (plan.reason) lines.push(`判定：${plan.reason}`);
+  const shownQuote = String(quote || '').slice(0, 120);
+  if (shownQuote && !isJoinish) lines.push(`原文：${shownQuote}`);
+
+  if (action === 'ban') {
+    lines.push('', plan.kind === 'join' || plan.kind === 'flood'
+      ? '处理：已经把你封掉，不能再加进来。'
+      : '处理：按刷屏处理——这条删掉，号也一起封，之后不能再加回来。');
+  } else if (action === 'kick') {
+    lines.push('', `处理：累计第 ${plan.count} 次——这条删掉，人也移出群；想回来要让群主重新邀请。`);
+  } else if (plan.kind === 'manual') {
+    lines.push('', '处理：这条已经删掉了。');
+  } else if (plan.limit) {
+    lines.push('', `处理：这条删掉。这是第 ${plan.count}/${plan.limit} 次，满 ${plan.limit} 次会自动移出群。`);
+  } else {
+    lines.push('', '处理：这条删掉。');
   }
 
-  const shown = await sendEphemeral(env, chat.id, uid, lines.join('\n'));
-  if (!shown) console.log('广告删除提醒没递到本人', uid);
+  lines.push('', plan.tail || (isJoinish || action === 'ban'
+    ? `这个群只聊 Coda。真人被误封的话，让群主私聊发 /unban ${target.id} 放回来。`
+    : '这里只聊 Coda：招募、拉人、带单、导流到私聊一律不留。'));
+
+  const shown = await sendEphemeral(env, chat.id, target.id, lines.join('\n'));
+  if (!shown) console.log('处置说明没递到本人', target.id, action);
+  return shown;
 }
 
 /**
@@ -3269,12 +3613,16 @@ async function guardGroupSpam(message, env) {
   if (!text) return false;
 
   if (blocked) {
+    // 先算清这一条会怎么处理，删完立刻告诉他，再踢/封 —— 人还在群里才递得到
+    const plan = await spamPlanStrike(env, chat.id, from.id);
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
+    const told = ok
+      ? await spamTellTarget(env, chat, from, { ...plan, reason: '这个号之前被群主标记过' }, text)
+      : false;
     const strike = ok ? await spamStrike(env, chat, message) : null;
-    const verdict = { reason: '黑名单', strike };
+    const verdict = { reason: '黑名单', strike, told };
     await spamNotifyAdmin(env, chat, message, verdict, ok);
-    await spamTellSender(env, chat, message, verdict, ok);
     return true;
   }
 
@@ -3289,17 +3637,19 @@ async function guardGroupSpam(message, env) {
   if (!hitRule) return false;
 
   if (hitRule.level === 'hard') {
+    const banNow = Boolean(hitRule.banNow) && spamKickLimit(env) > 0;
+    const plan = await spamPlanStrike(env, chat.id, from.id, { banNow, escalate: Boolean(hitRule.escalate) });
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
+    const told = ok ? await spamTellTarget(env, chat, from, { ...plan, reason: hitRule.reason }, text) : false;
     const strike = ok
-      ? (hitRule.banNow && spamKickLimit(env) > 0
+      ? (banNow
         ? await spamBanNow(env, chat, message)
         : await spamStrike(env, chat, message, Boolean(hitRule.escalate)))
       : null;
-    const verdict = { reason: hitRule.reason, strike };
+    const verdict = { reason: hitRule.reason, strike, told };
     if (ok) await remember(seenKey, 604800); // 7 天内同文案再来直接删
     await spamNotifyAdmin(env, chat, message, verdict, ok);
-    await spamTellSender(env, chat, message, verdict, ok);
     return true;
   }
 
@@ -3307,15 +3657,25 @@ async function guardGroupSpam(message, env) {
   const verdict = await spamJudge(env, text);
   if (verdict.verdict === false) return false;
   if (verdict.verdict === true) {
+    const plan = await spamPlanStrike(env, chat.id, from.id);
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
+    const told = ok ? await spamTellTarget(env, chat, from, { ...plan, reason: hitRule.reason }, text) : false;
     const strike = ok ? await spamStrike(env, chat, message) : null;
-    const judged = { reason: hitRule.reason, ai: true, strike };
+    const judged = { reason: hitRule.reason, ai: true, strike, told };
     await spamNotifyAdmin(env, chat, message, judged, ok);
-    await spamTellSender(env, chat, message, judged, ok);
     return true;
   }
-  await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, false);
+  // 模型挂了、或者拿不准：还是要告诉主人一声，但同一条文案只打扰一次（6 小时），
+  // 而且一小时最多 5 张卡 —— 模型抖动的时候弱信号会把私聊刷成一堵墙。
+  const softKey = `spam-soft-notice:${spamHash(text)}`;
+  const hourKey = `spam-soft-hour:${Math.floor(Date.now() / 3600000)}`;
+  const hourUsed = Number((await recall(hourKey)) || 0);
+  if (!(await cached(softKey)) && hourUsed < 5) {
+    await remember(softKey, 6 * 3600);
+    await rememberValue(hourKey, String(hourUsed + 1), 3600);
+    await spamNotifyAdmin(env, chat, message, { reason: rule.reason }, false);
+  }
   return true;
 }
 
@@ -3895,7 +4255,7 @@ const PREVIEWS = [
   { id: 'dispatch-fail', label: '⚠️ 投稿转发失败', where: 'private', text: async () => dispatchFailText(502, { queued: true }), kb: 'admin' },
   // 群置顶卡、后台自己的卡、以及二改这条线上的每一张
   { id: 'public-panel', label: '📌 群置顶卡', where: 'group', text: async () => PIN_PANEL_TEXT, kb: 'panel' },
-  { id: 'admin-panel', label: '🗂 后台面板', where: 'private', text: async (env) => adminPanelText(env), kb: async (env) => adminKeyboard(await intakePaused(env)) },
+  { id: 'admin-panel', label: '🗂 后台面板', where: 'private', text: async (env) => adminPanelText(env), kb: async (env) => backKb(env) },
   { id: 'diag', label: '🩺 自检报告', where: 'private', text: async (env) => diagText(env), kb: async () => DIAG_KEYBOARD },
   { id: 'feed', label: '📜 运行记录', where: 'private', text: async (env) => (await feedText(env, ''))[0] || '（今天还没有记录）', kb: async () => RUN_KEYBOARD },
   { id: 'mods-author', label: '🧩 二改·作者面板', where: 'group', build: async (env) => modifiedAuthorPanel(env, 'robinson') },
@@ -4061,12 +4421,21 @@ async function handleCallback(cq, env) {
 
     if (action === 'del') {
       const targetChat = argA || (chat && chat.id);
+      const targetUid = Number(argC) || 0;
+      // 他还在群里，删之前先跟他说一句；老卡片没有 uid 就跳过（不猜是谁）
+      const told = targetUid
+        ? await spamTellTarget(env, { id: targetChat }, { id: targetUid }, {
+          kind: 'manual', reason: '群主看了觉得不合适', action: 'delete',
+          title: '🔇 我是 Coda 小助理，你这条被群主删了。',
+          tail: '这里只聊 Coda。觉得删错了，在群里 @ 群主说一声。',
+        })
+        : false;
       const removed = await deleteMessage(env, targetChat, argB);
       if (cardChatId && cardMsgId) {
         await editCard(
           env, cardChatId, cardMsgId,
           removed
-            ? '🗑 已删除。'
+            ? `🗑 已删除。${targetUid ? (told ? '\n已单独跟他说了一句。' : '\n单独说明没递到他手里。') : ''}`
             : '⚠️ 删不掉：先确认我是群管理员，并且勾了「删除消息」权限。',
           { inline_keyboard: [] },
         );
@@ -4252,7 +4621,7 @@ async function handleCallback(cq, env) {
       '置顶卡不用重发，按钮是回调的，下一个人点开就能看到这一行。',
     ].join('\n');
     const edited = cardId ? await editCard(env, cardChat, cardId, doneText, null) : false;
-    if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), doneText, false, null, ADMIN_KEYBOARD);
+    if (!edited) await sendMessage(env, String(env.ADMIN_CHAT_ID), doneText, false, null, await backKb(env));
     await answerCallback(env, cq.id, '加上了');
     return;
   }
@@ -4492,7 +4861,7 @@ async function handleCallback(cq, env) {
         kb = typeof item.kb === 'function'
           ? await item.kb(env)
           : item.kb === 'panel' ? PANEL_KEYBOARD
-            : item.kb === 'admin' ? ADMIN_KEYBOARD
+            : item.kb === 'admin' ? await backKb(env)
               : item.kb === 'donate' ? DONATE_KB
                 : item.kb === 'modified' ? await modifiedKb(env) : null;
       }
@@ -4527,18 +4896,37 @@ async function handleCallback(cq, env) {
     else if (action === 'install') body = installText();
     else if (action === 'coda') body = codaText();
     else if (action === 'diag') {
-      await sendMessage(env, adminChat, await diagText(env), false, null, DIAG_KEYBOARD);
+      // 就地刷新那张卡：自检最常连点，每点一次都新发一条的话屏幕上全是历史报告
+      await swapPanel(env, cq, adminChat, await diagText(env), DIAG_KEYBOARD);
       await answerCallback(env, cq.id, null);
       return;
     }
     else if (action === 'fixhook') {
-      await sendMessage(env, adminChat, await resetWebhook(env, false), false, null, DIAG_KEYBOARD);
+      await swapPanel(env, cq, adminChat, await resetWebhook(env, false), DIAG_KEYBOARD);
       await answerCallback(env, cq.id, '重挂完了');
       return;
     }
     else if (action === 'fixhookdrop') {
+      // 清积压会把「已经派过来、还没接手」的更新一起丢掉，里面可能有群友刚发的投稿。先问一句。
+      await swapPanel(env, cq, adminChat, [
+        '🧹 确认清空积压并重挂钩子？',
+        '',
+        '会丢掉：Telegram 已经派过来、机器人还没接手的那批更新——里面可能有群友这几分钟刚发的投稿。',
+        '不会动：群里已有的消息、已经转进 GitHub 的投稿、插件源。',
+        '',
+        '如果只是想修好「群友发消息没反应」，点上面「🔧 只重挂钩子」就够了，不用清积压。',
+      ].join('\n'), {
+        inline_keyboard: [
+          [{ text: '✅ 确认清空并重挂', callback_data: 'a:fixhookdrop2' }],
+          [{ text: '↩️ 只重挂，不清', callback_data: 'a:fixhook' }],
+        ],
+      });
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'fixhookdrop2') {
       const report = await resetWebhook(env, true);
-      await sendMessage(env, adminChat, `${report}\n\n（只丢掉排队没送进来的旧更新，群里已有的消息不受影响）`, false, null, DIAG_KEYBOARD);
+      await swapPanel(env, cq, adminChat, `${report}\n\n（只丢掉排队没送进来的旧更新，群里已有的消息不受影响）`, DIAG_KEYBOARD);
       await answerCallback(env, cq.id, '清空积压并重挂完成');
       return;
     }
@@ -4548,13 +4936,58 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, null);
       return;
     }
+    else if (action === 'more') {
+      await swapPanel(env, cq, adminChat, [
+        '🧰 更多',
+        '',
+        '不常点的都收在这儿，省得首屏铺九行：',
+        '· 📊 状态 —— 跟了几个上游、上轮几点跑的',
+        '· 👀 预览消息 —— 机器人会发的每一句，按真实形态发一遍',
+        '· 🧩 二改版指向 —— 群友点「二改版」时按钮指向哪条消息',
+        '',
+        '「⬅️ 回后台面板」在最后一行。',
+      ].join('\n'), ADMIN_MORE_KEYBOARD);
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'spam') {
+      // 拦截状态独立成卡：以前只有 /广告 命令能看，面板上完全看不见今天有没有在拦人
+      await swapPanel(env, cq, adminChat, await spamStatusText(env), spamKb(await spamOff(env)));
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'spamrule') {
+      await swapPanel(env, cq, adminChat, spamRuleText(), spamKb(await spamOff(env)));
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'spamon' || action === 'spamoff') {
+      const toOff = action === 'spamoff';
+      const switched = await spamSwitch(env, toOff);
+      if (!switched) {
+        // 写不进 KV 就别嘴上说「已关」——那是最危险的一种撒谎
+        await swapPanel(env, cq, adminChat, '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', spamKb(await spamOff(env)));
+        await answerCallback(env, cq.id, '没改成');
+        return;
+      }
+      await swapPanel(env, cq, adminChat, await spamStatusText(env), spamKb(toOff));
+      await answerCallback(env, cq.id, toOff ? '已关掉拦截' : '已打开拦截');
+      return;
+    }
+    else if (action === 'inbox') {
+      // 待审投稿原来只有 /待审 一条命令能进，面板上完全没入口
+      const inbox = await reviewInbox(env);
+      await swapPanel(env, cq, adminChat, inbox.text, inbox.keyboard);
+      await answerCallback(env, cq.id, null);
+      return;
+    }
     else if (action === 'preview') {
       await sendMessage(env, adminChat, PREVIEW_TEXT, false, null, previewListKeyboard());
       return;
     }
     else if (action === 'pin') {
       const report = await repostGroupEntry(env);
-      await sendMessage(env, adminChat, report, false, null, ADMIN_KEYBOARD);
+      await sendMessage(env, adminChat, report, false, null, await backKb(env));
       await answerCallback(env, cq.id, report.startsWith('📌') ? '已重发到群里' : '没发出去');
       return;
     }
@@ -4571,11 +5004,28 @@ async function handleCallback(cq, env) {
         rows.push([{ text: `👀 直接打开 ${slot.who} 这条`, url: msgDeepLink(msgId) }]);
       }
       if (hasAny) rows.push([{ text: '↩️ 全部恢复默认', callback_data: 'a:modreset' }]);
-      await sendMessage(env, adminChat, await modifiedStatusText(env), false, null, { inline_keyboard: rows });
+      rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
+      await swapPanel(env, cq, adminChat, await modifiedStatusText(env), { inline_keyboard: rows });
       await answerCallback(env, cq.id, null);
       return;
     }
     else if (action === 'modreset') {
+      // 一键清掉所有指向和「认下的作者」是破坏性的：点错一次，作者得重新认一遍。先问一句。
+      await swapPanel(env, cq, adminChat, [
+        '↩️ 确认全部恢复默认？',
+        '',
+        '会清掉：每条二改版现在指向哪条消息、以及你认下过的作者。',
+        '不会动：群里的消息、插件包、索引清单，一个都不删。',
+        '清完回到写死的那两条默认链接，群友点「🧩 群友二改版」照样能打开。',
+      ].join('\n'), {
+        inline_keyboard: [
+          [{ text: '✅ 确认恢复默认', callback_data: 'a:modreset2' }, { text: '↩️ 算了，先看看', callback_data: 'a:mod' }],
+        ],
+      });
+      await answerCallback(env, cq.id, null);
+      return;
+    }
+    else if (action === 'modreset2') {
       let done = false;
       try {
         // 指向和「认下的作者」一起清：恢复默认就是这条线从头再来
@@ -4593,7 +5043,7 @@ async function handleCallback(cq, env) {
           '',
           '（KV 有最长 60 秒的生效延迟，稍等一下就是新的了）',
         ].join('\n')
-        : '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, ADMIN_KEYBOARD);
+        : '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, await backKb(env));
       await answerCallback(env, cq.id, done ? '已恢复默认' : '没改成');
       return;
     }
@@ -4613,7 +5063,7 @@ async function handleCallback(cq, env) {
           toPause ? '所以收件还是正常状态，没暂停。' : '所以收件本来就是正常的，不用恢复。',
           '',
           '额度回来之后再点一次就好。',
-        ].join('\n'), false, null, adminKeyboard(await intakePaused(env)));
+        ].join('\n'), false, null, await backKb(env));
         await answerCallback(env, cq.id, '额度用完，没改成');
         return;
       }
@@ -4645,7 +5095,7 @@ async function handleCallback(cq, env) {
       return;
     }
     else if (action === 'panel') {
-      await sendMessage(env, adminChat, await adminPanelText(env), false, null, adminKeyboard(await intakePaused(env)));
+      await swapPanel(env, cq, adminChat, await adminPanelText(env), await backKb(env));
       await answerCallback(env, cq.id, null);
       return;
     }
@@ -4662,11 +5112,11 @@ async function handleCallback(cq, env) {
         : '⚠️ 没启动成功（GitHub 令牌或工作流有问题），点「🩺 自检」看一眼。';
     }
     if (!body) {
-      await sendMessage(env, adminChat, await adminPanelText(env), false, null, adminKeyboard(await intakePaused(env)));
+      await sendMessage(env, adminChat, await adminPanelText(env), false, null, await backKb(env));
       await answerCallback(env, cq.id, '这个按钮过期了，面板已重发');
       return;
     }
-    await sendMessage(env, adminChat, body, false, null, adminKeyboard(await intakePaused(env)));
+    await sendMessage(env, adminChat, body, false, null, await backKb(env));
     return;
   }
 
@@ -5104,26 +5554,93 @@ function sweepForwardTarget(message) {
   return null;
 }
 
+/**
+ * 待封清单：一个人一条 key（`sweep-q:<uid>`，metadata 里存 {name, at}）。
+ *
+ * 原来整份清单是一个 JSON 数组，读出来 push 再写回。两个人同时多选转发、
+ * 或者一个人连发几串，后写的会把先写的整份盖掉 —— 被收录的人凭空从清单里消失，
+ * 点了「全部封禁」也没人可封。一个人一条 key 之后，谁收录谁的那条，互不覆盖。
+ *
+ * 旧数组（`meta:sweep_q`）不删，读到空清单时迁一遍。
+ */
+const SWEEP_Q_PREFIX = 'sweep-q:';
+
 async function sweepRead(env) {
   try {
-    const raw = await env.STATS.get(SWEEP_Q_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    return Array.isArray(list) ? list : [];
+    let list = [];
+    const res = await env.STATS.list({ prefix: SWEEP_Q_PREFIX, limit: SWEEP_Q_MAX + 40 });
+    for (const k of ((res && res.keys) || [])) {
+      const id = String((k && k.name) || '').slice(SWEEP_Q_PREFIX.length);
+      if (!id) continue;
+      const md = (k && k.metadata) || {};
+      list.push({ id, name: String(md.name || ''), at: Number(md.at) || 0 });
+    }
+    list.sort((a, b) => a.at - b.at);
+    if (!list.length) {
+      const raw = await env.STATS.get(SWEEP_Q_KEY);
+      const legacy = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(legacy) || !legacy.length) return [];
+      for (const item of legacy) {
+        const id = String(item.id || '');
+        if (!id) continue;
+        const rec = { id, name: String(item.name || ''), at: Number(item.at) || Date.now() };
+        list.push(rec);
+        try {
+          await env.STATS.put(SWEEP_Q_PREFIX + id, '1', { metadata: { name: rec.name.slice(0, 60), at: rec.at } });
+        } catch { /* 迁不动下次再来 */ }
+      }
+    }
+    // 超过上限就砍最旧的（读的时候顺手裁，不等到写）
+    if (list.length > SWEEP_Q_MAX) {
+      for (const item of list.slice(0, list.length - SWEEP_Q_MAX)) {
+        try { await env.STATS.delete(SWEEP_Q_PREFIX + item.id); } catch { /* 删不掉就先留着 */ }
+      }
+      list = list.slice(-SWEEP_Q_MAX);
+    }
+    return list;
   } catch { return []; }
 }
 
+/** 用 list 覆盖清单：写进来的都写，不在里面的删掉（出队、封完、清空都走这里） */
 async function sweepWrite(env, list) {
-  const kept = list.slice(-SWEEP_Q_MAX);
-  await env.STATS.put(SWEEP_Q_KEY, JSON.stringify(kept));
-  return kept;
+  const kept = (list || []).slice(-SWEEP_Q_MAX);
+  const keepIds = new Set(kept.map((item) => String(item.id)));
+  try {
+    for (const item of kept) {
+      await env.STATS.put(SWEEP_Q_PREFIX + String(item.id), '1', {
+        metadata: { name: String(item.name || '').slice(0, 60), at: Number(item.at) || Date.now() },
+      });
+    }
+    const res = await env.STATS.list({ prefix: SWEEP_Q_PREFIX, limit: SWEEP_Q_MAX + 40 });
+    for (const k of ((res && res.keys) || [])) {
+      const name = String((k && k.name) || '');
+      const id = name.slice(SWEEP_Q_PREFIX.length);
+      if (id && !keepIds.has(id)) {
+        try { await env.STATS.delete(name); } catch { /* 下次再删 */ }
+      }
+    }
+    return kept;
+  } catch (error) {
+    console.error('写待封清单失败', error && error.message);
+    return kept;
+  }
 }
 
 async function sweepAdd(env, user) {
-  const list = await sweepRead(env);
   const id = String(user.id);
-  if (list.some((item) => String(item.id) === id)) return { list, added: false };
-  list.push({ id, name: sweepLabel(user), at: Date.now() });
-  return { list: await sweepWrite(env, list), added: true };
+  // 一个人一条 key：同时收录谁也不会盖掉谁
+  try {
+    if (await env.STATS.get(SWEEP_Q_PREFIX + id)) {
+      return { list: await sweepRead(env), added: false };
+    }
+    await env.STATS.put(SWEEP_Q_PREFIX + id, '1', {
+      metadata: { name: sweepLabel(user).slice(0, 60), at: Date.now() },
+    });
+    return { list: await sweepRead(env), added: true };
+  } catch (error) {
+    console.error('写待封清单失败', error && error.message);
+    return { list: await sweepRead(env), added: false };
+  }
 }
 
 /** 收集提示只留最新一条：转十个人就来十句会把私聊刷满 */
@@ -5147,53 +5664,96 @@ const LINK_FLOOD_LIMIT = 6;      // 同一条邀请链接 10 分钟进 6 个人
 const LINK_FLOOD_SUSPECT = 3;    // 这一批里至少 3 个名字就可疑，才按农场处理
 
 /**
- * 一条邀请链接的进群节奏：{ ids: [{id, bad, n}], count, bad }，窗口过了自动重开。
+ * 一条邀请链接的进群节奏，返回 { linkHash, ids: [{id, bad, n}], count, bad }。
  * 只记人，不记链接的好坏 —— 链接一个字都不动，撤和标脏都不做。
  *
- * 为什么用 KV 不用边缘缓存：caches.default 是按数据中心独立的，同一条链接涌进来的
- * 一批人如果落在 3 个机房，就是 3 份互不相干的计数，每份永远攒不到 6 个 ——
- * 洪水检测会整体失效。KV 有最终一致（偶尔丢一次计数），但至少是全局同一份账。
+ * 存法：**每进来一个人，写一条他自己的 key**（`spam-join2:<群>:<链接>:<uid>`，
+ * metadata 里带 {at, bad, n}），判定时用 list 前缀聚合。
+ *
+ * 为什么不把这一波攒成一个数组：KV 没有原子操作，「读数组 → push → 写回」在并发下
+ * 后写的会整段盖掉先写的。农场批量导人恰好是同一秒涌进七八个号、还分散在好几个机房，
+ * 盖一次就凭空少算一个人——本来该 6 个触发，实际只数到 4 个，整批放进来。
+ * 一个人一条 key 之后，各写各的，谁也不会被谁盖掉；同一个人重复进群也天然只算一次。
+ *
+ * 清窗口也不再改这批人的记录，只写一个时间戳（`spam-join2r:<群>:<链接>`），
+ * 聚合时只看这之后进来的——写时间戳是幂等的，并发再写也不会算错。
+ *
+ * 为什么不用 caches.default：按数据中心独立，一批人落 3 个机房就是 3 份互不相干的账。
  */
+const LINK_JOIN_PREFIX = 'spam-join2:';
+const LINK_JOIN_RESET = 'spam-join2r:';
+
 async function linkFloodMark(env, chat, inviteLink, user) {
   const linkHash = spamHash(inviteLink);
-  const key = `spam-join:${chat.id}:${linkHash}`;
-  let state = null;
-  try {
-    state = JSON.parse((await env.STATS.get(key)) || 'null');
-  } catch {
-    state = null;
-  }
-  if (!state || !Array.isArray(state.ids) || Date.now() - state.at > LINK_FLOOD_WINDOW * 1000) {
-    state = { at: Date.now(), ids: [] };
-  }
+  const prefix = `${LINK_JOIN_PREFIX}${chat.id}:${linkHash}:`;
+  const resetKey = `${LINK_JOIN_RESET}${chat.id}:${linkHash}`;
   const named = [user.first_name, user.last_name].filter(Boolean).join(' ') || (user.username ? '@' + user.username : '某人');
-  if (!state.ids.some((x) => String(x.id) === String(user.id))) {
-    // 只把「昵称是外语」算进可疑数：带推广词/随机串的判定留给他发话那一层，
-    // 拿它们凑数会在正常放人时把一批真人一起封掉。
-    state.ids.push({ id: String(user.id), bad: spamNameHit(user) === '昵称是外语' ? 1 : 0, n: named.slice(0, 24) });
-  }
-  state.ids = state.ids.slice(-40);
+  const uid = String(user.id || '');
+
   try {
-    await env.STATS.put(key, JSON.stringify(state), { expirationTtl: LINK_FLOOD_WINDOW });
+    if (uid) {
+      // 只把「昵称是外语」算进可疑数：带推广词/随机串的判定留给他发话那一层，
+      // 拿它们凑数会在正常放人时把一批真人一起封掉。
+      await env.STATS.put(prefix + uid, '1', {
+        expirationTtl: LINK_FLOOD_WINDOW,
+        metadata: { at: Date.now(), bad: spamNameHit(user) === '昵称是外语' ? 1 : 0, n: named.slice(0, 24) },
+      });
+    }
   } catch {
     // KV 写不进去就这一波少记一个人，别把进群流程搞崩
   }
+
+  let from = 0;
+  try { from = Number(await env.STATS.get(resetKey)) || 0; } catch { from = 0; }
+  let keys = [];
+  try {
+    const out = await env.STATS.list({ prefix, limit: 60 });
+    keys = (out && Array.isArray(out.keys)) ? out.keys : [];
+  } catch { keys = []; }
+
+  const ids = [];
+  const seen = new Set();
+  for (const k of keys) {
+    const id = String((k && k.name) || '').slice(prefix.length);
+    if (!id || seen.has(id)) continue;
+    const md = (k && k.metadata) || {};
+    const at = Number(md.at) || 0;
+    if (from && at && at < from) continue;   // 清零之前进来的不算这一波
+    seen.add(id);
+    ids.push({ id, bad: md.bad ? 1 : 0, n: String(md.n || '') });
+  }
   return {
     linkHash,
-    ids: state.ids,
-    count: state.ids.length,
-    bad: state.ids.filter((x) => x.bad).length,
+    ids: ids.slice(-40),
+    count: ids.length,
+    bad: ids.filter((x) => x.bad).length,
   };
+}
+
+const FLOOD_ALERT_TTL = 300;   // 同一波只报一次：5 分钟内同一个链接不再重复通知
+
+/**
+ * 同一波并发进群时，每个人都会各自看到「够 6 个了」，于是 11 个人同时涌进来，
+ * 主人的私聊里会排上 6 条一模一样的「同一条邀请链接进来 N 个」。
+ * 封人是幂等的（同一个人封两次没有坏处，封失败还会逐条列出来），但通知不能这样刷：
+ * 内存层挡住同一个 isolate 里的并发（一批人基本落同一个机房），
+ * KV 层再挡一次跨机房的重复。
+ */
+async function floodAlertAllowed(env, chat, linkHash) {
+  const key = `spam-alert:${chat.id}:${linkHash}`;
+  if (memoTake(key, FLOOD_ALERT_TTL * 1000)) return false;
+  memoPut(key, '1', FLOOD_ALERT_TTL * 1000);
+  try {
+    if (await env.STATS.get(key)) return false;
+    await env.STATS.put(key, String(Date.now()), { expirationTtl: FLOOD_ALERT_TTL });
+  } catch { /* 读不了就当能报，宁可多一条也别漏报整波 */ }
+  return true;
 }
 
 /** 封完一批就把窗口清零，让下一波重新数（不然每进来一个人就把整批再封一遍） */
 async function clearLinkFlood(env, chat, linkHash) {
   try {
-    await env.STATS.put(
-      `spam-join:${chat.id}:${linkHash}`,
-      JSON.stringify({ at: Date.now(), ids: [] }),
-      { expirationTtl: LINK_FLOOD_WINDOW },
-    );
+    await env.STATS.put(`${LINK_JOIN_RESET}${chat.id}:${linkHash}`, String(Date.now()), { expirationTtl: LINK_FLOOD_WINDOW });
   } catch {}
 }
 
@@ -5205,11 +5765,23 @@ async function clearLinkFlood(env, chat, linkHash) {
  */
 async function banFloodBatch(env, chat, ids) {
   const banned = [];
+  let told = 0;
+  let tellBudget = 3; // 一批可能十几个号：说明最多试 3 次，够让人知道，也不至于把 API 打满
+  let tellReachable = true;
   for (const id of ids) {
+    if (tellReachable && tellBudget > 0) {
+      tellBudget -= 1;
+      // 先说明再封：封完他就收不到群内消息了
+      const one = await spamTellTarget(env, chat, { id: Number(id) }, {
+        kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban',
+      });
+      if (one) told += 1;
+      else tellReachable = false;
+    }
     const ok = await tgCall(env, 'banChatMember', { chat_id: (chat || {}).id, user_id: Number(id), revoke_messages: true });
     if (ok) banned.push(String(id));
   }
-  return { done: banned.length, ids: banned };
+  return { done: banned.length, ids: banned, told };
 }
 
 /**
@@ -5217,7 +5789,7 @@ async function banFloodBatch(env, chat, ids) {
  * 进来多少（seen）和封掉多少（banned）是两个数，必须分开写 ——
  * 封号会失败（权限、对方已退群、API 抖动），把两者混成一个数就是在编数字。
  */
-async function floodAlert(env, inviteLink, seen, banned, badCount, people, bannedIds) {
+async function floodAlert(env, inviteLink, seen, banned, badCount, people, bannedIds, told = 0) {
   if (!env.ADMIN_CHAT_ID) return;
   const rows = Array.isArray(people) ? people : [];
   const doneIds = Array.isArray(bannedIds) ? bannedIds.map(String) : [];
@@ -5245,6 +5817,9 @@ async function floodAlert(env, inviteLink, seen, banned, badCount, people, banne
     if (rows.length > 20) lines.push(`…另外 ${rows.length - 20} 个`);
   }
   lines.push('');
+  lines.push(told
+    ? `说明：其中 ${told} 个收到了单独说明（群里只有他自己能看到）。`
+    : '说明：这批人刚进来就走，单独说明没递到他们手里。');
   lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免。');
   lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
   await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null, false);
@@ -5294,6 +5869,8 @@ async function floodNotice(env, chat, inviteLink, seen, badCount) {
  */
 async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
   if (!user || !user.id) return false;
+  // 他刚进来、人还在群里，先说明再封；封完这条就递不到了
+  const told = await spamTellTarget(env, chat, user, { kind: 'join', reason, action: 'ban' });
   const banned = await tgCall(env, 'banChatMember', {
     chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
   });
@@ -5308,7 +5885,7 @@ async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
     await env.STATS.put(countKey, String(round), { expirationTtl: 86400 });
   } catch {}
   const why = banned
-    ? [`⛔ 刚进来一个${reason}的号，已经封掉`, `谁：${sweepLabel(user)}（${user.id}）`, '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
+    ? [`⛔ 刚进来一个${reason}的号，已经封掉`, `谁：${sweepLabel(user)}（${user.id}）`, told ? '说明：已单独告诉他一句' : '说明：没递到他手里', '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
     : [`⚠️ 刚进来一个${reason}的号，我封不掉`, `谁：${sweepLabel(user)}（${user.id}）`, '', '检查我有没有「封禁用户」权限。'];
   const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null, null, true);
   if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
@@ -5344,12 +5921,23 @@ async function sweepBanOne(env, chatId, userId) {
 async function sweepBanMany(env, chatId, list) {
   const ok = [];
   const failed = [];
+  let told = 0;
+  let tellBudget = 3; // 最多试 3 次说明：一次几十个号，别把 API 调用堆成一片
+  let tellReachable = true; // 第一个就递不到，基本说明这批人早都不在群里了，后面别硬耗
   for (const item of list) {
+    if (item.id && tellReachable && tellBudget > 0) {
+      tellBudget -= 1;
+      if (await spamTellTarget(env, { id: chatId }, item, { reason: '被管理员批量清理', action: 'ban' })) {
+        told += 1;
+      } else {
+        tellReachable = false;
+      }
+    }
     const res = await sweepBanOne(env, chatId, item.id);
     if (res.ok) ok.push(item);
     else failed.push({ ...item, error: res.error || '' });
   }
-  return { ok, failed };
+  return { ok, failed, told };
 }
 
 /**
@@ -5509,9 +6097,11 @@ async function handleSweep(message, env) {
       }
       return true;
     }
+    // 先说一句再封：封完他就收不到群内消息了
+    const told = await spamTellTarget(env, chat, target, { reason: '被群主点名封禁', action: 'ban' });
     const res = await sweepBanOne(env, chat.id, target.id);
     const sent = res.ok
-      ? await sendMessage(env, chat.id, `🚫 已封禁 ${sweepLabel(target)}（id ${target.id}），他发过的消息一并清掉了。`, false, null, null, true)
+      ? await sendMessage(env, chat.id, `🚫 已封禁 ${sweepLabel(target)}（id ${target.id}），他发过的消息一并清掉了。\n${told ? '已单独跟他说了一句（群里只有他能看到）。' : '单独说明没递到他手里。'}`, false, null, null, true)
       : await sendMessage(env, chat.id, `封禁失败：${res.error}\n多半是机器人不是管理员，或管理员权限里没勾「封禁用户」。`);
     if (sent && sent !== true) {
       setTimeout(() => { deleteMessage(env, chat.id, Number(sent)).catch(() => {}); }, 15000);
@@ -5556,10 +6146,13 @@ async function handleSweepCallback(cq, env) {
   }
   await answerCallback(env, cq.id, `开始封 ${list.length} 个…`);
   if (messageId) await editCard(env, chatId, messageId, `⏳ 正在封 ${list.length} 个，稍等…`, { inline_keyboard: [] });
-  const { ok, failed } = await sweepBanMany(env, Number(groupId), list);
+  const { ok, failed, told } = await sweepBanMany(env, Number(groupId), list);
   // 失败的留在清单里，方便再点一次（比如补了权限之后）
   await sweepWrite(env, failed.map((item) => ({ id: item.id, name: item.name, at: item.at })));
   const lines = [`🧹 封禁完成：成功 ${ok.length} 个，失败 ${failed.length} 个。`];
+  lines.push(told
+    ? `说明：其中 ${told} 个收到了单独说明（群里只有他能看到）。`
+    : '说明：这些号都已不在群里，单独说明递不过去。');
   if (failed.length) {
     lines.push('', '失败明细：');
     failed.slice(0, 10).forEach((item) => lines.push(`· ${item.name || item.id}（id ${item.id}）${item.error}`));
@@ -5586,6 +6179,8 @@ async function handleChatMember(change, env) {
   // 之前只在「发消息」时判黑名单，等于每次都要让他先发出广告才有反应。
   const blocked = (await spamBlockList(env)).includes(String(user.id));
   if (blocked) {
+    // 他刚进来、人还在群里，先说明再封
+    const told = await spamTellTarget(env, chat, user, { kind: 'join', reason: '这个号之前被群主标记过', action: 'ban' });
     const gone = await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: user.id, revoke_messages: true });
     if (env.ADMIN_CHAT_ID) {
       const who = [user.first_name, user.last_name].filter(Boolean).join(' ') || '某人';
@@ -5595,6 +6190,7 @@ async function handleChatMember(change, env) {
         [
           gone ? '⛔ 黑名单里的号又进来了，已经封掉' : '⚠️ 黑名单里的号又进来了，但我封不掉',
           `谁：${who}${user.username ? ' @' + user.username : ''}（${user.id}）`,
+          `说明：${told ? '已单独告诉他一句' : '没递到他手里'}`,
           gone ? '他还没说话就被封了。' : '检查我有没有「封禁用户」权限。',
         ].join('\n'),
         false,
@@ -5623,7 +6219,10 @@ async function handleChatMember(change, env) {
     if (enough && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
       const result = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
       await clearLinkFlood(env, chat, rush.linkHash);
-      await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids);
+      // 封照做（幂等，宁可重复封不可漏封）；通知只发一次
+      if (await floodAlertAllowed(env, chat, rush.linkHash)) {
+        await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids, result.told);
+      }
       return;
     }
     // 进得够密、但名字都没暴露（纯英文名那一批）：一个人都不动，只报一声。
@@ -6285,7 +6884,7 @@ function looksLikeSubmission(message) {
 }
 
 async function forwardToGitHub(update, env) {
-  const origin = update.message || update.channel_post || {};
+  const origin = update.message || update.channel_post || update.edited_message || {};
 
   // 暂停收件：只记一笔进「今日投稿」，不碰 GitHub，源保持原样
   if (await intakePaused(env)) {
@@ -6327,7 +6926,7 @@ async function forwardToGitHub(update, env) {
         queued ? dispatchFailText(result.status, { queued: true }) : dispatchFailText(result.status),
         false,
         null,
-        ADMIN_KEYBOARD,
+        await backKb(env),
       );
     }
   }
@@ -6704,7 +7303,7 @@ async function remindPendingReviews(env) {
   if (due.length > 5) lines.push(`…另有 ${due.length - 5} 个`);
   lines.push('');
   lines.push('发 /待审 能把这些重新列出来，点按钮就能收或是不收。');
-  const ok = await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, ADMIN_KEYBOARD);
+  const ok = await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, await backKb(env));
   // 邮件搭同一条提醒：不在 Telegram 上也能看到
   try {
     await sendResend(env, `【Coda 插件源】${due.length} 个投稿待你确认`, lines.join('\n'));
@@ -6726,7 +7325,7 @@ async function reviewInbox(env) {
   if (!items.length) {
     return {
       text: '📭 没有待审的插件，收件箱是空的。\n有人往群里发源里没有的包，我会立刻发卡给你，也会在这里列出来。',
-      keyboard: ADMIN_KEYBOARD,
+      keyboard: await backKb(env),
     };
   }
   const lines = [`🗂 待审 ${items.length} 个插件（点按钮直接处理，不用回去翻聊天记录）`, ''];
@@ -6742,6 +7341,8 @@ async function reviewInbox(env) {
   if (items.length > 8) lines.push(`…另有 ${items.length - 8} 个，处理完再来一次 /待审`);
   lines.push('');
   lines.push('超过 7 天的会自己作废，让对方重发一次就行。');
+  // 这一屏原来只有「收下 / 不收」，处理完无路可退，只能再敲一条命令
+  if (rows.length) rows.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
   return { text: lines.join('\n'), keyboard: { inline_keyboard: rows } };
 }
 
@@ -6786,7 +7387,7 @@ function rebuildApprovedUpdate(item) {
  * 其余情况一律返回 false，交回原来那条路，行为不变。
  */
 async function holdUnknownPlugin(update, env) {
-  const message = update.message || update.channel_post || {};
+  const message = update.message || update.channel_post || update.edited_message || {};
   const doc = message.document || {};
   const fileName = String(doc.file_name || '');
   if (!/\.codaplugin$/i.test(fileName)) return false;
@@ -6908,24 +7509,75 @@ async function pushUpdateToGitHub(env, update, extra = null) {
   return last;
 }
 
+/**
+ * 待补交队列：一条投稿一条 key（`dispatch-pending:<update_id>`）。
+ *
+ * 原来是整队列一个 JSON 数组，读出来 push 再写回。同时有两条投稿要补交、
+ * 或者补交的定时任务和收件撞在一起时，后写的会把先写的整份盖掉 ——
+ * 那条投稿就这么没了，而且没有任何报错。一条一条写之后，谁写谁的那条。
+ *
+ * 旧数组（`meta:dispatch_pending`）不删：读到队列为空时迁一遍。
+ */
+const PENDING_PREFIX = 'dispatch-pending:';
+
 async function readPendingDispatch(env) {
   try {
-    const raw = await env.STATS.get(PENDING_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    return Array.isArray(list) ? list : [];
+    let list = [];
+    const res = await env.STATS.list({ prefix: PENDING_PREFIX, limit: PENDING_MAX + 30 });
+    for (const k of ((res && res.keys) || [])) {
+      const name = String((k && k.name) || '');
+      if (!name) continue;
+      try {
+        const raw = await env.STATS.get(name);
+        if (!raw) continue;
+        const item = JSON.parse(raw);
+        if (item && item.id) list.push(item);
+      } catch { /* 单条坏了跳过，别拖垮整个队列 */ }
+    }
+    list.sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+    if (!list.length) {
+      // 升级前的整队列：搬成一条一条
+      const raw = await env.STATS.get(PENDING_KEY);
+      const legacy = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(legacy) || !legacy.length) return [];
+      for (const item of legacy) {
+        if (!item || !item.id) continue;
+        list.push(item);
+        try {
+          await env.STATS.put(PENDING_PREFIX + String(item.id), JSON.stringify(item));
+        } catch { /* 迁不动下次再来 */ }
+      }
+    }
+    // 超过上限就丢掉最旧的（原逻辑也是丢最早一条，这里至少不会连新的也一起丢）
+    if (list.length > PENDING_MAX) {
+      for (const item of list.slice(0, list.length - PENDING_MAX)) {
+        try { await env.STATS.delete(PENDING_PREFIX + String(item.id)); } catch { /* 下次再删 */ }
+      }
+      list = list.slice(-PENDING_MAX);
+    }
+    return list;
   } catch (error) {
     console.error('读排队失败', error);
     return [];
   }
 }
 
+/** 用 list 覆盖队列：写进来的都写，不在里面的删掉（出队、作废都走这里） */
 async function writePendingDispatch(env, list) {
+  const keep = (list || []).slice(-PENDING_MAX);
+  const keepIds = new Set(keep.map((item) => String(item.id)));
   try {
-    if (!list.length) {
-      await env.STATS.delete(PENDING_KEY);
-      return true;
+    for (const item of keep) {
+      await env.STATS.put(PENDING_PREFIX + String(item.id), JSON.stringify(item));
     }
-    await env.STATS.put(PENDING_KEY, JSON.stringify(list.slice(-PENDING_MAX)));
+    const res = await env.STATS.list({ prefix: PENDING_PREFIX, limit: PENDING_MAX + 30 });
+    for (const k of ((res && res.keys) || [])) {
+      const name = String((k && k.name) || '');
+      const id = name.slice(PENDING_PREFIX.length);
+      if (id && !keepIds.has(id)) {
+        try { await env.STATS.delete(name); } catch { /* 下次再删 */ }
+      }
+    }
     return true;
   } catch (error) {
     console.error('写排队失败（多半是 KV 写额度用完了）', error);
@@ -6933,17 +7585,27 @@ async function writePendingDispatch(env, list) {
   }
 }
 
-/** 把转不出去的投稿塞进队列；同一条 update_id 不重复排队 */
+/** 把转不出去的投稿塞进队列；同一条 update_id 写的是同一个 key，因此天然不重复 */
 async function enqueuePendingDispatch(env, update) {
   const id = String((update && update.update_id) || `local-${Date.now()}`);
-  const list = await readPendingDispatch(env);
-  if (list.some((item) => String(item.id) === id)) return true;
-  list.push({ id, at: Math.floor(Date.now() / 1000), tries: 0, update });
-  const wrote = await writePendingDispatch(env, list);
-  if (wrote) return true;
-  // KV 写额度满了：退到 Cache API 兜底，这条投稿一样不会丢
-  console.error('KV 队列写不进，改放缓存兜底', id);
-  return enqueuePendingCache(update);
+  const item = { id, at: Math.floor(Date.now() / 1000), tries: 0, update };
+  try {
+    await env.STATS.put(PENDING_PREFIX + id, JSON.stringify(item));
+    // 顺手把超出上限的最旧几条清掉（update_id 递增，数值小的就是旧的）
+    const res = await env.STATS.list({ prefix: PENDING_PREFIX, limit: PENDING_MAX + 30 });
+    const names = ((res && res.keys) || []).map((k) => String((k && k.name) || '')).filter(Boolean);
+    if (names.length > PENDING_MAX) {
+      names.sort((a, b) => Number(a.slice(PENDING_PREFIX.length)) - Number(b.slice(PENDING_PREFIX.length)));
+      for (const name of names.slice(0, names.length - PENDING_MAX)) {
+        try { await env.STATS.delete(name); } catch { /* 下次再删 */ }
+      }
+    }
+    return true;
+  } catch (error) {
+    // KV 写额度满了：退到 Cache API 兜底，这条投稿一样不会丢
+    console.error('KV 队列写不进，改放缓存兜底', id, error && error.message);
+    return enqueuePendingCache(update);
+  }
 }
 
 /** 缓存兜底队列：KV 写额度用完时，投稿先放 Cache API 里（不烧 KV 写额度，最多留 24 小时） */
@@ -7044,7 +7706,7 @@ async function retryPendingDispatch(env, opts = {}) {
     await sendMessage(env, String(env.ADMIN_CHAT_ID), [
       `✅ 补交成功：${ok} 条之前没转出去的投稿已经补进队列了`,
       leftAll ? `还有 ${leftAll} 条没成功，下一轮继续试` : '现在是空的，没有积压',
-    ].join('\n'), false, null, ADMIN_KEYBOARD);
+    ].join('\n'), false, null, await backKb(env));
   }
   if (env.ADMIN_CHAT_ID && dropped > 0 && !opts.quiet) {
     await sendMessage(env, String(env.ADMIN_CHAT_ID), [
@@ -7052,7 +7714,7 @@ async function retryPendingDispatch(env, opts = {}) {
       '',
       '这几条需要投稿人在群里重发一次。',
       '顺带看一眼 GitHub Token 和仓库名是不是还正常。',
-    ].join('\n'), false, null, ADMIN_KEYBOARD);
+    ].join('\n'), false, null, await backKb(env));
   }
   return { total: list.length + extra.total, ok, left: leftAll, dropped };
 }
@@ -7116,7 +7778,7 @@ async function selfTestPendingQueue(env) {
           `入队 ${queued ? '成功' : '失败'} · 读回 ${landed ? '正常' : '读不到'} · 补交出队 ${drained ? '正常' : '异常'}`,
           '这条需要人工看一眼 worker 里的 readPendingDispatch / retryPendingDispatch。',
         ].join('\n');
-    await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, ADMIN_KEYBOARD);
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, await backKb(env));
   }
   return detail;
 }
@@ -7445,16 +8107,28 @@ async function sendDonate(env, chatId, replyTo = null) {
   return false;
 }
 
+// Telegram 单条消息正文上限是 4096 字符，超了直接 400、一条都发不出去。
+// 各条命令自己会切分，这里再兜一层：真超了就截断并说明，别让整段静默消失。
+const TG_TEXT_LIMIT = 4096;
+
 async function sendMessage(env, chatId, text, withCommands = false, replyTo = null, keyboard = null, silent = false) {
+  const raw = String(text === undefined || text === null ? '' : text);
+  let out = raw;
+  if (raw.length > TG_TEXT_LIMIT - 40) {
+    const keep = TG_TEXT_LIMIT - 120;
+    out = `${raw.slice(0, keep)}\n\n…（后面还有 ${raw.length - keep} 字，太长发不完，已截断）`;
+    console.warn('sendMessage 正文超长，已截断', raw.length, '->', out.length);
+  }
   const body = {
     chat_id: chatId,
-    text,
+    text: out,
     disable_web_page_preview: true,
   };
   // 真静默：消息照常出现在群里，但手机不弹推送（第 4 个参数是命令高亮，不是这个）
   if (silent) body.disable_notification = true;
-  if (withCommands) {
-    const entities = commandEntities(text);
+  // 截断过就别带 entities 了：偏移是按原文算的，越界会让整条消息又被拒一次
+  if (withCommands && out === raw) {
+    const entities = commandEntities(raw);
     if (entities.length) body.entities = entities;
   }
   if (replyTo) body.reply_to_message_id = replyTo;
