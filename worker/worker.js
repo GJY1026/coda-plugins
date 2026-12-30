@@ -2454,18 +2454,11 @@ const SPAM_HINT = /(?:私我|私信我|加我|名额|限时|免费领|领券|优
 // 外语私聊引流。2026-12-31 这波阿拉伯语号就是这么进来的：昵称全是装饰符号、
 // 正文是擦边闲聊、不带链接不带 @、一个中文推广词都没有，上面整套 SPAM_* 一条都碰不到，
 // 连「拿不准问模型」那一步都进不去（spamRules 没命中就直接 return false），
-// 于是它们能在群里一直刷。单独认一次：阿语/希伯来/拉丁正文 + 私聊联系类词。
+// 于是它们能在群里一直刷。这批号全是阿语打头，「ملل」这种一个词、没链接没联系方式，
+// 靠词表判就永远漏。这个群是中文音乐插件群，正常需求不会有人用阿语说话，所以认语种就够：
+// 阿语/希伯来正文（不含汉字，防止有人贴阿语歌词来问）→ 删消息 + 封号，一票制，不等累计。
 const FOREIGN_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0590-\u05FF]/;
-const FOREIGN_SOLICIT = /(?:خاص|نتراسل|اتصال|مشتهي|تعارف|واتساب|تلجرام|سناب|رقم|حسابي|\bdm\b|\bpv\b|\bwhatsapp\b|\bprivate\b|\btelegram\b|\bsnapchat\b)/i;
-
-/** 同一个人 10 分钟里发第几条外语引流：第一条只报管理员，连发才删，减少误伤 */
-async function foreignBurst(env, chatId, userId) {
-  const key = `spam-fx:${chatId}:${userId}`;
-  const prev = Number((await recall(key)) || 0);
-  const next = prev + 1;
-  await rememberValue(key, next, 600);
-  return next;
-}
+const HAS_HAN = /[\u4e00-\u9fff]/;
 
 // 第四档：招募/引流结构。这类广告不写「日赚」「刷单」，改用同音字（收洣=收米、吴须压=无需押）
 // 加 @用户名 拉人，单看哪个词都正常，所以改成凑分：够 4 分才送去让模型读语义。
@@ -2693,6 +2686,18 @@ async function spamKick(env, chatId, uid) {
   return banned;
 }
 
+/**
+ * 一票封：删掉他发过的全部消息 + 永久封，不再 unban。
+ * 阿语刷屏这批是批量注册号，只踢不封能立刻重新加回来 —— 封才停得住。
+ */
+async function spamBanNow(env, chat, message) {
+  const uid = Number((message.from || {}).id);
+  if (!uid || !chat || !chat.id) return null;
+  const banned = await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: uid, revoke_messages: true });
+  if (banned) await env.STATS.delete(spamStrikeKey(chat.id, uid)).catch(() => {});
+  return { count: 1, kicked: banned, limit: 1, banned: true };
+}
+
 /** 删掉一条广告后调用：+1，满次数就踢。返回 { count, kicked, limit }，没删成功就别调 */
 async function spamStrike(env, chat, message, escalate = false) {
   const uid = Number((message.from || {}).id);
@@ -2734,6 +2739,7 @@ async function spamStatusText(env) {
     '名字可疑、正文正常的，发「/测 昵称：xxx 正文：yyy」，名字和正文一起判。',
     '昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
     '新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
+    '正文是阿语/希伯来（这批刷屏号就是）不管第几次、有没有联系方式词，都直接删消息 + 封号，不等累计。',
     '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
     ...(JOIN_FLOOD_ALERT ? ['15 分钟内同一邀请链接进 5 人以上，会给你一张卡，点一下就能撤掉那条链接。'] : ['进群洪水提醒：已关，不再给你发邀请链接的进群卡。']),
     '开关：「/广告关」「/广告开」。',
@@ -2904,12 +2910,11 @@ async function spamNewbie(userId) {
   return Date.now() - at < SPAM_NEWBIE_MS;
 }
 
-function spamRules(text, newbie, nameHit = '', foreign = 0) {
+function spamRules(text, newbie, nameHit = '', foreignText = false) {
   const flat = spamFlatten(text);
-  // 外语私聊引流：新人第一条就删；老号先只报给你看，连发到第 2 条才删
-  if (foreign && FOREIGN_SCRIPT.test(text) && FOREIGN_SOLICIT.test(text)) {
-    if (newbie || foreign >= 2) return { level: 'hard', reason: '外语私聊引流' };
-    return { level: 'soft', reason: '外语私聊引流（老号首条）' };
+  // 外语正文（阿语/希伯来）一票制：删消息 + 封号，不看是不是新人、不等累计
+  if (foreignText && FOREIGN_SCRIPT.test(text) && !HAS_HAN.test(text)) {
+    return { level: 'hard', reason: '外语正文（阿语/希伯来）', banNow: true };
   }
   // 昵称本身就是广告：新人直接删（这种号不会改名字，只会换文案）
   // 「昵称像随机串」只是弱信号，不参与这条升级，避免误伤 tom2024 这种真人名
@@ -3029,7 +3034,8 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
   ];
   if (verdict.strike) {
     const s = verdict.strike;
-    lines.push(s.kicked
+    if (s.banned) lines.push('处置：已删消息 + 已封号（不再放回来）');
+    else lines.push(s.kicked
       ? `次数：累计第 ${s.count} 次 —— 已踢出群`
       : `次数：累计第 ${s.count}/${s.limit} 次（满 ${s.limit} 次自动踢）`);
   }
@@ -3077,7 +3083,8 @@ async function spamTellSender(env, chat, message, verdict, deleted) {
   lines.push('');
   lines.push('这里只聊 Coda：招募、拉人、带单、导流到私聊，一律不留。');
   if (strike) {
-    if (strike.kicked) lines.push(`这已经是第 ${strike.count} 次，所以把你移出群了。`);
+    if (strike.banned) lines.push('这条按刷屏处理：消息已删，号也封了，不能再加回来。');
+    else if (strike.kicked) lines.push(`这已经是第 ${strike.count} 次，所以把你移出群了。`);
     else if (limit) lines.push(`这是第 ${strike.count}/${limit} 次，满 ${limit} 次会自动移出。`);
     else lines.push(`这是第 ${strike.count} 次。`);
   }
@@ -3119,12 +3126,9 @@ async function guardGroupSpam(message, env) {
     return true;
   }
 
-  // 外语正文 + 私聊联系词才去计数：普通消息不碰缓存，省得每条都写一次
-  let foreign = 0;
-  if (FOREIGN_SCRIPT.test(text) && FOREIGN_SOLICIT.test(text)) {
-    foreign = await foreignBurst(env, chat.id, from.id);
-  }
-  const rule = spamRules(text, await spamNewbie(from.id), spamNameHit(from), foreign);
+  // 只认语种，不数次数：普通消息这一步不碰缓存
+  const foreignText = FOREIGN_SCRIPT.test(text);
+  const rule = spamRules(text, await spamNewbie(from.id), spamNameHit(from), foreignText);
   // 同一条广告换个号重发：7 天内删过的文案，再见到就直接删，不再走规则和模型
   const seenKey = `spam-seen:${spamHash(text)}`;
   let hitRule = rule;
@@ -3134,7 +3138,11 @@ async function guardGroupSpam(message, env) {
   if (hitRule.level === 'hard') {
     const ok = await deleteMessage(env, chat.id, message.message_id);
     if (!ok) await spamNoteNoPerm(env);
-    const strike = ok ? await spamStrike(env, chat, message, Boolean(hitRule.escalate)) : null;
+    const strike = ok
+      ? (hitRule.banNow && spamKickLimit(env) > 0
+        ? await spamBanNow(env, chat, message)
+        : await spamStrike(env, chat, message, Boolean(hitRule.escalate)))
+      : null;
     const verdict = { reason: hitRule.reason, strike };
     if (ok) await remember(seenKey, 604800); // 7 天内同文案再来直接删
     await spamNotifyAdmin(env, chat, message, verdict, ok);
