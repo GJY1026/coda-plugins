@@ -1345,6 +1345,10 @@ async function route(update, env, ctx) {
     if (await handleSweep(message, env)) return;
     if ((message.chat || {}).type === 'private') {
       await handlePrivate(message, env);
+    } else if (await guardGroupSpam(message, env)) {
+      // 广告拦截放在群消息的第一位：以前排在一串问答分支后面，
+      // 正文里带「hello」「插件源」这种词的广告会被前面那条命令匹配接走，永远扫不到。
+      // 带文件的消息它自己不碰（开头就 return false），投稿、发版、音源都不受影响。
     } else if (groupCommand(message.text)) {
       await handleGroupCommand(message, env, ctx);
     } else if (await answerPraise(env, message)) {
@@ -1370,8 +1374,6 @@ async function route(update, env, ctx) {
       await answerIslandAsk(message, env, 'strong');
     } else if (matchAudioAsk(message)) {
       await answerAudioAsk(message, env, 'strong');
-    } else if (await guardGroupSpam(message, env)) {
-      // 广告拦截接住了：删掉了，或者已经报给管理员等他人判，这里不再往下走问答
     } else {
       const decision = await decideAsk(message, env);
       if (decision.rule) {
@@ -2393,6 +2395,10 @@ function spamNameHit(from) {
   const name = [from && from.first_name, from && from.last_name, from && from.username]
     .filter(Boolean).join(' ').trim();
   if (!name) return '';
+  // 昵称本身就是外语（阿语/俄语/泰语/印地…）：这批刷屏号清一色是这种名字，
+  // 名字先暴露了，正文再干净也照封。带汉字或日韩文的不算（群里有人叫「月亮 搬」）。
+  if (!HAS_HAN.test(name) && !HAS_JA_KO.test(name)
+    && (FOREIGN_SCRIPT.test(name) || VIET_SCRIPT.test(name))) return '昵称是外语';
   if (SPAM_NAME_WORD.test(name)) return '昵称带推广词';
   if (SPAM_NAME_CONTACT.test(name) && (SPAM_NAME_DIGITS.test(name) || name.indexOf('@') >= 0)) {
     return '昵称带联系方式';
@@ -2454,11 +2460,21 @@ const SPAM_HINT = /(?:私我|私信我|加我|名额|限时|免费领|领券|优
 // 外语私聊引流。2026-12-31 这波阿拉伯语号就是这么进来的：昵称全是装饰符号、
 // 正文是擦边闲聊、不带链接不带 @、一个中文推广词都没有，上面整套 SPAM_* 一条都碰不到，
 // 连「拿不准问模型」那一步都进不去（spamRules 没命中就直接 return false），
-// 于是它们能在群里一直刷。这批号全是阿语打头，「ملل」这种一个词、没链接没联系方式，
-// 靠词表判就永远漏。这个群是中文音乐插件群，正常需求不会有人用阿语说话，所以认语种就够：
-// 阿语/希伯来正文（不含汉字，防止有人贴阿语歌词来问）→ 删消息 + 封号，一票制，不等累计。
-const FOREIGN_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0590-\u05FF]/;
+// 于是它们能在群里一直刷。这一波是阿语打头，「ملل」这种一个词、没链接没联系方式，
+// 靠词表判就永远漏。这个群是中文音乐插件群，非中文文字正常不会出现，所以认语种就够。
+//
+// 覆盖：阿语/希伯来/西里尔（俄乌）/泰/老挝/高棉/缅甸/天城文（印地）/孟加拉/泰米尔/
+//       格鲁吉亚/亚美尼亚/埃塞俄比亚 —— 这些在本群没有任何正常用途，一票封。
+//       越南语单列：拉丁字母但带 ă â đ ê ô ơ ư 与调符，中文群同样不该出现。
+// 不覆盖：日文假名、韩文谚文 —— 这个群天天有人贴日韩歌名歌词，一刀切会误封自己人。
+//       拉丁字母也不一刀切（英文提问是日常），只认「拉私聊/要联系方式」的强词。
+// 护栏：正文里出现汉字就不走这条路（贴阿语歌词来问「这是什么意思」不会被封）。
+const FOREIGN_SCRIPT = /[\u0600-\u06FF\u0750-\u077F\u0590-\u05FF\u0400-\u04FF\u0530-\u058F\u10A0-\u10FF\u0E00-\u0E7F\u0E80-\u0EFF\u1780-\u17FF\u1000-\u109F\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u1200-\u137F]/;
+const VIET_SCRIPT = /[ăâđêôơưĂÂĐÊÔƠƯ]|[\u1EA0-\u1EF9]/;
 const HAS_HAN = /[\u4e00-\u9fff]/;
+const HAS_JA_KO = /[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/;
+// 拉丁字母里只认「拉私聊/要联系方式」这类强信号，不碰 line、solo、chica 这种日常词
+const LATIN_SOLICIT = /(?:\bdm\b|\bpm\b|\bpv\b|\bhmu\b|\bfwb\b|\bhook\s?up\b|\bonlyfans\b|\bwhatsapp\b|\bwa\.me\b|\btelegram\b|\bsnapchat\b|\bkik\b|\bprivado\b|\bprivate\b|\bmensaje\b|\bmensagem\b|\bescr[ií]beme\b|\bchatear\b|\bconversar\b|\bkausap\b|\bkenalan\b|\bcasada\b|\bsoltera\b)/i;
 
 // 第四档：招募/引流结构。这类广告不写「日赚」「刷单」，改用同音字（收洣=收米、吴须压=无需押）
 // 加 @用户名 拉人，单看哪个词都正常，所以改成凑分：够 4 分才送去让模型读语义。
@@ -2737,9 +2753,12 @@ async function spamStatusText(env) {
     '',
     '试判：把消息原文直接发我，或群里 @我 发「/测 原文」，先看拦不拦得住再决定要不要加规则。',
     '名字可疑、正文正常的，发「/测 昵称：xxx 正文：yyy」，名字和正文一起判。',
+    '昵称是外语的号（截图里那批「❁ أمة الرحمن ❁」「৹ مزن ৸」一样）：进群直接封，不等他开口；发话也是秒删 + 封号。',
     '昵称带推广词（兑换/USDT/加v/有活…）的新人进群会单独给你一张卡：他只进不说话，也先让你知道。',
     '新人发纯数字、掩码或随机串（3000、3Ooo、yitian7000）算试探：第一次删，第二次直接踢出。',
-    '正文是阿语/希伯来（这批刷屏号就是）不管第几次、有没有联系方式词，都直接删消息 + 封号，不等累计。',
+    '正文是外语（阿语/俄语/泰语/印地/越南语等非中文语种）不管第几次、有没有联系方式词，都直接删消息 + 封号，不等累计。',
+    '纯拉丁字母的「拉私聊/要联系方式」（dm、whatsapp、telegram、mensaje…）同样一票封。',
+    '不含汉字才判：贴外语歌词来问「这是什么意思」不会被封；日文、韩文一律不动（群里天天贴歌名）。',
     '黑名单里的号换名字再进群，进来就封，不等他先贴广告。',
     ...(JOIN_FLOOD_ALERT ? ['15 分钟内同一邀请链接进 5 人以上，会给你一张卡，点一下就能撤掉那条链接。'] : ['进群洪水提醒：已关，不再给你发邀请链接的进群卡。']),
     '开关：「/广告关」「/广告开」。',
@@ -2912,13 +2931,20 @@ async function spamNewbie(userId) {
 
 function spamRules(text, newbie, nameHit = '', foreignText = false) {
   const flat = spamFlatten(text);
-  // 外语正文（阿语/希伯来）一票制：删消息 + 封号，不看是不是新人、不等累计
-  if (foreignText && FOREIGN_SCRIPT.test(text) && !HAS_HAN.test(text)) {
-    return { level: 'hard', reason: '外语正文（阿语/希伯来）', banNow: true };
+  // 外语正文（非中文语种）一票制：删消息 + 封号，不看是不是新人、不等累计
+  if (foreignText) {
+    if (FOREIGN_SCRIPT.test(text) || VIET_SCRIPT.test(text)) {
+      return { level: 'hard', reason: '外语正文（非中文语种）', banNow: true };
+    }
+    return { level: 'hard', reason: '外语拉私聊（联系方式类词）', banNow: true };
   }
   // 昵称本身就是广告：新人直接删（这种号不会改名字，只会换文案）
   // 「昵称像随机串」只是弱信号，不参与这条升级，避免误伤 tom2024 这种真人名
   const weakName = nameHit === '昵称像随机串';
+  // 昵称是外语：不等他发什么、不等累计，直接删消息 + 封号
+  if (nameHit === '昵称是外语') {
+    return { level: 'hard', reason: '昵称是外语（刷屏号特征）', banNow: true };
+  }
   if (nameHit && newbie && !weakName) return { level: 'hard', reason: `新人 + ${nameHit}` };
   for (const [re, why] of SPAM_HARD) {
     if (re.test(flat) || re.test(text)) return { level: 'hard', reason: why };
@@ -3126,8 +3152,9 @@ async function guardGroupSpam(message, env) {
     return true;
   }
 
-  // 只认语种，不数次数：普通消息这一步不碰缓存
-  const foreignText = FOREIGN_SCRIPT.test(text);
+  // 只认「像外语」这回事，不数次数；普通消息（含汉字、或只有日韩文）不进这条
+  const foreignText = !HAS_HAN.test(text)
+    && (FOREIGN_SCRIPT.test(text) || VIET_SCRIPT.test(text) || (!HAS_JA_KO.test(text) && LATIN_SOLICIT.test(text)));
   const rule = spamRules(text, await spamNewbie(from.id), spamNameHit(from), foreignText);
   // 同一条广告换个号重发：7 天内删过的文案，再见到就直接删，不再走规则和模型
   const seenKey = `spam-seen:${spamHash(text)}`;
@@ -5018,6 +5045,37 @@ const SWEEP_KEYBOARD = {
   ],
 };
 
+/**
+ * 昵称是外语的号进群：这批刷屏号名字先暴露了，不等他开口，进来就封
+ * （banChatMember + revoke_messages，连他之前发过的消息一起撤）。
+ * 提示只留一条会自我替换的消息 —— 洪水进群也不会刷你一屏卡。
+ */
+async function foreignJoinBan(env, chat, user) {
+  if (!user || !user.id) return false;
+  const banned = await tgCall(env, 'banChatMember', {
+    chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
+  });
+  if (!env.ADMIN_CHAT_ID) return banned;
+  const key = 'meta:foreign_join_notice';
+  const countKey = 'meta:foreign_join_count';
+  let prev = null;
+  let round = 0;
+  try {
+    prev = await env.STATS.get(key);
+    round = (Number(await env.STATS.get(countKey)) || 0) + 1;
+    await env.STATS.put(countKey, String(round), { expirationTtl: 86400 });
+  } catch {}
+  const why = banned
+    ? ['⛔ 刚进来一个外语昵称的号，已经封掉', `谁：${sweepLabel(user)}（${user.id}）`, '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
+    : ['⚠️ 刚进来一个外语昵称的号，我封不掉', `谁：${sweepLabel(user)}（${user.id}）`, '', '检查我有没有「封禁用户」权限。'];
+  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null, null, true);
+  if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
+  if (sent && sent !== true) {
+    try { await env.STATS.put(key, String(sent)); } catch {}
+  }
+  return banned;
+}
+
 function sweepCard(list) {
   const head = list.slice(0, 20).map((item, i) => `${i + 1}. ${item.name || item.id}\n    id ${item.id}`);
   const more = list.length > 20 ? `\n… 还有 ${list.length - 20} 个` : '';
@@ -5283,6 +5341,11 @@ async function handleChatMember(change, env) {
   // 名字本身就是广告的号（「USDT 兑换 +v …」「BC 兑换」）不用等他开口，
   // 先给管理员一张卡：他还没说话，不自动动他；点了「以后自动删此人」就进黑名单。
   const nameHit = spamNameHit(user);
+  // 昵称是外语的：直接封，不等他开口（截图那批「❁ أمة الرحمن ❁」「৹ مزن ৸」全是这种）
+  if (nameHit === '昵称是外语') {
+    await foreignJoinBan(env, chat, user);
+    return;
+  }
   // 「昵称像随机串」太常见（真人也会叫 tom2024），只在发消息时算弱信号，进群不单独打扰
   if (nameHit && nameHit !== '昵称像随机串' && env.ADMIN_CHAT_ID) {
     const cardKey = `spam-name-card:${chat.id}:${user.id}`;
