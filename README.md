@@ -303,6 +303,10 @@ python3 tools/source_sync.py --check <地址>        # 只看有没有新版，�
 
 另外两条给机器用的路由：`/__am_audio_7d3f` 是音频中转（B 站直链不带 Referer 就 403，宿主机又加不了请求头，只能过一手），`/__health_9c4f2b7e` 是健康检查。
 
+**健康检查只看「活着没有」**：不带 `x-selftest-key` 只回 `ok`、`bindings`（四个布尔）、`detailed`；后台面板原文、token 长度、待补交队列、hookState 这些都要在请求头里带 `x-selftest-key: <WEBHOOK_SECRET>` 才给。原因很直白——这个路径写在公开仓库里，等于公开地址，谁 curl 一下都不该看见「源里几个插件、黑名单几个人、有几个投稿卡着」。`?ailine` / `?aiprobe` / `?runs` / `?diagtext` / `?seedpending` 这几个子开关本来就要这把钥匙。
+
+**`WEBHOOK_SECRET` 是 fail-closed 的**：没绑、绑成空值，一律 403（连 Telegram 自己的推送也进不来）。这是故意的——宁可配错时机器人当场不回话（一眼看得出来），也不要像以前那样「变量一丢，任何人伪造一条 update 把 `from.id` 写成群主就是管理员」。
+
 改完 `worker/worker.js` 提交后**不会自动部署**——部署流水线的 push 触发只监听它自己和 `tools/deploy_worker.py`，否则「部署成功回填 worker.js」的提交会再触发一轮、自己套自己。要上线就在 Actions 页手动触发 `deploy-worker.yml`：不填参数就从仓库 raw 取这份 `worker/worker.js`，也可以填一个别的 `worker_src` 覆盖。部署脚本会先读回线上 bindings，只在 secrets 有值时才写，不会把绑定的 KV 冲掉。
 
 ## 自动化流水线
