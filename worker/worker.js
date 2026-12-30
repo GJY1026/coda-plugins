@@ -1124,13 +1124,12 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // 音频中转：B 站直链没 Referer 就 403，宿主又带不了请求头，只能从这里过一手
+    // 音频中转：已下线。
+    // 2026-12-31 查了在架的 18 个包（含 bilibili 1.2.6 和 applemusic 5.9.0）：没有一个在用这条口，
+    // B 站插件停更后它就成了遗留水管，而签名密钥一直写在公开仓库里。
+    // 这里直接 410，下面的 amAudioResponse/amSign 都留着；哪天真要重启，把这里换回那个 return 就恢复。
     if (url.pathname === AM_AUDIO_PATH) {
-      try {
-        return await amAudioResponse(request, url);
-      } catch (error) {
-        return new Response('relay failed', { status: 502, headers: { 'Cache-Control': 'no-store' } });
-      }
+      return new Response('relay disabled', { status: 410, headers: { 'Cache-Control': 'no-store' } });
     }
 
     // 收录回执邮件口：动作在 Actions 那边跑，密钥只有一个机器人 token，这里对一下再用 Resend 代发
