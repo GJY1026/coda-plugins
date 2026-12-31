@@ -3991,13 +3991,14 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
   const who = from.username ? `@${from.username}` : (from.first_name || '某人');
   const body = spamText(message).slice(0, 300) || '（无文字，可能只有图片）';
   const lines = [
-    deleted ? '🧹 删了一条疑似广告' : '🤔 这条拿不准，没动',
+    verdict.header || (deleted ? '🧹 删了一条疑似广告' : '🤔 这条拿不准，没动'),
     `谁：${who}（${from.id || '?'}）`,
     `为什么：${verdict.reason || '黑名单'}`,
   ];
   if (verdict.strike) {
     const s = verdict.strike;
-    if (s.banned) lines.push('处置：已删消息 + 已封号（不再放回来）');
+    if (s.note) lines.push(s.note);
+    else if (s.banned) lines.push('处置：已删消息 + 已封号（不再放回来）');
     else lines.push(s.kicked
       ? `次数：累计第 ${s.count} 次 —— 已踢出群`
       : `次数：累计第 ${s.count}/${s.limit} 次（满 ${s.limit} 次自动踢）`);
@@ -4815,6 +4816,98 @@ async function appealUnban(env, uid, rec = null) {
   return { ok: true, link };
 }
 
+// ---------------- 拿差不多的内容连着刷屏 ----------------
+// 判的是「同一个人、短时间、几乎一样的内容连着发」，不是「重复说了句话」：
+// 窗口 90 秒、要凑到 3 条同款才算。处置按群主要的口径：先删掉这几条并警告，
+// 警告累计到第 3 次直接封（不是踢出去让他再进来）。
+// 窗口记忆放模块内存（isolate 内），只有真命中才写 KV 记警告次数 —— 每条消息都写 KV 会把写额度打爆。
+const FLOOD_REPEAT_WINDOW_MS = 90 * 1000;
+const FLOOD_REPEAT_MIN = 3;              // 窗口里同款凑到几条就判刷屏
+const FLOOD_REPEAT_MAX_LEN = 400;        // 更长的重复不判（更像转发/引用/贴歌词）
+const FLOOD_REPEAT_BAN_AT = 3;           // 第几次警告直接封
+const FLOOD_REPEAT_WARN_TTL = 1800;      // 半小时没再刷就从头数
+const floodRepeatMem = new Map();
+
+/** 把一条消息压成「像不像同一条」的签名：去空白、去 ASCII 与中文标点、统一小写、取前 60 字 */
+function floodRepeatSig(text) {
+  const norm = String(text || '')
+    .replace(/https?:\/\/\S+/gi, ' url ')
+    .replace(/[\s\u200b\u200c\u200d\ufeff]+/g, '')
+    .replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '')
+    .replace(/[。，、；：？！…—～·「」『』【】《》（）“”‘’]/g, '')
+    .toLowerCase();
+  // 只剩标点表情（「。」「😂😂😂」这种）不参与判定：真人聊天就爱连发这些，不能当刷屏
+  if (norm.length < 2) return '';
+  if (!/[\p{L}\p{N}]/u.test(norm)) return '';
+  return norm.slice(0, 60);
+}
+
+/** 记一条，返回「这次凑够同款了」的清单；没凑够返回 null */
+function floodRepeatMark(chatId, uid, message, text) {
+  const sig = floodRepeatSig(text);
+  if (!sig || String(text).length > FLOOD_REPEAT_MAX_LEN) return null;
+  const key = `${chatId}:${uid}`;
+  const now = Date.now();
+  if (floodRepeatMem.size > 400) {
+    for (const [k, v] of floodRepeatMem) {
+      if (!v || !v.length || now - v[v.length - 1].at > FLOOD_REPEAT_WINDOW_MS) floodRepeatMem.delete(k);
+    }
+  }
+  const list = (floodRepeatMem.get(key) || []).filter((x) => now - x.at <= FLOOD_REPEAT_WINDOW_MS);
+  const same = list.filter((x) => x.sig === sig);
+  list.push({ sig, at: now, msgId: Number(message.message_id) || 0 });
+  floodRepeatMem.set(key, list.slice(-10));
+  if (same.length + 1 < FLOOD_REPEAT_MIN) return null;
+  return { count: same.length + 1, ids: same.map((x) => x.msgId).filter(Boolean) };
+}
+
+async function floodRepeatPunish(env, chat, message, from, text) {
+  const hit = floodRepeatMark(chat.id, from.id, message, text);
+  if (!hit) return false;
+  const chatId = chat.id;
+  const key = `flood-warn:${chatId}:${from.id}`;
+  let round = 1;
+  try {
+    round = (Number(await env.STATS.get(key)) || 0) + 1;
+    await env.STATS.put(key, String(round), { expirationTtl: FLOOD_REPEAT_WARN_TTL });
+  } catch {
+    round = 1;   // 记账失败就按第一次说：绝不能因为记不上数就把人封了
+  }
+  const banNow = round >= FLOOD_REPEAT_BAN_AT;
+  // 先删这一条，再删刚那几条一样的；删完人在群里还能收到说明
+  const ok = await deleteMessage(env, chatId, message.message_id);
+  if (!ok) await spamNoteNoPerm(env);
+  for (const id of hit.ids) { await deleteMessage(env, chatId, id); }
+  const wins = Math.round(FLOOD_REPEAT_WINDOW_MS / 1000);
+  const plan = {
+    kind: 'flood',
+    reason: `短时间连发相同内容（${wins} 秒内 ${hit.count} 条）`,
+    action: banNow ? 'ban' : 'delete',
+    appealable: true,
+    count: round,
+    limit: FLOOD_REPEAT_BAN_AT,
+    title: `🔇 我是 Coda 小助理，你 ${wins} 秒内连着发了 ${hit.count} 条几乎一样的内容。`,
+    tail: banNow
+      ? '处理：这几条一起删了，号也封掉。觉得是误封，私聊我发一句「申诉」，我先把原委理清再交给群主定。'
+      : `处理：这几条删掉。这是第 ${round}/${FLOOD_REPEAT_BAN_AT} 次警告，再连着刷一次就直接封号；觉得是误封，私聊我发一句「申诉」。`,
+  };
+  const told = await spamTellTarget(env, chat, from, plan, text);
+  const banned = banNow ? Boolean(await spamBanNow(env, chat, message)) : false;
+  if (banned) { try { await env.STATS.delete(key); } catch { /* 清不掉也没关系 */ } }
+  await spamNotifyAdmin(env, chat, message, {
+    header: banNow ? '🚫 连发同款刷屏，按第 3 次警告直接封' : '🧹 连发同款刷屏：删了并警告',
+    reason: plan.reason,
+    strike: {
+      count: round, limit: FLOOD_REPEAT_BAN_AT, kicked: false, banned,
+      note: banned
+        ? `刷屏：第 ${round}/${FLOOD_REPEAT_BAN_AT} 次警告 —— 已删这几条并封号`
+        : `刷屏：第 ${round}/${FLOOD_REPEAT_BAN_AT} 次警告 —— 已删这几条并告诉他下次封`,
+    },
+    told,
+  }, ok);
+  return true;
+}
+
 /**
  * 群消息兜底判断。返回 true 表示「这事我接了，别再往下走问答」。
  * 注意调用位置：必须排在命令/投稿/二改识别之后，否则会把正经消息抢走。
@@ -4865,7 +4958,11 @@ async function guardGroupSpam(message, env) {
   // 你临时加的关键词（/rule add）：内置规则没命中才看它，绝不覆盖内置判定
   if (!hitRule) hitRule = spamCustomHit(await spamCustomRules(env), text);
   if (!hitRule && (await recall(seenKey))) hitRule = { level: 'hard', reason: '同款广告（删过的文案又出现）' };
-  if (!hitRule) return false;
+  if (!hitRule) {
+    // 规则没命中：再看这一个人是不是在拿差不多的内容连着刷屏（先删+警告，第 3 次封）
+    if (await floodRepeatPunish(env, chat, message, from, text)) return true;
+    return false;
+  }
 
   if (hitRule.level === 'hard') {
     const banNow = Boolean(hitRule.banNow) && spamKickLimit(env) > 0;
