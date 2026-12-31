@@ -652,6 +652,7 @@ const ADMIN_CMDS = [
       { label: '📢 误封申诉说明', data: 'a:appealnotice' },
       { label: '🧾 白名单', data: 'c:white' },
       { label: '🧪 试判一条', data: 'c:test' },
+      { label: '🔐 进群验证', data: 'c:gate' },
     ],
   },
   {
@@ -886,6 +887,11 @@ async function cmdButton(env, cq, adminChat, data) {
   if (key === 'banclear') {
     const card = sweepClearConfirm();
     await sendMessage(env, adminChat, card.text, false, null, card.kb);
+    return;
+  }
+  if (key === 'gate') {
+    const on = await gateEnabled(env);
+    await sendMessage(env, adminChat, await gateStatusText(env, on), false, null, gatePanelKb(on));
     return;
   }
   if (key === 'spamon' || key === 'spamoff') {
@@ -1763,6 +1769,8 @@ export default {
     const cronExpr = String((event && event.cron) || '');
     if (cronExpr === '* * * * *') {
       ctx.waitUntil(purgePanelQueue(env));
+      // 进群验证的超时清理也挂这一条：没到期就是一次 KV 读，不 list
+      ctx.waitUntil(gateSweep(env));
       return;
     }
     ctx.waitUntil((async () => {
@@ -3668,6 +3676,229 @@ async function unrestrictMember(env, chatId, uid) {
   });
   if (!res.ok) console.error('解封后收权限失败', uid, res.error || '无返回');
   return res.ok;
+}
+
+// ============ 进群验证（新人先点一下按钮才放说话） ============
+// 走的是行业里最常见的那套：进群先收发言权 → 只有他本人看到的验证卡 → 点了才还权 → 不点就请出去。
+// 开关默认关：没开之前进群行为跟以前完全一样（一个 API 都不多打）。
+const GATE_KEY_PREFIX = 'gate:';            // 等验证的人各一条（cron 扫这个前缀）
+const GATE_DUE_KEY = 'meta:gate_due';       // 最早该扫的时间：cron 每分钟只读它，不 list（list 一天只有 1000）
+const GATE_ON_KEY = 'meta:gate_on';         // 开关本身；这个键不存在 = 关
+const GATE_WAIT_MS = 90 * 1000;             // 给 90 秒点按钮（cron 一分钟一扫，实际 1~2 分钟内请出去）
+const GATE_OK_KEY = 'gateok:';              // 边缘缓存记「这个人验过」，30 天内再进不用重验（零 KV）
+
+/** 验证期权限：只留着能看群，说不了话。跟 MEMBER_RIGHTS 一一对应，方便对照 */
+const GATE_RIGHTS = {
+  can_send_messages: false,
+  can_send_photos: false,
+  can_send_videos: false,
+  can_send_other_messages: false,
+  can_send_audios: false,
+  can_send_documents: false,
+  can_send_voice_notes: false,
+  can_send_video_notes: false,
+  can_add_web_page_previews: false,
+  can_send_polls: false,
+  can_invite_users: false,
+  can_change_info: false,
+  can_pin_messages: false,
+  can_manage_topics: false,
+};
+
+async function gateEnabled(env) {
+  try {
+    return Boolean(await env.STATS.get(GATE_ON_KEY));
+  } catch {
+    return false;
+  }
+}
+
+/** 开/关只写一个键；写不进就返回 false，调用方别嘴上说「已开」 */
+async function gateSwitch(env, on) {
+  try {
+    if (on) await env.STATS.put(GATE_ON_KEY, String(Date.now()));
+    else await env.STATS.delete(GATE_ON_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function gateName(user) {
+  const u = user || {};
+  return [u.first_name, u.last_name].filter(Boolean).join(' ').slice(0, 24) || (u.username ? '@' + u.username : '新来的');
+}
+
+function gateText(user) {
+  return [
+    `👋 ${gateName(user)}，进来先点一下`,
+    '',
+    '我是群里的机器人。点下面这个按钮，我立刻把发言权还给你。',
+    `⏳ ${Math.round(GATE_WAIT_MS / 1000)} 秒内点，超时我只能先把你请出去 —— 点错了也能重新进。`,
+  ].join('\n');
+}
+
+function gateKb(uid) {
+  return { inline_keyboard: [[{ text: '✅ 我不是机器人，让我说话', callback_data: `gv:${uid}` }]] };
+}
+
+/**
+ * 开始验证：收权限 → 落一条待验证记录 → 把卡递到他眼前。
+ * 返回 'gateless'（没开/不用验）、'started'、'failed'（收不了权限，已放过他）。
+ */
+async function gateStart(env, chat, user) {
+  const uid = Number((user || {}).id) || 0;
+  const chatId = Number((chat || {}).id) || 0;
+  if (!uid || !chatId) return 'gateless';
+  // 先收权限。收不动就别假验证 —— 让人正常说话，比自己以为「已经限制住」强
+  const restricted = await tgResult(env, 'restrictChatMember', {
+    chat_id: chatId,
+    user_id: uid,
+    permissions: GATE_RIGHTS,
+    use_independent_chat_permissions: true,
+  });
+  if (!restricted.ok) {
+    console.error('进群验证收权限失败', uid, restricted.error || '无返回');
+    return 'failed';
+  }
+  const at = Date.now();
+  try {
+    await env.STATS.put(`${GATE_KEY_PREFIX}${uid}`, JSON.stringify({ chat: chatId, at, name: gateName(user) }), { expirationTtl: 3600 });
+  } catch { /* 记不住就没人清超时，人哑着但不会误踢 */ }
+  try {
+    const due = at + GATE_WAIT_MS;
+    const prev = Number(await env.STATS.get(GATE_DUE_KEY)) || 0;
+    if (!prev || due < prev) await env.STATS.put(GATE_DUE_KEY, String(due), { expirationTtl: 3600 });
+  } catch { /* 标记写不进，cron 那轮不扫，下一轮再说 */ }
+
+  // 优先只让他自己看到（ephemeral 删不掉但也不占群里的位置）；递不到才公开一条，一分钟后撤
+  const shown = await sendEphemeral(env, chatId, uid, gateText(user), gateKb(uid));
+  if (!shown) {
+    const msgId = await sendMessage(env, chatId, gateText(user), false, null, gateKb(uid), true);
+    if (msgId) await enqueuePanelDeletion(env, chatId, msgId, 60 * 1000);
+  }
+  return 'started';
+}
+
+/**
+ * 这个按钮能不能放他进来。抽成纯函数是为了能测：
+ * 别人替他点不算；记录没了（已经过了/已经被清了）也不算。
+ */
+function gateCanPass(clickerUid, targetUid, recRaw) {
+  const clicker = Number(clickerUid) || 0;
+  const target = Number(targetUid) || 0;
+  if (!target) return { ok: false, reason: '这个按钮过期了' };
+  if (!clicker || clicker !== target) return { ok: false, reason: '这个按钮不是给你的，别替他点' };
+  if (!recRaw) return { ok: false, reason: '这一关已经过了，直接说话就行' };
+  let info = {};
+  try { info = JSON.parse(recRaw) || {}; } catch { info = {}; }
+  return { ok: true, chat: Number(info.chat) || 0, info };
+}
+
+/** 点对了：还他正常群友的权限，清掉待验证记录，并记 30 天免验 */
+async function gatePass(env, uid, chatId) {
+  const done = await unrestrictMember(env, chatId, uid);
+  if (!done) return false;
+  try { await env.STATS.delete(`${GATE_KEY_PREFIX}${uid}`); } catch { /* 删不掉顶多被扫时放过 */ }
+  await remember(`${GATE_OK_KEY}${uid}`, 30 * 86400);
+  return true;
+}
+
+/**
+ * cron 每分钟：先看到期标记，没活儿直接返回（不 list）。
+ * 到点了才按前缀扫一遍：还没点的请他出去（ban+unban，人还能再进），并把下一个到期时间写回去。
+ */
+async function gateSweep(env) {
+  const now = Date.now();
+  let due = 0;
+  try {
+    due = Number(await env.STATS.get(GATE_DUE_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+  if (!due || due > now) return 0;
+
+  const keys = [];
+  let cursor = null;
+  for (let guard = 0; guard < 5; guard += 1) {
+    let page;
+    try {
+      page = await env.STATS.list({ prefix: GATE_KEY_PREFIX, cursor, limit: 100 });
+    } catch {
+      return 0;
+    }
+    keys.push(...(page.keys || []).map((k) => k.name));
+    if (page.list_complete) { cursor = null; break; }
+    cursor = page.cursor;
+  }
+
+  let nextDue = 0;
+  const kicked = [];
+  for (const key of keys) {
+    const uid = Number(key.slice(GATE_KEY_PREFIX.length)) || 0;
+    if (!uid) continue;
+    let rec = null;
+    try { rec = await env.STATS.get(key); } catch { continue; }
+    if (!rec) continue;   // 值已经没了（刚通过那次删的）：等 TTL 自然消失
+    let info = {};
+    try { info = JSON.parse(rec) || {}; } catch { info = {}; }
+    const deadline = (Number(info.at) || 0) + GATE_WAIT_MS;
+    if (deadline > now) {
+      if (!nextDue || deadline < nextDue) nextDue = deadline;
+      continue;
+    }
+    // 超时没点：先封后解 = 请出去但还能再进；进来会重新弹一次验证
+    await spamKick(env, info.chat || 0, uid);
+    try { await env.STATS.delete(key); } catch { /* 删不掉就等 TTL */ }
+    kicked.push(gateName({ first_name: info.name }));
+  }
+
+  try {
+    if (nextDue) await env.STATS.put(GATE_DUE_KEY, String(nextDue), { expirationTtl: 3600 });
+    else await env.STATS.delete(GATE_DUE_KEY);
+  } catch { /* 下一轮还会再扫 */ }
+
+  // 踢了才报一声（合并成一条，静默）：没踢就一个字都不说，不打扰
+  if (kicked.length && env.ADMIN_CHAT_ID) {
+    const names = kicked.slice(0, 10).join('、');
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+      `🔐 进群验证：${kicked.length} 个没点按钮，已经请出去了`,
+      names + (kicked.length > 10 ? ` 等 ${kicked.length} 个` : ''),
+      '',
+      '他们点错了链接还能再进，进来会重新弹一次。',
+    ].join('\n'), false, null, null, true);
+  }
+  return kicked.length;
+}
+
+/** 面板上的状态卡：只讲现在是什么状态、开了会怎样 */
+async function gateStatusText(env, on) {
+  const lines = ['🔐 进群验证', '', `现在：${on ? '已开启' : '已关闭'}`];
+  if (on) {
+    lines.push(
+      '',
+      `新人进群先收发言权，只给他一个人看到「点一下」的按钮。`,
+      `点了立刻还回正常群友权限；${Math.round(GATE_WAIT_MS / 1000)} 秒不点就请出去（还能重新进）。`,
+      '验过一次的人 30 天内再进不用重验。',
+      '',
+      '挡得住：脚本号、不会读题的批量注册号。',
+      '挡不住：有人在手动操作的真号 —— 那类还得靠外语昵称/外语正文/同链接洪水那几条判定。',
+    );
+  } else {
+    lines.push(
+      '',
+      '关着的时候新人进群跟以前完全一样：不发验证卡、不收权限。',
+      '打开后立刻对新进来的人生效（已经在群里的人不受影响）。',
+    );
+  }
+  return lines.join('\n');
+}
+
+function gatePanelKb(on) {
+  const rows = on
+    ? [[{ text: '⏸ 关闭验证', callback_data: 'g:off' }]]
+    : [[{ text: '✅ 开启验证', callback_data: 'g:on' }]];
+  return { inline_keyboard: rows.concat([[{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]]) };
 }
 
 /** 先封后解 = 踢出群（消息一并收回），人还能被重新邀请；计数不清零，再犯一次又是踢 */
@@ -6081,6 +6312,43 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 进群验证：新人点「我不是机器人」才放行。按钮 data 是固定的，所以必须核对点的人就是他本人。
+  if (data.startsWith('gv:')) {
+    const targetUid = Number(data.slice(3)) || 0;
+    let rec = null;
+    try { rec = await env.STATS.get(`${GATE_KEY_PREFIX}${targetUid}`); } catch { /* 读不到按没有记录处理 */ }
+    const verdict = gateCanPass(userId, targetUid, rec);
+    if (!verdict.ok) {
+      await answerCallback(env, cq.id, verdict.reason);
+      return;
+    }
+    const passChat = verdict.chat || Number((chat || {}).id) || 0;
+    const done = await gatePass(env, targetUid, passChat);
+    await answerCallback(env, cq.id, done ? '过了，可以说话了' : '我这边没改成功，等两秒再点一次');
+    return;
+  }
+
+  // 进群验证开关（明确设开/关，不做「点一次翻一次」，免得看不出现在是什么状态）
+  if (data === 'g:on' || data === 'g:off') {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const want = data === 'g:on';
+    const switched = await gateSwitch(env, want);
+    if (!switched) {
+      await answerCallback(env, cq.id, '没改成（多半是 KV 写入额度满了）');
+      return;
+    }
+    const cardChat = (cq.message || {}).chat;
+    const cardMsg = (cq.message || {}).message_id;
+    const cardText = await gateStatusText(env, want);
+    if (cardChat && cardChat.id && cardMsg) await editCard(env, cardChat.id, cardMsg, cardText, gatePanelKb(want));
+    else await sendMessage(env, String(env.ADMIN_CHAT_ID), cardText, false, null, gatePanelKb(want));
+    await answerCallback(env, cq.id, want ? '已开启进群验证' : '已关闭进群验证');
+    return;
+  }
+
   // 封禁记录：翻页 / 就地放回。清单就是处置档案本身，不另存一份
   if (data === 'sl:0' || data.startsWith('sl:p:') || data.startsWith('sl:ok:')
       || data.startsWith('sl:u:') || data.startsWith('sl:no:')) {
@@ -8413,6 +8681,22 @@ async function handleChatMember(change, env) {
         bio.hard ? '个人简介放一次性邀请链接' : '个人简介挂频道链接',
         !bio.hard);
       return;
+    }
+  }
+
+  // 进群验证：开关开着、这人没验过、也不是你放回来的 → 先收发言权，点一下才还回来。
+  // 放在最后一步是有意的：外语昵称/简介挂链/洪水这批该封的已经封了，别给他们白发一张验证卡。
+  if (!passed && (await gateEnabled(env)) && !(await cached(`${GATE_OK_KEY}${user.id}`))) {
+    const gateResult = await gateStart(env, chat, user);
+    // 收不了权限（我没权限/接口失败）就当没这道关，照旧欢迎，别让人莫名其妙一句话都说不出
+    if (gateResult === 'failed' && env.ADMIN_CHAT_ID) {
+      const who = [user.first_name, user.last_name].filter(Boolean).join(' ') || '某人';
+      await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+        '⚠️ 进群验证没拦住一个人：收权限被拒',
+        `谁：${who}${user.username ? ' @' + user.username : ''}（${user.id}）`,
+        '',
+        '大概率是我在群里没有「封禁用户」权限。先去群设置里把这项给我打开，否则这道关等于没开。',
+      ].join('\n'), false, null, null, true);
     }
   }
 
