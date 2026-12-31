@@ -4110,7 +4110,7 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
 function appealVerdictClosed(rec) {
   if (!rec) return false;
   if (rec.appealable !== false) return false;
-  return !/外语昵称|名字就可疑|昵称/.test(String(rec.reason || ''));
+  return !/外语昵称|名字就可疑|昵称|简介/.test(String(rec.reason || ''));
 }
 
 // ---------------- 误封申诉：他先找我，我再找你 ----------------
@@ -7325,6 +7325,23 @@ async function floodNotice(env, chat, inviteLink, seen, badCount) {
 }
 
 /**
+ * 进群时看一眼个人简介（bio）里有没有 Telegram 邀请链接 / 频道链接。
+ * chat_member 事件本身不带简介，只能单独 getChat 一次（对私有会话会返回 bio）。
+ * 返回命中的那一段链接；没命中、取不到、接口失败都返回空串 —— 宁可漏判，不能因为一次
+ * 接口抖动就把人封了（这一步只用来做「直接封」的判据，不参与任何自动放行）。
+ */
+const BIO_INVITE_RE = /(?:https?:\/\/)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:\+[A-Za-z0-9_-]{6,}|joinchat\/[A-Za-z0-9_-]{6,}|[A-Za-z0-9_]{4,})/i;
+
+async function joinBioInviteLink(env, uid) {
+  if (!uid || !env.TG_BOT_TOKEN) return '';
+  const body = await tgCallJson(env, 'getChat', { chat_id: Number(uid) });
+  const bio = String((body && body.ok && body.result && body.result.bio) || '');
+  if (!bio) return '';
+  const hit = bio.match(BIO_INVITE_RE);
+  return hit ? hit[0] : '';
+}
+
+/**
  * 发一条全群可见的申诉说明（普通消息，不是 ephemeral）。
  * 为什么要这条：被封的人当场就被移出群了，群内单人消息递不到，他也看不到群公告；
  * 但他朋友还在群里，能被转给他 —— 这是「已经封完了」之后唯一还能补上的一条路。
@@ -7779,6 +7796,17 @@ async function handleChatMember(change, env) {
         },
         true,
       );
+    }
+  }
+
+  // 个人简介里挂着 Telegram 邀请链接 / 频道链接：引流号的标配，正常来听歌的人不会在简介里放群链。
+  // 名字关没暴露的号（Willow、Avery 这种）很容易从这里露馅，所以放在名字判定之后再查，
+  // 名字已经判过的就不再多花一次 getChat。
+  if (!passed) {
+    const bioLink = await joinBioInviteLink(env, user.id);
+    if (bioLink) {
+      await foreignJoinBan(env, chat, user, '个人简介挂邀请链接');
+      return;
     }
   }
 
