@@ -1916,6 +1916,36 @@ async function handlePrivate(message, env) {
   // 私聊也认「广告 原文」这个前缀，跟群里 @我 广告 一致，省得两处记两套说法
   // 但只对群主生效：别人发过来以前能拿到真实判定，等于让所有人试出拦截规则在哪
   const isOwnerHere = Boolean(env.ADMIN_CHAT_ID) && String(chatId) === String(env.ADMIN_CHAT_ID);
+
+  // 上一屏点了「🔎 按 uid 放回」：他下面发来的这串数字就是 uid，别当普通对话吞掉
+  if (isOwnerHere && text) {
+    let askAt = 0;
+    try { askAt = Number(await env.STATS.get('meta:spamlog_ask')) || 0; } catch { /* 没标记就当没问过 */ }
+    if (askAt && Date.now() - askAt < 15 * 60 * 1000) {
+      if (/^\/(取消|cancel)$/i.test(text)) {
+        try { await env.STATS.delete('meta:spamlog_ask'); } catch {}
+        await sendMessage(env, chatId, '好，那先不动他。要再找人就点「📋 封禁记录」。', false, null, await backKb(env));
+        return;
+      }
+      const hit = text.match(/\d{5,20}/);
+      if (hit) {
+        try { await env.STATS.delete('meta:spamlog_ask'); } catch {}
+        const uid = hit[0];
+        let rec = null;
+        try { rec = await spamCaseRead(env, uid); } catch { /* 读不到按没有处理 */ }
+        if (!rec) {
+          await sendMessage(env, chatId, `档案里没有 ${uid}：可能已经放回来了，或者超过 30 天留档期。`, false, null, await backKb(env));
+          return;
+        }
+        const [row] = await spamLogFillNames(env, [{ uid, rec }]);
+        await sendMessage(env, chatId, spamLogOneText(uid, row.rec), false, null, spamLogOneKb(uid, 0));
+        return;
+      }
+      await sendMessage(env, chatId, '这条里没看到 uid。发一串数字就行（例如 7465475603），不想弄了发 /取消。');
+      return;
+    }
+  }
+
   if (/^广告[\s,，:：]/.test(text) || command === '/测' || command === '/测广告' || command === '/spamtest' || command === '/test') {
     if (!isOwnerHere) {
       await sendMessage(env, chatId, PROBE_PRIVATE_HINT, false, null, await backKb(env));
@@ -4332,7 +4362,7 @@ async function appealPing(env, latestText = '', tone = null) {
 // ---------- 封禁记录：一份清单，点一下就看 ----------
 // 不额外记账：直接拿处置档案（spam-case:，30 天）当清单 —— 每条处置本来就写了一份，
 // 再单开一套等于把 KV 写额度用两遍。放回的人档案会被删，所以这里是「现在还在封着的人」。
-const SPAMLOG_PAGE = 4;   // 一页 4 人：手机上一屏能看全，按钮不至于挤成一片
+const SPAMLOG_PAGE = 10;   // 一页 10 人：39 个人只有 4 页，翻页不再受罪（列表本身不带按钮，不怕挤）
 
 async function spamLogRows(env) {
   if (!env.STATS) return [];
@@ -4358,17 +4388,17 @@ function spamLogText(rows, page = 0, note = '') {
   if (!total) {
     return [head, '', '这一栏是空的：目前没有封着的人。', '（放回的人会自动从这份清单里消失）'].join('\n');
   }
-  const lines = [head, '', `共 ${total} 人 · 第 ${cur + 1}/${pages} 页`];
+  const lines = [head, '', `共 ${total} 人 · 第 ${cur + 1}/${pages} 页 · 一页 ${SPAMLOG_PAGE} 个`];
   if (note) lines.push('', note);
   lines.push('');
+  // 一行一个人：名字 + uid + 处置 + 多久之前 + 判定。原文、细节都在详情页里看，
+  // 这里写得太长就又要翻好几页（一页能放 10 个才是这个清单的意义）
   for (const { uid, rec } of rows.slice(cur * SPAMLOG_PAGE, cur * SPAMLOG_PAGE + SPAMLOG_PAGE)) {
-    const act = rec.action === 'kick' ? '踢出' : (rec.action === 'delete' ? '只删消息' : '封号');
-    lines.push(`${rec.name || '某人'}（${uid}）· ${act} · ${agoText(Number(rec.at) / 1000)}`);
-    const bits = [rec.reason && `判：${rec.reason}`];
-    if (rec.quote) bits.push(`原文：${String(rec.quote).slice(0, 40)}`);
-    if (bits.length) lines.push(`　${bits.join(' · ')}`);
+    const act = rec.action === 'kick' ? '踢出' : (rec.action === 'delete' ? '只删' : '封号');
+    const why = rec.reason ? ` · ${String(rec.reason).replace(/（.*?）/g, '').slice(0, 12)}` : '';
+    lines.push(`${rec.name || '（名字没取到）'}（${uid}）· ${act} · ${agoText(Number(rec.at) / 1000)}${why}`);
   }
-  lines.push('', '点「选择」先进详情页，详情页里再点「确认放回」才会解封 —— 列表这一页点错了什么都不发生。');
+  lines.push('', '要放谁回来：点「🔎 按 uid 放回」把 uid 发给我，我先把详情摆出来，再点「确认放回」才动他。');
   return lines.join('\n');
 }
 
@@ -4377,11 +4407,8 @@ function spamLogKb(rows, page = 0) {
   const pages = Math.max(1, Math.ceil(total / SPAMLOG_PAGE));
   const cur = Math.min(Math.max(0, Number(page) || 0), pages - 1);
   const kb = [];
-  // 列表页只放「选择」：这一页点错也就是多看一个人的档案，不会放人
-  for (const { uid, rec } of rows.slice(cur * SPAMLOG_PAGE, cur * SPAMLOG_PAGE + SPAMLOG_PAGE)) {
-    const who = String(rec.name || uid).slice(0, 8);
-    kb.push([{ text: `👤 ${who} · ${uid}`, callback_data: `sl:u:${uid}:${cur}` }]);
-  }
+  // 列表页一个记录按钮都不放：10 条纯文字看着快，也就不存在「手滑点中谁」
+  if (total) kb.push([{ text: '🔎 按 uid 放回', callback_data: 'sl:find' }]);
   // 翻页单独一行（无害动作），回面板压在最底 —— 跟记录按钮隔开，滑屏不会顺手碰到
   const nav = [];
   if (cur > 0) nav.push({ text: '⬅️ 上一页', callback_data: `sl:p:${cur - 1}` });
@@ -4389,6 +4416,35 @@ function spamLogKb(rows, page = 0) {
   if (nav.length) kb.push(nav);
   kb.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
   return { inline_keyboard: kb };
+}
+
+/**
+ * 补名字。之前几批档案是「只有 uid」写进去的（洪水那批直接 `{id}` 传进去），
+ * 清单里就成了一屏「某人（1234567）」，等于没有信息。
+ * 这里按当前页回查 getChatMember 拿回昵称，并顺手写回档案，下次不用再查。
+ */
+async function spamLogFillNames(env, rows) {
+  const out = [];
+  for (const row of rows) {
+    if (row.rec && row.rec.name) { out.push(row); continue; }
+    const chatId = Number((row.rec || {}).chat || 0);
+    let label = '';
+    if (chatId) {
+      try {
+        const got = await tgResult(env, 'getChatMember', { chat_id: chatId, user_id: Number(row.uid) });
+        const u = (got && got.ok && got.result && got.result.user) || null;
+        if (u) label = u.username ? `@${u.username}` : [u.first_name, u.last_name].filter(Boolean).join(' ').slice(0, 24);
+      } catch { /* 查不到就留空，不影响清单 */ }
+    }
+    const rec = label ? { ...(row.rec || {}), name: label } : (row.rec || {});
+    if (label) {
+      try {
+        await env.STATS.put(`${CASE_PREFIX}${row.uid}`, JSON.stringify(rec), { expirationTtl: CASE_TTL });
+      } catch { /* 写不回就算了，下次再查一遍 */ }
+    }
+    out.push({ uid: row.uid, rec });
+  }
+  return out;
 }
 
 /** 时间戳按北京时间写死，别让「21 分钟前」这种相对时间当唯一依据 */
@@ -4402,7 +4458,7 @@ function spamLogTime(ms) {
 function spamLogOneText(uid, rec, note = '') {
   const act = rec && rec.action === 'kick' ? '踢出群' : (rec && rec.action === 'delete' ? '只删了消息' : '封号');
   const lines = ['👤 这一条封禁的详情', ''];
-  lines.push(`名字：${(rec && rec.name) || '某人'}`);
+  lines.push(`名字：${(rec && rec.name) || '（名字没取到）'}`);
   lines.push(`uid：${uid}`);
   lines.push(`处置：${act}`);
   if (rec && rec.at) lines.push(`时间：${spamLogTime(rec.at)}（${agoText(Number(rec.at) / 1000)}）`);
@@ -6036,7 +6092,19 @@ async function handleCallback(cq, env) {
     const cardMsgId = (cq.message || {}).message_id || null;
     const [, slAction, slA, slB] = data.split(':');
 
-    // 列表点「选择」→ 只换页面，不动人
+    // 列表点「按 uid 放回」→ 让群主直接把 uid 发过来，比在十几页里翻人快
+    if (slAction === 'find') {
+      try {
+        await env.STATS.put('meta:spamlog_ask', String(Date.now()), { expirationTtl: 900 });
+      } catch {}
+      await sendMessage(env, admin,
+        '把要放回的人的 uid 发给我（从上面清单里抄，长按消息里的数字就能复制）。\n\n我只摆详情，你点了「确认放回」才会动他；发 /取消 可以放弃。',
+        false, null, { force_reply: true, input_field_placeholder: '粘贴 uid，例如 7465475603' });
+      await answerCallback(env, cq.id, '等你发 uid');
+      return;
+    }
+
+    // 详情/列表切换
     if (slAction === 'u') {
       const targetUid = String(slA || '');
       const page = Number(slB) || 0;
@@ -6047,7 +6115,8 @@ async function handleCallback(cq, env) {
         await answerCallback(env, cq.id, '他不在了');
         return;
       }
-      if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogOneText(targetUid, rec), spamLogOneKb(targetUid, page));
+      const [one] = await spamLogFillNames(env, [{ uid: targetUid, rec }]);
+      if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogOneText(targetUid, one.rec), spamLogOneKb(targetUid, page));
       await answerCallback(env, cq.id, null);
       return;
     }
@@ -6055,7 +6124,7 @@ async function handleCallback(cq, env) {
     // 详情页「回清单」→ 退回列表，什么都没做
     if (slAction === 'no') {
       const page = Number(slB) || 0;
-      const rows1 = await spamLogRows(env);
+      const rows1 = await spamLogFillNames(env, await spamLogRows(env));
       if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogText(rows1, page), spamLogKb(rows1, page));
       await answerCallback(env, cq.id, '没放，退回来了');
       return;
@@ -6085,7 +6154,7 @@ async function handleCallback(cq, env) {
           handledAt: Date.now(),
         });
       }
-      const rows = await spamLogRows(env);
+      const rows = await spamLogFillNames(env, await spamLogRows(env));
       const note = res.ok
         ? `↩️ 已放回 ${(rec && rec.name) || targetUid}：解封、撤标记、次数清零，并私聊了他一条一次性入群链接。`
         : `⚠️ 放回没成功：${res.error}`;
@@ -6095,7 +6164,7 @@ async function handleCallback(cq, env) {
     }
 
     const page = slAction === 'p' ? (Number(slA) || 0) : 0;
-    const rows = await spamLogRows(env);
+    const rows = await spamLogFillNames(env, await spamLogRows(env));
     if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogText(rows, page), spamLogKb(rows, page));
     await answerCallback(env, cq.id, `第 ${page + 1} 页`);
     return;
@@ -7719,7 +7788,8 @@ async function banFloodBatch(env, chat, items) {
   let tellBudget = 6;
   let missStreak = 0;
   for (const item of badOnes) {
-    const one = { id: Number(item.id) };
+    // 昵称一起带上：只传 id 存出来的档案就是「某人（1234567）」，清单里没法认人
+    const one = { id: Number(item.id), first_name: String(item.n || '').slice(0, 32) };
     let toldThis = false;
     if (missStreak < 2 && tellBudget > 0) {
       tellBudget -= 1;
