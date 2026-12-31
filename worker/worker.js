@@ -551,7 +551,7 @@ async function modifiedKb(env) {
     const url = (item && item.url) || (msgId ? msgDeepLink(msgId) : '');
     // 多平台作者：这一行不直跳，点开是他自己的面板，里面再按平台分按钮
     if ((slot.plats || []).length) {
-      rows.push([{ text: slot.label, callback_data: `p:mods:${slot.key}` }]);
+      rows.push([{ text: `${slot.label} ›`, callback_data: `p:mods:${slot.key}` }]);
       continue;
     }
     if (!url) continue;
@@ -6499,7 +6499,8 @@ async function handleCallback(cq, env) {
   }
 
   // 封禁记录：翻页 / 就地放回。清单就是处置档案本身，不另存一份
-  if (data === 'sl:0' || data.startsWith('sl:p:') || data.startsWith('sl:ok:')
+  // sl:find 别忘了：它是「按 uid 放回」那个按钮，漏在外面就成了点了没反应的死按钮
+  if (data === 'sl:0' || data === 'sl:find' || data.startsWith('sl:p:') || data.startsWith('sl:ok:')
       || data.startsWith('sl:u:') || data.startsWith('sl:no:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
       await answerCallback(env, cq.id, '这不是给你点的');
@@ -6795,6 +6796,17 @@ async function handleCallback(cq, env) {
   }
 
   // 多平台作者：点「XX二改版」先开他自己的面板，按平台列按钮，只有点的人看得见
+  // 点的是哪张卡？三种情况得分开处理，弄错就会「点了没反应」：
+  //   ① 他点的是「仅你可见」的卡：能原地换，换的就是他眼前这张
+  //   ② 他点的是群里那张公开菜单卡（置顶那种）：那张一改全群都变，绝不能动 —— 只能给他新发一张
+  //   ③ 回调里两样都没有（老客户端/卡已过期）：退回按上次记的位置改
+  const cardHint = (message) => {
+    const cm = message || {};
+    if (Number(cm.ephemeral_message_id) > 0) return Number(cm.ephemeral_message_id);
+    if (Number(cm.message_id) > 0) return -1;
+    return 0;
+  };
+
   if (data.startsWith('p:mods:')) {
     const slotKey = data.split(':')[2];
     const panel = await modifiedAuthorPanel(env, slotKey);
@@ -6807,7 +6819,7 @@ async function handleCallback(cq, env) {
     if (chat && chat.type === 'private') {
       await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
     } else if (chat && chat.id) {
-      await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
+      await replyGroupCard(env, chat.id, userId, card, cardHint(cq.message));
     } else {
       await sendMessage(env, String(userId), text, false, null, kb);
     }
@@ -6828,7 +6840,7 @@ async function handleCallback(cq, env) {
     if (chat && chat.type === 'private') {
       await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
     } else if (chat && chat.id) {
-      await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
+      await replyGroupCard(env, chat.id, userId, card, cardHint(cq.message));
     } else {
       await sendMessage(env, String(userId), text, false, null, kb);   // 连群 id 都没记住：退私聊，别静默丢掉
     }
@@ -7536,7 +7548,7 @@ async function handleCallback(cq, env) {
       return;
     }
     const sentPrivate = await sendDonate(env, String(userId), null);
-    const ephHint = (cq.message || {}).ephemeral_message_id;
+    const ephHint = cardHint(cq.message);
     if (sentPrivate) {
       await replyGroupCard(env, chat.id, userId, { text: DONATE_DM_OK, kb: PANEL_KEYBOARD }, ephHint);
       await answerCallback(env, cq.id, '已私发');
@@ -7557,7 +7569,7 @@ async function handleCallback(cq, env) {
 
   // 群内这张卡是 ephemeral：只有他一个人看得见，所以能就地翻，不打扰别人。
   // 回调偶尔不带 message（老客户端，或者那张卡已经被顶掉了），用上次发卡时记下的位置顶上，不花 KV
-  await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
+  await replyGroupCard(env, chat.id, userId, card, cardHint(cq.message));
   await answerCallback(env, cq.id, null);
 }
 
@@ -7674,7 +7686,24 @@ function ephCardKey(chatId, uid) {
  */
 async function replyGroupCard(env, chatId, uid, card, ephIdHint = 0) {
   const placeKey = ephCardKey(chatId, uid);
-  const ephId = Number(ephIdHint) || ephMemoGet(placeKey) || Number(await recall(placeKey)) || 0;
+  const hint = Number(ephIdHint) || 0;
+  // 负数 = 他是从群里那张公开卡点进来的：那张卡不能改（改全群都变），旧的那张只对他可见的卡
+  // 也不再翻出来给他看 —— 他要的是「现在这张卡」，所以新发一张，并把上一张删掉，屏幕上仍然只有一张
+  if (hint < 0) {
+    const stale = ephMemoGet(placeKey) || Number(await recall(placeKey)) || 0;
+    const fresh = Number(await sendEphemeral(env, chatId, uid, card.text, card.kb)) || 0;
+    if (fresh) {
+      if (fresh > 1) {
+        ephMemoSet(placeKey, fresh);
+        await rememberValue(placeKey, fresh, EPH_CARD_TTL);
+        if (stale > 1) await deleteEphemeralCard(env, chatId, uid, stale);
+      }
+      return 'new';
+    }
+    await sendMessage(env, String(uid), card.text, false, null, card.kb);
+    return 'dm';
+  }
+  const ephId = hint > 0 ? hint : (ephMemoGet(placeKey) || Number(await recall(placeKey)) || 0);
   if (ephId && await editEphemeralCard(env, chatId, uid, ephId, card.text, card.kb)) {
     ephMemoSet(placeKey, ephId);
     await rememberValue(placeKey, ephId, EPH_CARD_TTL);
