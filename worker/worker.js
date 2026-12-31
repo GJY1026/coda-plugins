@@ -3608,6 +3608,8 @@ async function tgCall(env, method, payload) {
  * 能说话、能发文件、能发贴纸和投票、能出链接预览；拉人、置顶、改群资料、管理话题一律没有。
  */
 const MEMBER_RIGHTS = {
+  // 群主定的档：只留「发送消息 / 发送媒体文件 / 添加成员」这三行是开的，
+  // 其余全关（贴纸和 GIF、投票、链接预览、置顶、编辑成员标签、创建话题、改群资料）。
   can_send_messages: true,
   can_send_audios: true,
   can_send_documents: true,
@@ -3615,11 +3617,11 @@ const MEMBER_RIGHTS = {
   can_send_videos: true,
   can_send_video_notes: true,
   can_send_voice_notes: true,
-  can_send_polls: true,
-  can_send_other_messages: true,
-  can_add_web_page_previews: true,
+  can_invite_users: true,
+  can_send_polls: false,
+  can_send_other_messages: false,
+  can_add_web_page_previews: false,
   can_change_info: false,
-  can_invite_users: false,
   can_pin_messages: false,
   can_manage_topics: false,
 };
