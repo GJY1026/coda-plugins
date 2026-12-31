@@ -76,6 +76,8 @@ const PANEL_TTL = 1 * 60 * 1000;              // 公开面板活 1 分钟（cron
 // 按钮组：动能自己走，别让人记指令
 // 所有群友卡的「回去」都长这一样：一级卡底部一行回菜单，二级卡先回上一级、再回菜单
 const BACK_ROW = [{ text: '🏠 回菜单', callback_data: 'p:help' }];
+// 管理员卡办完事也别把键盘清空 —— 结果留在卡上看，但得能回面板
+const ADMIN_BACK_ROW = [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }];
 
 const PANEL_KEYBOARD = {
   inline_keyboard: [
@@ -840,7 +842,7 @@ function sweepClearConfirm() {
     kb: {
       inline_keyboard: [[
         { text: '🧹 确认清空', callback_data: 'ub:clear' },
-        { text: '⬅️ 算了', callback_data: 'c:list' },
+        { text: '⬅️ 算了，回清单', callback_data: 'c:sweep' },
       ]],
     },
   };
@@ -854,15 +856,15 @@ async function cmdButton(env, cq, adminChat, data) {
   const key = data.startsWith('c:') ? data.slice(2) : data.slice(3);
 
   if (key === 'list') {
-    await sendMessage(env, adminChat, adminCmdText(), false, null, adminCmdKeyboard(await intakePaused(env)));
+    await swapPanel(env, cq, adminChat, adminCmdText(), adminCmdKeyboard(await intakePaused(env)));
     return;
   }
   if (key === 'source') {
-    await sendMessage(env, adminChat, await sourceText(), false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, await sourceText(), await backKb(env));
     return;
   }
   if (key === 'install') {
-    await sendMessage(env, adminChat, installText(), false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, installText(), await backKb(env));
     return;
   }
   if (key === 'log') {
@@ -874,35 +876,35 @@ async function cmdButton(env, cq, adminChat, data) {
     return;
   }
   if (key === 'welcome') {
-    await sendMessage(env, adminChat, welcomeText(), false, null, PANEL_KEYBOARD);
+    await swapPanel(env, cq, adminChat, welcomeText(), PANEL_KEYBOARD);
     return;
   }
   if (key === 'white') {
-    await sendMessage(env, adminChat, await whiteListText(env), false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, await whiteListText(env), await backKb(env));
     return;
   }
   if (key === 'sweep') {
     const list = await sweepRead(env);
     if (!list.length) {
-      await sendMessage(env, adminChat, [
+      await swapPanel(env, cq, adminChat, [
         '📋 待封清单是空的。',
         '',
         '把群里要清的人的消息「多选转发」到我这儿，转一条就够，我认得出是谁；转完回这里看名单。',
-      ].join('\n'), false, null, await backKb(env));
+      ].join('\n'), await backKb(env));
       return;
     }
-    await sendMessage(env, adminChat, sweepCard(list), false, null, SWEEP_KEYBOARD);
+    await swapPanel(env, cq, adminChat, sweepCard(list), SWEEP_KEYBOARD);
     return;
   }
   if (key === 'banclear') {
     const card = sweepClearConfirm();
-    await sendMessage(env, adminChat, card.text, false, null, card.kb);
+    await swapPanel(env, cq, adminChat, card.text, card.kb);
     return;
   }
   if (key === 'gate') {
     const on = await gateEnabled(env);
     const kickNow = await gateKickEnabled(env);
-    await sendMessage(env, adminChat, await gateStatusText(env, on, kickNow), false, null, gatePanelKb(on, kickNow));
+    await swapPanel(env, cq, adminChat, await gateStatusText(env, on, kickNow), gatePanelKb(on, kickNow));
     return;
   }
   if (key === 'spamon' || key === 'spamoff') {
@@ -910,25 +912,25 @@ async function cmdButton(env, cq, adminChat, data) {
     const switched = await spamSwitch(env, toOff);
     if (!switched) {
       // 写不进 KV 就别嘴上说「已关」——最危险的一种撒谎
-      await sendMessage(env, adminChat, '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, spamKb(await spamOff(env)));
+      await swapPanel(env, cq, adminChat, '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', spamKb(await spamOff(env)));
       return;
     }
-    await sendMessage(env, adminChat, await spamStatusText(env), false, null, spamKb(toOff));
+    await swapPanel(env, cq, adminChat, await spamStatusText(env), spamKb(toOff));
     return;
   }
   if (key === 'banhelp') {
-    await sendMessage(env, adminChat, sweepHelpText(), false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, sweepHelpText(), await backKb(env));
     return;
   }
   if (key === 'clear') {
     await sweepWrite(env, []);
-    await sendMessage(env, adminChat, '🧹 清单已清空，没有封任何人。', false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, '🧹 清单已清空，没有封任何人。', await backKb(env));
     return;
   }
 
   // 剩下的是「要你补一句」的：给中文说明卡，不假装能替你点名
   const hint = adminCmdHintText(key);
-  await sendMessage(env, adminChat, hint.text, false, null, hint.kb);
+  await swapPanel(env, cq, adminChat, hint.text, hint.kb);
 }
 
 /**
@@ -6858,7 +6860,7 @@ async function handleCallback(cq, env) {
 
     if (act === 'n') {
       await answerCallback(env, cq.id, '已忽略，源没动');
-      await editCard(env, cardChat, cardId, `${base}\n\n🚫 已忽略，插件源没有变化。`, { inline_keyboard: [] });
+      await editCard(env, cardChat, cardId, `${base}\n\n🚫 已忽略，插件源没有变化。`, { inline_keyboard: [ADMIN_BACK_ROW] });
       if (item) {
         try {
           await env.STATS.delete(`review:${uid}`);
@@ -6875,7 +6877,7 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这条记录过期了');
       await editCard(env, cardChat, cardId,
         `${base}\n\n⌛ 这条记录过期了（超过 7 天，或者当时没存进 KV），让他再发一次。`,
-        { inline_keyboard: [] });
+        { inline_keyboard: [ADMIN_BACK_ROW] });
       return;
     }
 
@@ -6890,8 +6892,8 @@ async function handleCallback(cq, env) {
     // 收下之后按钮就撤掉（只留「打开原消息」），免得手抖点两下重复入库
     const keepLink = messageLink(item.chatId, item.messageId, item.threadId);
     const keepKeyboard = keepLink
-      ? { inline_keyboard: [[{ text: '🔗 打开原消息', url: keepLink }]] }
-      : { inline_keyboard: [] };
+      ? { inline_keyboard: [[{ text: '🔗 打开原消息', url: keepLink }], ADMIN_BACK_ROW] }
+      : { inline_keyboard: [ADMIN_BACK_ROW] };
     const doneText = `${base}\n\n✅ 已交后台写进源，大约 20～30 秒清单就更新，写入结果会另外发一条给你。`;
     if (res.ok) {
       // 从 /待审 列表点的按钮没有卡片可改，就另发一条，别让人以为没反应
@@ -7318,12 +7320,12 @@ async function handleCallback(cq, env) {
       return;
     }
     else if (action === 'preview') {
-      await sendMessage(env, adminChat, PREVIEW_TEXT, false, null, previewListKeyboard());
+      await swapPanel(env, cq, adminChat, PREVIEW_TEXT, previewListKeyboard());
       return;
     }
     else if (action === 'pin') {
       const report = await repostGroupEntry(env);
-      await sendMessage(env, adminChat, report, false, null, await backKb(env));
+      await swapPanel(env, cq, adminChat, report, await backKb(env));
       await answerCallback(env, cq.id, report.startsWith('📌') ? '已重发到群里' : '没发出去');
       return;
     }
@@ -7370,7 +7372,7 @@ async function handleCallback(cq, env) {
         await env.STATS.delete(MODIFIED_PLAT_KEY);
         done = true;
       } catch { done = false; }
-      await sendMessage(env, adminChat, done
+      await swapPanel(env, cq, adminChat, done
         ? [
           '↩️ 已全部恢复默认',
           '',
@@ -7379,7 +7381,7 @@ async function handleCallback(cq, env) {
           '',
           '（KV 有最长 60 秒的生效延迟，稍等一下就是新的了）',
         ].join('\n')
-        : '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', false, null, await backKb(env));
+        : '⚠️ 这次没改成（多半是 KV 写入额度今天用完），过一会儿再点一次。', await backKb(env));
       await answerCallback(env, cq.id, done ? '已恢复默认' : '没改成');
       return;
     }
@@ -7392,14 +7394,14 @@ async function handleCallback(cq, env) {
       } catch { written = false; }
       if (!written) {
         // 免费额度用完时 KV 写不进去。别嘴上说「已暂停」实际照转，直接说实话
-        await sendMessage(env, adminChat, [
+        await swapPanel(env, cq, adminChat, [
           '⚠️ 这次没改成功',
           '',
           '原因是云端的 KV 写入额度今天用完了（免费版每天 1000 次，UTC 0 点复位，约等于北京时间 08:00）。',
           toPause ? '所以收件还是正常状态，没暂停。' : '所以收件本来就是正常的，不用恢复。',
           '',
           '额度回来之后再点一次就好。',
-        ].join('\n'), false, null, await backKb(env));
+        ].join('\n'), await backKb(env));
         await answerCallback(env, cq.id, '额度用完，没改成');
         return;
       }
@@ -7409,7 +7411,7 @@ async function handleCallback(cq, env) {
           '恢复点面板最下面「▶️ 恢复收件」。',
           '注意：暂停期间发来的包不会自动补，恢复后让对方重发一次。'].join('\n')
         : ['▶️ 收件已恢复', '', '群里再有人投稿，会照常转发、核对、更新源。'].join('\n');
-      await sendMessage(env, adminChat, text, false, null, adminKeyboard(toPause));
+      await swapPanel(env, cq, adminChat, text, adminKeyboard(toPause));
       await answerCallback(env, cq.id, toPause ? '已暂停收件' : '已恢复收件');
       return;
     }
@@ -7426,7 +7428,7 @@ async function handleCallback(cq, env) {
       return;
     }
     else if (action === 'ghfail') {
-      await sendMessage(env, adminChat, await githubFailText(env), false, null, RUN_KEYBOARD);
+      await swapPanel(env, cq, adminChat, await githubFailText(env), RUN_KEYBOARD);
       await answerCallback(env, cq.id, null);
       return;
     }
@@ -7440,7 +7442,7 @@ async function handleCallback(cq, env) {
       const posted = await postAppealNotice(env);
       await answerCallback(env, cq.id, posted ? '已在群里发了' : '没发出去');
       if (!posted) {
-        await sendMessage(env, adminChat, '⚠️ 那条群消息没发出去（可能没发消息权限，或群 ID 不对）。过一会儿再点一次。', false, null, await backKb(env));
+        await swapPanel(env, cq, adminChat, '⚠️ 那条群消息没发出去（可能没发消息权限，或群 ID 不对）。过一会儿再点一次。', await backKb(env));
       }
       return;
     }
@@ -7453,7 +7455,7 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '正在导出…');
       const dump = await spamCasesCsv(env);
       if (!dump.count) {
-        await sendMessage(env, adminChat, '📤 现在没有可导出的处罚记录（档案只留 30 天，过期的已经清掉了）。', false, null, await backKb(env));
+        await swapPanel(env, cq, adminChat, '📤 现在没有可导出的处罚记录（档案只留 30 天，过期的已经清掉了）。', await backKb(env));
         return;
       }
       const stamp = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -7462,7 +7464,7 @@ async function handleCallback(cq, env) {
         `📤 处罚记录 ${dump.count} 条${dump.truncated ? '（KV 一次最多列 200 条，可能没导全）' : ''}`,
       );
       if (!sent) {
-        await sendMessage(env, adminChat, '⚠️ 文件没发出去（Telegram 接口报错），过一会儿再点一次。', false, null, await backKb(env));
+        await swapPanel(env, cq, adminChat, '⚠️ 文件没发出去（Telegram 接口报错），过一会儿再点一次。', await backKb(env));
       }
       return;
     }
@@ -7509,11 +7511,11 @@ async function handleCallback(cq, env) {
         : '⚠️ 没启动成功（GitHub 令牌或工作流有问题），点「🩺 自检」看一眼。';
     }
     if (!body) {
-      await sendMessage(env, adminChat, await adminPanelText(env), false, null, await backKb(env));
+      await swapPanel(env, cq, adminChat, await adminPanelText(env), await backKb(env));
       await answerCallback(env, cq.id, '这个按钮过期了，面板已重发');
       return;
     }
-    await sendMessage(env, adminChat, body, false, null, await backKb(env));
+    await swapPanel(env, cq, adminChat, body, await backKb(env));
     return;
   }
 
@@ -8181,6 +8183,8 @@ const SWEEP_KEYBOARD = {
   inline_keyboard: [
     [{ text: '🚫 全部封禁', callback_data: 'sw:all' }],
     [{ text: '🗑 清空清单', callback_data: 'sw:clear' }],
+    // 这张卡以前点进来只能「全封 / 清空」，看完了回不去，只能重敲命令
+    [{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }],
   ],
 };
 
@@ -8823,13 +8827,13 @@ async function handleSweepCallback(cq, env) {
   if (data.startsWith('sw:clear')) {
     await sweepWrite(env, []);
     await answerCallback(env, cq.id, '已清空');
-    if (messageId) await editCard(env, chatId, messageId, '清单已清空，没有封任何人。', { inline_keyboard: [] });
+    if (messageId) await editCard(env, chatId, messageId, '清单已清空，没有封任何人。', { inline_keyboard: [ADMIN_BACK_ROW] });
     return;
   }
 
   if (!list.length) {
     await answerCallback(env, cq.id, '清单已经空了');
-    if (messageId) await editCard(env, chatId, messageId, '清单已空，没有可封的账号。', { inline_keyboard: [] });
+    if (messageId) await editCard(env, chatId, messageId, '清单已空，没有可封的账号。', { inline_keyboard: [ADMIN_BACK_ROW] });
     return;
   }
 
@@ -8855,7 +8859,7 @@ async function handleSweepCallback(cq, env) {
     if (failed.length > 10) lines.push(`… 还有 ${failed.length - 10} 个留在清单里`);
   }
   const text = lines.join('\n');
-  if (messageId) await editCard(env, chatId, messageId, text, { inline_keyboard: [] });
+  if (messageId) await editCard(env, chatId, messageId, text, { inline_keyboard: [ADMIN_BACK_ROW] });
   else await sendMessage(env, chatId, text);
 }
 
