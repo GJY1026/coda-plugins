@@ -76,6 +76,8 @@ const PANEL_TTL = 1 * 60 * 1000;              // 公开面板活 1 分钟（cron
 // 按钮组：动能自己走，别让人记指令
 const PANEL_KEYBOARD = {
   inline_keyboard: [
+    // 卡是原地翻的（点一张换一张，不新发），所以必须留一条回菜单的路，否则进了子卡回不去
+    [{ text: '🗂 回到菜单', callback_data: 'p:help' }],
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', callback_data: 'p:audio' }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
     [{ text: '📢 关于 CarPlay', callback_data: 'p:carplay' }, { text: '📢 关于灵动岛', callback_data: 'p:island' }],
@@ -5935,7 +5937,7 @@ async function aiLineBlocked(env, chat, message, from, reason, deleteIt = true) 
   const gone = deleteIt ? (mid ? await deleteMessage(env, chatId, mid) : false) : null;
   if (already) return true;
   const text = aiLineBlockedText(reason, gone);
-  // 群里那张 ephemeral 只有他本人看得见，且删不掉（message_id 恒为 0），发出去就算完
+  // 群里那张 ephemeral 只有他本人看得见（message_id 恒为 0，要删得走 deleteEphemeralMessage），发出去就算完
   if (await sendEphemeral(env, chatId, uid, text)) return true;
   // 退回私聊的那条能删，就只留一分钟
   const dm = await sendMessage(env, String(uid), text, false, null, null);
@@ -6075,10 +6077,14 @@ async function publishPublicPanel(env, message) {
   if (!panelPubTake(from.id)) return false;
 
   // 只发给他一个人看（ephemeral）：群里不出现半截对话，零 KV 写、零 cron 扫描。
-  // 注意：ephemeral 消息的 message_id 恒为 0，ephemeral_message_id 删不了（实测 400 not found），
-  // 所以这张卡没法排进待删队列；它本来就只对他可见，不占群里的位置，也就不必删
+  // 这种消息的 message_id 恒为 0，删它得用 deleteEphemeralMessage（普通 deleteMessage 会 400），
+  // 但它本来就只对他可见、不占群里的位置，所以不排进待删队列；
+  // 只把 ephemeral_message_id 记进边缘缓存，接下来点按钮就能在同一张卡上原地翻（见 ephCardKey）
   const shown = await sendEphemeral(env, chat.id, from.id, PUBLIC_PANEL_TEXT, PANEL_KEYBOARD);
-  if (shown) return true;
+  if (shown) {
+    if (Number(shown) > 1) await rememberValue(ephCardKey(chat.id, from.id), Number(shown), EPH_CARD_TTL);
+    return true;
+  }
 
   // 万一这个群拿不到 ephemeral，退回公开面板，照旧一分钟连 @ 一起消失
   const msgId = await sendMessage(env, chat.id, PUBLIC_PANEL_TEXT_PUB, false, message.message_id || null, PANEL_KEYBOARD);
@@ -7530,12 +7536,15 @@ async function handleCallback(cq, env) {
   }
 
   if (chat.type === 'private') {
-    await sendMessage(env, String(chat.id), card.text, false, null, card.kb);
+    // 私聊也是原地改：连点几下只留一张卡，屏幕不被一叠历史卡糊住
+    await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
     await answerCallback(env, cq.id, null);
     return;
   }
-  const ok = await sendEphemeral(env, chat.id, userId, card.text, card.kb);
-  if (!ok) await sendMessage(env, String(userId), card.text, false, null, card.kb);
+
+  // 群内这张卡是 ephemeral：只有他一个人看得见，所以能就地翻，不打扰别人。
+  // 回调偶尔不带 message（老客户端，或者那张卡已经被顶掉了），用上次发卡时记下的位置顶上，不花 KV
+  await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
   await answerCallback(env, cq.id, null);
 }
 
@@ -7544,9 +7553,13 @@ const HINT_LINGER = 20;
 /**
  * 群内「只有他自己看得到」的消息（Bot API 10.2 的 ephemeral message）。
  * 机器人是群管理员，所以随时可发，不要求他刚点过按钮。
+ *
+ * 返回值：成功给 ephemeral_message_id（数字，>1），失败给 0。
+ * 老调用方都按真假判断（`if (await sendEphemeral(...))`），数字照样是真值。
+ * 极少数情况 Telegram 回了 200 却没带 id，那时给 1（只表示「发出去了」），别拿它去改卡。
  */
 async function sendEphemeral(env, chatId, userId, text, keyboard = null) {
-  if (!chatId || !userId) return false;
+  if (!chatId || !userId) return 0;
   const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -7561,20 +7574,102 @@ async function sendEphemeral(env, chatId, userId, text, keyboard = null) {
   const raw = await response.text();
   if (!response.ok) {
     console.error('ephemeral 发送失败', response.status, raw);
-    return false;
+    return 0;
   }
   try {
     const payload = JSON.parse(raw);
     if (payload && payload.ok === false) {
       console.error('ephemeral 被拒', payload.description || raw);
-      return false;
+      return 0;
     }
-    // ephemeral 消息在返回体里 message_id 恒为 0（真 id 在 ephemeral_message_id，但那个删不掉），
-    // 所以这里只能报个成功/失败，别指望拿它去安排删除
-    return true;
+    // 这种消息的 message_id 恒为 0，真身是 ephemeral_message_id。
+    // 改它、删它都得连 receiver_user_id 一起给，所以两个值都要留着。
+    const result = (payload && payload.result) || {};
+    return Number(result.ephemeral_message_id) || 1;
   } catch {
-    return true;
+    return 1;
   }
+}
+
+/**
+ * 原地改一条已有的 ephemeral 卡（官方专用方法，Bot API 10.2 起）。
+ * 注意：这不是 editMessageText——那个按 message_id 找消息，而 ephemeral 的 message_id 恒为 0，
+ * 拿 0 去改必然 400。改这条必须给齐 chat_id + receiver_user_id + ephemeral_message_id。
+ * 卡过期、被顶掉、或他刚换了设备时可能改不动，调用方要留一条「发新的」的退路。
+ */
+async function editEphemeralCard(env, chatId, uid, ephId, text, keyboard) {
+  if (!chatId || !uid || !ephId) return false;
+  const body = {
+    chat_id: chatId,
+    receiver_user_id: uid,
+    ephemeral_message_id: ephId,
+    text,
+    link_preview_options: { is_disabled: true },
+  };
+  if (keyboard !== undefined && keyboard !== null) body.reply_markup = keyboard;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/editEphemeralMessageText`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    console.error('editEphemeralMessageText 失败', response.status, await response.text());
+    return false;
+  }
+  return true;
+}
+
+/** 撤掉一条 ephemeral 卡（官方专用方法）。普通 deleteMessage 删不掉它，会 400 message not found */
+async function deleteEphemeralCard(env, chatId, uid, ephId) {
+  if (!chatId || !uid || !ephId) return false;
+  const response = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/deleteEphemeralMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, receiver_user_id: uid, ephemeral_message_id: ephId }),
+  });
+  if (!response.ok) {
+    console.error('deleteEphemeralMessage 失败', response.status, await response.text());
+    return false;
+  }
+  return true;
+}
+
+/** 记住「某人在某个群里的那张卡」在哪，好让下次点按钮原地改它（边缘缓存，零 KV） */
+const EPH_CARD_PREFIX = 'ephcard:';
+const EPH_CARD_TTL = 15 * 60;
+function ephCardKey(chatId, uid) {
+  return `${EPH_CARD_PREFIX}${chatId}:${uid}`;
+}
+
+/**
+ * 群友点按钮后给他的那张卡：能在原地改就原地改，改不动才发新的。
+ * 一张卡从头翻到尾，群里就不会堆起一串「只有他一个人看得见」的历史卡。
+ * 返回 'edited' / 'new' / 'dm'，出问题时好定位走的是哪条路。
+ */
+async function replyGroupCard(env, chatId, uid, card, ephIdHint = 0) {
+  const placeKey = ephCardKey(chatId, uid);
+  const ephId = Number(ephIdHint) || Number(await recall(placeKey)) || 0;
+  if (ephId && await editEphemeralCard(env, chatId, uid, ephId, card.text, card.kb)) {
+    await rememberValue(placeKey, ephId, EPH_CARD_TTL);
+    return 'edited';
+  }
+  // 没卡可改（第一次点、卡过期了、换机房丢了位置）就发一张新的，顺手记下位置
+  const sent = Number(await sendEphemeral(env, chatId, uid, card.text, card.kb)) || 0;
+  if (sent) {
+    // 1 只代表「发出去了没带回 id」，那种别记，记了下次也改不动
+    if (sent > 1) await rememberValue(placeKey, sent, EPH_CARD_TTL);
+    return 'new';
+  }
+  await sendMessage(env, String(uid), card.text, false, null, card.kb);
+  return 'dm';
+}
+
+/** 私聊里的同类卡：私聊消息是真 id，直接 editMessageText 原地改，别刷屏 */
+async function replyPrivateCard(env, chatId, messageId, card) {
+  const mid = Number(messageId) || 0;
+  const edited = mid ? await editCard(env, String(chatId), mid, card.text, card.kb) : false;
+  if (!edited) await sendMessage(env, String(chatId), card.text, false, null, card.kb);
+  return edited ? 'edited' : 'new';
 }
 
 /** 删掉群里的一条消息（需要机器人是管理员且有删除消息权限） */
