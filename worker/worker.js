@@ -990,15 +990,22 @@ async function intakePaused(env) {
   try { return (await env.STATS.get('meta:intake')) === 'paused'; } catch { return false; }
 }
 
-// 面板上「待审 n 个」每次都是现数的：这个数字直接决定你去不去处理积压，
-// 宁可多花一次 list 额度，也不能让它停在半分钟前的样子（刚收下的投稿还写着「等你确认」）。
-// KV 的 list 额度是 1000 次/天，面板一天点不到 20 次，离上限很远。
+// 面板上「待审 n 个」要现数（决定你去不去处理积压），但不是每一下点击都得数：
+// 同一个 isolate 里 20 秒内复用上一次的结果，来回翻面板只花一次 list。
+// 20 秒也不会让「刚收下的投稿」卡在旧数字上，人眼根本分辨不出。
 async function panelReviewCount(env) {
   if (!env.STATS) return '';
+  // 连着点几下按钮不该每下都扫一遍：同一个 isolate 里 20 秒内用上一次的结果。
+  // 20 秒足够让「刚收下的投稿」出现在面板上，也挡住了来回翻面板时的重复 list（list 额度一天 1000）。
+  const now = Date.now();
+  const memo = panelReviewCount._memo;
+  if (memo && memo.env === env && now - memo.at < 20 * 1000) return memo.text;
   try {
     const res = await env.STATS.list({ prefix: 'review:', limit: 50 });
     const n = (res.keys || []).length;
-    return n ? (res.list_complete ? `${n} 个` : `${n}+ 个`) : '';
+    const text = n ? (res.list_complete ? `${n} 个` : `${n}+ 个`) : '';
+    panelReviewCount._memo = { env, at: now, text };
+    return text;
   } catch { return ''; }
 }
 
@@ -3587,32 +3594,45 @@ async function spamStrikeCount(env, chatId, uid) {
 }
 
 async function spamAddStrike(env, chatId, uid, eventId) {
-  const before = await spamStrikeCount(env, chatId, uid);
+  const prefix = spamStrikePrefix(chatId, uid);
   const stamp = `${eventId || 'e'}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   try {
-    await env.STATS.put(`${spamStrikePrefix(chatId, uid)}${stamp}`, '1', { expirationTtl: SPAM_STRIKE_TTL });
+    await env.STATS.put(prefix + stamp, '1', { expirationTtl: SPAM_STRIKE_TTL });
   } catch (error) {
+    // 写不进去也把这次算上，别让阈值当场失灵
     console.error('记违规次数失败', error && error.message);
-    return before + 1;   // 写不进去也把这次算上，别让阈值当场失灵
   }
-  // 写后重数一次（同一机房立即可见）；看不见就退回「原来 + 1」
-  const after = await spamStrikeKeys(env, chatId, uid);
-  return Math.max(before + 1, after.length);
+  // 只数一次：写完直接数，key 里有本条就算进去了；没看见（跨机房还没同步）就把本条补上。
+  // 以前是「数一次 → 写 → 再数一次」，多花的那次 list 换来的结论和这一次完全一样。
+  let keys = await spamStrikeKeys(env, chatId, uid);
+  // 「除了本条这次、一条别的记录都没有」才可能是升级前的老数字：这时才去看一眼老 key。
+  // 这个判断得排除刚写进去的那条，否则写完就有 key 了，老记录永远迁不过来。
+  if (!keys.filter((k) => k !== prefix + stamp).length) {
+    // 升级前攒成一个数字的老记录：只在别的记录一条都没有时迁一次，正常人不走这一步
+    try {
+      const legacy = Number(await env.STATS.get(spamStrikeKey(chatId, uid))) || 0;
+      const n = Math.min(legacy, 9);
+      if (n > 0) {
+        for (let i = 0; i < n; i += 1) {
+          await env.STATS.put(`${prefix}legacy${i}`, '1', { expirationTtl: SPAM_STRIKE_TTL });
+        }
+        await env.STATS.delete(spamStrikeKey(chatId, uid));
+        keys = await spamStrikeKeys(env, chatId, uid);
+      }
+    } catch { /* 迁不动就按本条算第一次 */ }
+  }
+  const seen = keys.some((k) => k === prefix + stamp);
+  return keys.length + (seen ? 0 : 1);
 }
 
 /** 管理员点「这条其实是误删」时把次数退回去，别让一次误判把人送上断头台 */
 async function spamReduceStrike(env, chatId, uid) {
-  let keys = await spamStrikeKeys(env, chatId, uid);
-  if (!keys.length) {
-    const left = await spamStrikeCount(env, chatId, uid);
-    keys = await spamStrikeKeys(env, chatId, uid);
-    if (!keys.length) return Math.max(0, left);
-  }
-  if (keys.length) {
-    // 退掉最早记的那一条（key 名里带时间，但顺序不重要，删一条就少一次）
-    try { await env.STATS.delete(keys[0]); } catch { /* 写不进去就算了，下次再点 */ }
-  }
-  return spamStrikeCount(env, chatId, uid);
+  const keys = await spamStrikeKeys(env, chatId, uid);
+  // 本来就没记过就退无可退，别再为了一个 0 连数两遍
+  if (!keys.length) return 0;
+  // 退掉最早记的那一条（key 名里带时间，但顺序不重要，删一条就少一次）
+  try { await env.STATS.delete(keys[0]); } catch { /* 删不掉就算了，下次再点 */ }
+  return Math.max(0, keys.length - 1);
 }
 
 /** 封号 / 自愈之后把一个人的违规记录整批清掉 */
