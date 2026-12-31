@@ -2216,7 +2216,9 @@ async function diagText(env) {
   if (mirror.value !== null && mirror.value !== undefined) lines.push(`✅ 清单镜像：${mirror.value} 个插件 · ${mirror.ms}ms`);
   else lines.push(`⚠️ 清单镜像：读不到 · ${mirror.error} · 群友先用 GitHub 主地址也能装`);
 
-  // KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读。
+  // 自检的「写探」一天只做一次：记下是哪天探过（北京日），别每次都烧 1 写 1 删
+const KV_PROBE_DAY_KEY = 'meta:kv_probe_day';
+// KV 当天还剩多少写：Actions 每小时把 Cloudflare 的统计写进 meta:kv_usage，这里只读。
   // 先读它：下面的写探测本身要花掉一次写额度，余额快见底时不该让「自检」替谁烧掉最后一次。
   const usage = await timed(async () => {
     const raw = await env.STATS.get('meta:kv_usage');
@@ -2230,18 +2232,30 @@ async function diagText(env) {
     : null;
 
   // 5) KV 读写（钩子状态、群 chat_id 缓存靠它）
+  // 写探一次要花「1 写 + 1 删」，而写额度一天只有 1000。改成**每天只真写探一次**：
+  // 当天第一次自检验到写，之后自检只验读（读额度 10 万，随便读）。
+  // 写权限真坏了也不会漏掉：业务里每次写失败都会抛错进日志，不用靠自检替谁烧额度。
   const skipKvWrite = leftWrites !== null && leftWrites <= 20;
-  const kv = skipKvWrite ? { value: null, ms: 0, skipped: true } : await timed(async () => {
+  const kvDay = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  let kvProbedDay = '';
+  try { kvProbedDay = String((await env.STATS.get(KV_PROBE_DAY_KEY)) || ''); } catch { /* 读不到就当没探过 */ }
+  const wantWriteProbe = !skipKvWrite && kvProbedDay !== kvDay;
+  const kv = await timed(async () => {
     if (!env.STATS) throw new Error('没绑 KV');
+    if (!wantWriteProbe) return 'ok';        // 只验读：绑定在、能读到东西就算通
     const key = `diag:${Date.now()}`;
     await env.STATS.put(key, 'ok', { expirationTtl: 60 });
     const back = await env.STATS.get(key);
     await env.STATS.delete(key);
+    try { await env.STATS.put(KV_PROBE_DAY_KEY, kvDay, { expirationTtl: 2 * 24 * 3600 }); } catch { /* 记不上就下次再探 */ }
     return back;
   });
-  if (kv.skipped) {
+  if (skipKvWrite) {
     lines.push(`⚠️ KV 读写：这次没探写 · 今天只剩 ${leftWrites} 次写，探一次就少一次 · 读不受影响`);
-  } else if (kv.value === 'ok') lines.push(`✅ KV 读写：正常 · ${kv.ms}ms`);
+  } else if (kv.value === 'ok') {
+    lines.push(wantWriteProbe ? `✅ KV 读写：正常 · ${kv.ms}ms（今天的写探已经做过，今天不再花写额度）`
+      : `✅ KV 读：正常 · ${kv.ms}ms · 写今天探过了 · 省额度不再重探`);
+  }
   else if (/limit exceeded|quota/i.test(String(kv.error || ''))) {
     lines.push('⚠️ KV 读写：写额度今天用完了 · 免费版每天 1000 次写 · UTC 0 点重置');
     lines.push('ℹ️ KV 读写：读不受影响 · 少量记账写不进 · 机器人照常回消息');
