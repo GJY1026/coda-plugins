@@ -4038,7 +4038,14 @@ async function spamBanNow(env, chat, message) {
   const uid = Number((message.from || {}).id);
   if (!uid || !chat || !chat.id) return null;
   const banned = await tgCall(env, 'banChatMember', { chat_id: chat.id, user_id: uid, revoke_messages: true });
-  if (banned) await spamClearStrike(env, chat.id, uid);
+  if (banned) {
+    await spamClearStrike(env, chat.id, uid);
+    // 判死档封掉的人顺手进黑名单：以前只有群主点「以后自动删此人」才记，
+    // 结果封过的号被放回来、或者换个邀请链接进来，还得从头再判断一遍
+    // （2026-12-31 那波「已销号用户」就是封了又来、来了又发）。
+    // 每人 1 次写；进群时一旦命中黑名单，handleChatMember 一句话都不听直接再封。
+    await spamAddBlock(env, uid);
+  }
   return { count: 1, kicked: banned, limit: 1, banned: true };
 }
 
@@ -4314,14 +4321,15 @@ function spamRules(text, newbie, nameHit = '', foreignText = false) {
   // 黑产变体词（微支/加微/代收付/卡商）：配上收益话术或 @ 一个人就判死；提问语气放过
   if (SPAM_BLACK_WORD.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)
     && (SPAM_SCAM_EARN.test(flat) || (SPAM_AT.test(text) && !SPAM_ASKING.test(flat)))) {
-    return { level: 'hard', reason: '黑产引流话术' };
+    // 一票封：本群是聊音乐插件的，没人会拿 @ 一个人讲「稳定赚过仟」「加微日结」
+    return { level: 'hard', reason: '黑产引流话术', banNow: true };
   }
   // 结构特征：一条短句、只 @ 一个人、讲「稳定赚多少」，而且整条不提插件/音乐这些本群的东西。
   // 词表天天被改一个字就绕过去，但结构很难改——拉人赚钱的文案总是短、总是 @ 一个人、总不提插件。
   const compactText = flat.replace(/[\s,，.。!！?？~～、:：;；]+/g, '');
   if (compactText.length > 0 && compactText.length <= 42
     && SPAM_AT.test(text) && SPAM_SCAM_EARN.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)) {
-    return { level: 'hard', reason: '收益诱导 + 只 @ 一个人' };
+    return { level: 'hard', reason: '收益诱导 + 只 @ 一个人', banNow: true };
   }
   // 组合特征：币圈/收益 + 金额或 @账号。兑换类广告没有链接、不写「日赚」，单靠硬词永远漏
   if (SPAM_CRYPTO.test(flat) && (SPAM_MONEY.test(flat) || SPAM_GROW.test(flat) || SPAM_AT.test(text))) {
