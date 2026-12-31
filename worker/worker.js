@@ -3985,8 +3985,8 @@ async function spamNoteNoPerm(env) {
   );
 }
 
-async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
-  if (!env.ADMIN_CHAT_ID) return;
+/** 单条处置卡的正文（原样保留，供第一条/非合并路径用） */
+function spamCardText(message, verdict, deleted) {
   const from = message.from || {};
   const who = from.username ? `@${from.username}` : (from.first_name || '某人');
   const body = spamText(message).slice(0, 300) || '（无文字，可能只有图片）';
@@ -3996,18 +3996,23 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
     `为什么：${verdict.reason || '黑名单'}`,
   ];
   if (verdict.strike) {
-    const s = verdict.strike;
-    if (s.note) lines.push(s.note);
-    else if (s.banned) lines.push('处置：已删消息 + 已封号（不再放回来）');
-    else lines.push(s.kicked
-      ? `次数：累计第 ${s.count} 次 —— 已踢出群`
-      : `次数：累计第 ${s.count}/${s.limit} 次（满 ${s.limit} 次自动踢）`);
+    const st = verdict.strike;
+    if (st.note) lines.push(st.note);
+    else if (st.banned) lines.push('处置：已删消息 + 已封号（不再放回来）');
+    else lines.push(st.kicked
+      ? `次数：累计第 ${st.count} 次 —— 已踢出群`
+      : `次数：累计第 ${st.count}/${st.limit} 次（满 ${st.limit} 次自动踢）`);
   }
   if (verdict.ai === true) lines.push('模型：也判成广告');
   if (verdict.ai === false) lines.push('模型：觉得是正常消息');
   if (verdict.told === true) lines.push('告知：已单独告诉他一句（群里只有他能看到）');
   else if (verdict.told === false) lines.push('告知：没递到他手里（多半已经不在群里了）');
   lines.push(`内容：${body}`);
+  return lines.join('\n');
+}
+
+function spamCardKeyboard(chat, message, deleted) {
+  const from = message.from || {};
   const rows = [];
   if (deleted && message.message_id) {
     rows.push([{
@@ -4021,7 +4026,83 @@ async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
   if (from.id) tail.push({ text: '🚫 以后自动删此人', callback_data: `s:ban:${from.id}` });
   tail.push({ text: '✅ 不用管', callback_data: 's:ok' });
   rows.push(tail);
-  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, { inline_keyboard: rows }, true);
+  return { inline_keyboard: rows };
+}
+
+// 处置通知合并：同一个人连着处理几条（外语正文一票封最容易这样连发），
+// 以前每条一张卡，私聊两三分钟就被刷成一堵墙。现在 90 秒里只留一条消息，
+// 后续的往同一条里并（编辑那条消息，不新增、不弹通知）。
+const SPAM_DIGEST_TTL = 90 * 1000;
+const SPAM_DIGEST_MAX = 12;
+
+function spamDigestLine(message, verdict) {
+  const from = message.from || {};
+  const who = from.username ? `@${from.username}` : (from.first_name || '某人');
+  const st = verdict.strike || {};
+  const act = st.banned ? '已删+已封'
+    : (st.kicked ? '已删+踢出' : `已删·第 ${st.count || 1}/${st.limit || 1} 次`);
+  const body = spamText(message).slice(0, 36).replace(/\s+/g, ' ') || '（无文字）';
+  return `· ${who}（${from.id || '?'}）${verdict.reason || '广告'}｜「${body}」→ ${act}`;
+}
+
+function spamDigestText(items, total) {
+  const hidden = Math.max(0, total - items.length);
+  return [
+    `🧹 刚连着处理了 ${total} 条，合成一张给你看${hidden ? `（前 ${hidden} 条没列）` : ''}`,
+    '',
+    ...items.map((x) => x.line),
+    '',
+    '要复核：/unban 上面括号里的数字id（顺手给他 7 天名字豁免）；或把那条消息转发给我。',
+    '这张卡 90 秒内会继续更新，不再一条一张地弹你。',
+  ].join('\n');
+}
+
+async function spamDigestNotify(env, chat, message, verdict) {
+  const admin = String(env.ADMIN_CHAT_ID);
+  const key = `meta:spam_dg:${admin}`;
+  const now = Date.now();
+  let buf = null;
+  try {
+    const raw = await env.STATS.get(key);
+    buf = raw ? JSON.parse(raw) : null;
+  } catch { buf = null; }
+  const within = Boolean(buf && Array.isArray(buf.items) && now - Number(buf.at || 0) <= SPAM_DIGEST_TTL);
+  const prev = within ? buf.items : [];
+  const item = {
+    line: spamDigestLine(message, verdict),
+    text: spamCardText(message, verdict, true),
+    msgId: Number(message.message_id) || 0,
+    uid: Number((message.from || {}).id) || 0,
+  };
+  const items = prev.concat([item]).slice(-SPAM_DIGEST_MAX);
+  const total = within ? Number(buf.total || prev.length) + 1 : 1;
+  const save = async (msgId) => {
+    try {
+      await env.STATS.put(key, JSON.stringify({ at: now, msgId: Number(msgId) || 0, total, items }), { expirationTtl: 900 });
+    } catch { /* 记不上就退化成每条一张，不影响处置本身 */ }
+  };
+
+  // 第一条：还是原来那张单条卡（「这条其实是误删」这些按钮不能丢）
+  if (!within || !buf.msgId) {
+    const sent = await sendMessage(env, admin, item.text, false, null, spamCardKeyboard(chat, message, true), true);
+    await save(sent && sent !== true ? sent : 0);
+    return;
+  }
+
+  // 后面几条：编辑同一条消息，不新增、不弹新通知
+  const card = { inline_keyboard: [[{ text: '✅ 知道了', callback_data: 's:ok' }]] };
+  const edited = await editCard(env, admin, Number(buf.msgId), spamDigestText(items, total), card);
+  if (edited) { await save(buf.msgId); return; }
+  const sent = await sendMessage(env, admin, spamDigestText(items, total), false, null, card, true);
+  await save(sent && sent !== true ? sent : 0);
+}
+
+async function spamNotifyAdmin(env, chat, message, verdict, deleted) {
+  if (!env.ADMIN_CHAT_ID) return;
+  // 已删的处置走合并；「拿不准、没动」本来就有小时/条数节流，直接发
+  if (deleted) { await spamDigestNotify(env, chat, message, verdict); return; }
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), spamCardText(message, verdict, false), false, null,
+    spamCardKeyboard(chat, message, false), true);
 }
 
 // ---------------- 动手之前先跟本人说清楚 ----------------
@@ -5870,7 +5951,8 @@ async function handleCallback(cq, env) {
 
     if (action === 'ok') {
       if (cardChatId && cardMsgId) {
-        await editCard(env, cardChatId, cardMsgId, '✅ 放行了，原消息没动。', { inline_keyboard: [] });
+        // 合并卡和单条卡共用这个按钮：一句话收掉，别写「原消息没动」（被封的那批消息早就撤了）
+        await editCard(env, cardChatId, cardMsgId, '✅ 收到，这条/这批不再提醒。', { inline_keyboard: [] });
       }
       await answerCallback(env, cq.id, '好，放行');
       return;
