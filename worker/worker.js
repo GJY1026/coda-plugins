@@ -657,6 +657,7 @@ const ADMIN_CMDS = [
   {
     group: '处罚',
     items: [
+      { label: '📋 封禁记录', data: 'sl:0' },
       { label: '📤 导出处罚CSV', data: 'a:csv' },
       { label: '🗑 一键解封', data: 'a:unbanall' },
       { label: '📋 待封清单', data: 'c:sweep' },
@@ -4170,11 +4171,9 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
     lines.push('', '处理：这条删掉。');
   }
 
-  const tellTail = isJoinish || action === 'ban' || action === 'kick'
-    ? (plan.appealable === true
-      ? `这个群只聊 Coda。觉得是误封，直接私聊 @${BOT_USERNAME} 发一句「申诉」，我先把当初的判定理清再交给群主定。`
-      : '这个群只聊 Coda：招募、拉人、带单、导流到私聊一律不留。')
-    : '这里只聊 Coda：招募、拉人、带单、导流到私聊一律不留。';
+  // 群主要求：不管哪一档，都给一句申诉路子。以前「判死档」不给，本意是省噪声，
+  // 结果真被误判的人连门都摸不到 —— 现在一律告诉他可以申诉，接不接由我初审。
+  const tellTail = `这个群只聊 Coda。觉得自己是被误判，直接私聊 @${BOT_USERNAME} 发一句「申诉」：我先把当初的判定理清，判准了我直接放你回来，拿不准的交群主定。`;
   lines.push('', plan.tail || tellTail);
 
   const shown = await sendEphemeral(env, chat.id, target.id, lines.join('\n'));
@@ -4190,10 +4189,11 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
  * 会被机器人一言不发吞掉，等于没有申诉口子。所以按 reason 兜一层，老档案也受理。
  */
 function appealVerdictClosed(rec) {
+  // 群主要求「全部提示申诉」，所以这里不再拦任何一档：谁申诉过来我都接。
+  // 判得死不死交给下面的初审（appealTone）分档：拿准误封我直接放回，
+  // 看着判得没错我直接回绝并把话说清楚，拿不准的才进群主的待办。
   if (!rec) return false;
-  if (rec.appealable !== false) return false;
-  // 「同一批邀请链接」是洪水档的旧档案；简介放一次性私链是铁证档，别被这个词一起放进来
-  return !/外语昵称|名字就可疑|昵称|同一批邀请链接/.test(String(rec.reason || ''));
+  return false;
 }
 
 // ---------------- 误封申诉：他先找我，我再找你 ----------------
@@ -4214,12 +4214,14 @@ async function spamCaseSave(env, chat, target, plan, quote = '') {
     chat: Number(chat.id),
     at: Date.now(),
     action: plan.action || 'delete',
+    // 记名字：封禁记录点开要认得出是谁，否则一屏 uid 等于没记
+    name: target.username ? `@${target.username}` : String(target.first_name || '').slice(0, 24),
     reason: String(plan.reason || ''),
     quote: String(quote || '').slice(0, 200),
     count: Number(plan.count) || 0,
     limit: Number(plan.limit) || 0,
-    // 判死的那几档（硬特征、语种、黑名单、洪水、你亲手点的）不留申诉口子：
-    // 他自己发过来我也不接、不回，省得把「百分百确定」也拖进复核流程。
+    // 只当备注留着（哪些档本来就不该给口子）；申诉闸门已经改成全接，
+    // 接不接由初审分档决定，不再看这个字段。
     appealable: plan.appealable === true,
   };
   try {
@@ -4239,6 +4241,112 @@ async function spamCaseRead(env, uid) {
   } catch {
     return null;
   }
+}
+
+// ---------- 申诉待办：只喊一次，之后并进同一条消息 ----------
+// 群主明确说过「不想被频繁打扰」。所以第一次发一条，后面同一张卡原地更新条数；
+// 待办清空就把那张卡改成「清空了」，不删（删了会以为消息丢了）。
+async function appealPing(env, latestText = '', tone = null) {
+  if (!env.ADMIN_CHAT_ID || !env.STATS) return false;
+  const admin = String(env.ADMIN_CHAT_ID);
+  const rows = await appealLogAll(env);
+  const pending = rows.filter((r) => !/^(ok|no|auto-ok|auto-no)$/.test(String(r.state || 'pending')));
+  const key = `meta:appeal_ping:${admin}`;
+  let msgId = 0;
+  try { msgId = Number(await env.STATS.get(key)) || 0; } catch { msgId = 0; }
+
+  let text;
+  const kb = { inline_keyboard: [[
+    { text: '📋 打开申诉记录', callback_data: 'a:appeals' },
+    { text: '📋 封禁记录', callback_data: 'sl:0' },
+  ]] };
+  if (!pending.length) {
+    text = [
+      '✅ 申诉待办清空了。',
+      '',
+      '拿准误封的我已经直接放回来了（放进「📋 申诉记录」里有痕），不用你点。',
+    ].join('\n');
+  } else {
+    const top = pending[0];
+    const lines = [
+      `📮 有 ${pending.length} 条申诉等你定（都并在这张卡里，不另外弹）`,
+      '',
+      `最近一条：${top.name || '某人'}（${top.uid}）`,
+      `当初判定：${top.reason || '—'}`,
+      top.quote ? `原文：${String(top.quote).slice(0, 60)}` : null,
+    ];
+    if (latestText) lines.push(`他说的：${String(latestText).slice(0, 120)}`);
+    if (tone && tone.note) lines.push(`我的初筛：${APPEAL_TONE_TEXT[tone.tone]} —— ${tone.note}`);
+    lines.push('', '「放回」= 解封 + 撤标记 + 次数清零 + 私聊他一条一次性入群链接。');
+    text = lines.filter((x) => x !== null && x !== undefined).join('\n');
+  }
+
+  if (msgId) {
+    if (await editCard(env, admin, msgId, text, kb)) return true;
+  }
+  const sent = await sendMessage(env, admin, text, false, null, kb, true);
+  try { await env.STATS.put(key, String(sent && sent !== true ? sent : 0), { expirationTtl: 30 * 24 * 3600 }); } catch {}
+  return Boolean(sent);
+}
+
+// ---------- 封禁记录：一份清单，点一下就看 ----------
+// 不额外记账：直接拿处置档案（spam-case:，30 天）当清单 —— 每条处置本来就写了一份，
+// 再单开一套等于把 KV 写额度用两遍。放回的人档案会被删，所以这里是「现在还在封着的人」。
+const SPAMLOG_PAGE = 6;
+
+async function spamLogRows(env) {
+  if (!env.STATS) return [];
+  let keys = [];
+  try {
+    const out = await env.STATS.list({ prefix: CASE_PREFIX, limit: 300 });
+    keys = ((out && out.keys) || []).map((k) => String((k && k.name) || '')).filter(Boolean);
+  } catch { return []; }
+  const rows = [];
+  for (const key of keys) {
+    const uid = key.slice(CASE_PREFIX.length);
+    const rec = await spamCaseRead(env, uid);
+    if (rec) rows.push({ uid, rec });
+  }
+  return rows.sort((a, b) => Number(b.rec.at) - Number(a.rec.at));
+}
+
+function spamLogText(rows, page = 0, note = '') {
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / SPAMLOG_PAGE));
+  const cur = Math.min(Math.max(0, Number(page) || 0), pages - 1);
+  const head = '📋 封禁记录（现在还在封着的 · 30 天内留档）';
+  if (!total) {
+    return [head, '', '这一栏是空的：目前没有封着的人。', '（放回的人会自动从这份清单里消失）'].join('\n');
+  }
+  const lines = [head, '', `共 ${total} 人 · 第 ${cur + 1}/${pages} 页`];
+  if (note) lines.push('', note);
+  lines.push('');
+  for (const { uid, rec } of rows.slice(cur * SPAMLOG_PAGE, cur * SPAMLOG_PAGE + SPAMLOG_PAGE)) {
+    const act = rec.action === 'kick' ? '踢出' : (rec.action === 'delete' ? '只删消息' : '封号');
+    lines.push(`${rec.name || '某人'}（${uid}）· ${act} · ${agoText(Number(rec.at) / 1000)}`);
+    const bits = [rec.reason && `判：${rec.reason}`];
+    if (rec.quote) bits.push(`原文：${String(rec.quote).slice(0, 40)}`);
+    if (bits.length) lines.push(`　${bits.join(' · ')}`);
+  }
+  lines.push('', '点下面「放回」就是解封 + 撤标记 + 次数清零 + 私聊他一条一次性入群链接。');
+  return lines.join('\n');
+}
+
+function spamLogKb(rows, page = 0) {
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / SPAMLOG_PAGE));
+  const cur = Math.min(Math.max(0, Number(page) || 0), pages - 1);
+  const kb = [];
+  for (const { uid, rec } of rows.slice(cur * SPAMLOG_PAGE, cur * SPAMLOG_PAGE + SPAMLOG_PAGE)) {
+    const who = String(rec.name || uid).slice(0, 10);
+    kb.push([{ text: `↩️ 放回 ${who}`, callback_data: `sl:ok:${uid}:${cur}` }]);
+  }
+  const nav = [];
+  if (cur > 0) nav.push({ text: '⬅️ 上一页', callback_data: `sl:p:${cur - 1}` });
+  if (cur + 1 < pages) nav.push({ text: '下一页 ➡️', callback_data: `sl:p:${cur + 1}` });
+  if (nav.length) kb.push(nav);
+  kb.push([{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]);
+  return { inline_keyboard: kb };
 }
 
 // ==================== 管理增强：申诉看板 / 处罚导出 / 批量解封 / 关键词热更新 / 周报 ====================
@@ -4284,8 +4392,15 @@ async function appealLogAll(env) {
 
 function appealStateText(state) {
   if (state === 'ok') return '↩️ 已放回';
+  if (state === 'auto-ok') return '🤖 我直接放回';
   if (state === 'no') return '✅ 已维持';
+  if (state === 'auto-no') return '🤖 我直接回绝';
   return '⏳ 等你定';
+}
+
+/** 还没办完、也没被我直接回绝的，才算「等你定」 */
+function appealIsPending(rec) {
+  return !/^(ok|no|auto-ok|auto-no)$/.test(String((rec && rec.state) || 'pending'));
 }
 
 /** 看板正文：最近 8 条，写明每条现在什么状态；只有没处理的才给按钮 */
@@ -4300,7 +4415,7 @@ async function appealsText(env) {
       '被误封的人私聊我发「申诉」，我会把当初的判定理清、连他的原话一起发到这里，你点一下就放他回来。',
     ].join('\n');
   }
-  const pending = rows.filter((r) => r.state !== 'ok' && r.state !== 'no');
+  const pending = rows.filter(appealIsPending);
   const done = rows.length - pending.length;
   const lines = [head, '', `共 ${rows.length} 人 · 等你定 ${pending.length} · 已处理 ${done}`, ''];
   for (const rec of rows.slice(0, 8)) {
@@ -4317,7 +4432,7 @@ async function appealsText(env) {
 function appealBoardKb(rows) {
   const kb = [];
   for (const rec of rows) {
-    if (rec.state === 'ok' || rec.state === 'no') continue;
+    if (!appealIsPending(rec)) continue;
     if (kb.length >= 4) break;   // 最多 4 条，再多按钮就成一片了
     const who = String(rec.name || rec.uid).slice(0, 10);
     kb.push([
@@ -4581,7 +4696,8 @@ async function weeklyReportText(env) {
   const bans = byAction('ban');
 
   const appeals = (await appealLogAll(env)).filter((rec) => rec.at >= start && rec.at < end);
-  const apPending = appeals.filter((rec) => rec.state !== 'ok' && rec.state !== 'no').length;
+  const apPending = appeals.filter(appealIsPending).length;
+  const apAuto = appeals.filter((rec) => rec.state === 'auto-ok' || rec.state === 'auto-no').length;
   const apOk = appeals.filter((rec) => rec.state === 'ok').length;
   const apNo = appeals.filter((rec) => rec.state === 'no').length;
 
@@ -4625,7 +4741,7 @@ async function weeklyReportText(env) {
     `${jst(start / 1000)} → ${jst(end / 1000)}`,
     '',
     `处置：删消息 ${deletes} 次 · 移出群 ${kicks} 次 · 封号 ${bans} 次（共 ${cases.length} 条档案）`,
-    `申诉：${appeals.length} 人 · 等你定 ${apPending} · 已放回 ${apOk} · 已维持 ${apNo}`,
+    `申诉：${appeals.length} 人 · 等你定 ${apPending} · 我直接办了 ${apAuto} 条 · 你放回 ${apOk} · 你维持 ${apNo}`,
     `投稿：${subs} 条消息 · ${runs} 轮处理`,
   ];
   if (memberCount) lines.push(`群人数：${memberCount}`);
@@ -4718,9 +4834,6 @@ async function handleAppeal(env, chatId, message) {
   if (!appealIntent(text)) return false;
 
   const rec = await spamCaseRead(env, uid);
-  // 判死的档（硬特征、语种、黑名单、洪水、你亲手点的）：不接、不回、不给你发卡。
-  // 这些是「百分百确定」那一类，再走复核只会把噪声搬到你面前，也让号知道申诉这条路通着。
-  if (appealVerdictClosed(rec)) return true;
 
   // 冷却走 KV 而不是 caches.default：caches.default 按机房各存一份，
   // 他换个出口 IP 落到别的机房，6 小时冷却就白设了，重点是你会被同一件事刷两遍。
@@ -4728,58 +4841,37 @@ async function handleAppeal(env, chatId, message) {
   let cooled = false;
   try { cooled = Boolean(await env.STATS.get(coolKey)); } catch { cooled = false; }
   if (cooled) {
-    await sendMessage(env, chatId, '这条申诉我刚收到了，正在等群主拍板，不用再发一遍。');
+    await sendMessage(env, chatId, '这条申诉我刚收到了，正在处理（或已经挂给群主了），不用再发一遍。');
     return true;
   }
 
   const timesKey = `appeal-times:${uid}`;
   let times = 0;
   try { times = Number(await env.STATS.get(timesKey)) || 0; } catch { times = 0; }
+
+  const who = from.username ? `@${from.username}` : (from.first_name || '某人');
+
+  // 第 4 次起：挂进你的待办（并进那张一直不换的卡），只挂一次，别让他反复刷、也别反复震你
   if (times >= APPEAL_MAX) {
-    // 以前这里直接把人堵回去：真被误封的人到第 4 次就彻底没路了（他手上只剩「找群主」这一句）。
-    // 现在改成升级一次：把他单独挂到群主那儿，但不重复刷屏——挂过之后再来只回一句。
     const escKey = `appeal-escalated:${uid}`;
     let escalated = false;
     try { escalated = Boolean(await env.STATS.get(escKey)); } catch { escalated = false; }
     if (!escalated) {
-      // 走 KV 而不是边缘缓存：caches.default 按机房各存一份，跨机房挡不住「换台机器又升一级」
       try { await env.STATS.put(escKey, '1', { expirationTtl: APPEAL_ESCALATE_TTL }); } catch { /* 写不进去也不拦他这一句 */ }
       await sendMessage(env, chatId, [
-        `你已经申诉过 ${times} 次，前面几次群主都看过了。`,
+        `你已经申诉过 ${times} 次，前几次我都处理过了。`,
         '',
         '这次我单独挂到群主那儿，他会再看一遍。挂上之后不用再发第 5 次。',
       ].join('\n'));
-      if (env.ADMIN_CHAT_ID) {
-        const escWho = from.username ? `@${from.username}` : (from.first_name || '某人');
-        // 记一笔到申诉看板：升级这一支也是「等你定」的一条，不能只躺在私聊里
-        await appealLogSave(env, uid, {
-          name: escWho,
-          reason: rec ? (rec.reason || '广告特征') : '档案已过期',
-          action: rec ? rec.action : '',
-          quote: rec && rec.quote ? String(rec.quote).slice(0, 200) : '',
-          state: 'pending',
-          escalated: true,
-        });
-        await sendMessage(env, String(env.ADMIN_CHAT_ID), [
-          `📮 同一个人第 ${times + 1} 次申诉，我单独挂过来了`,
-          '',
-          `谁：${escWho}（${uid}）`,
-          `他说的：${text.slice(0, 200)}`,
-          '',
-          rec
-            ? `当初判定：${rec.reason || '广告特征'}（${appealActionText(rec.action)}）`
-            : '档案已过期（超过 30 天），只能 /unban 手动解',
-          rec && rec.quote ? `原文：${rec.quote.slice(0, 200)}` : null,
-          '',
-          '（反复申诉不代表他就对，也可能只是不甘心；原文在上面，你一眼能看出来）',
-        ].filter((x) => x !== null && x !== undefined).join('\n'), false, null,
-        rec ? {
-          inline_keyboard: [[
-            { text: '↩️ 确认误封，放他回来', callback_data: `ap:ok:${uid}` },
-            { text: '✅ 维持处理', callback_data: `ap:no:${uid}` },
-          ]],
-        } : undefined);
-      }
+      await appealLogSave(env, uid, {
+        name: who,
+        reason: rec ? (rec.reason || '广告特征') : '档案已过期',
+        action: rec ? rec.action : '',
+        quote: rec && rec.quote ? String(rec.quote).slice(0, 200) : '',
+        state: 'pending',
+        escalated: true,
+      });
+      await appealPing(env);
       return true;
     }
     await sendMessage(env, chatId, '这次申诉已经挂在群主那儿了，不用再发——他看完会私聊你。');
@@ -4793,7 +4885,7 @@ async function handleAppeal(env, chatId, message) {
       '我这边没有你的处置记录。',
       '',
       '可能是没被处理过、记录超过 30 天已经清掉了，或者你是批量清理那一批（一次几十个，我不会逐个留档）。',
-      '要是你确实被踢了或封了，把当时的提示截图发给群主，或者让他把你的数字 id 发我一句 /unban。',
+      '要是你已经放回来了，这条不用再发；要是确实还进不来，把当时的提示截图发给群主，或者让他把你的数字 id 发我一句 /unban。',
     ].join('\n'));
     return true;
   }
@@ -4806,7 +4898,71 @@ async function handleAppeal(env, chatId, message) {
 
   try { await env.STATS.put(timesKey, String(times + 1), { expirationTtl: APPEAL_TIMES_TTL }); } catch {}
 
-  // 先回他：说清当初是按什么判的，别让申诉像扔进水里
+  // ── 一档：拿准是误封 —— 不等群主，我直接放他回来 ─────────────────
+  // 走到这里的只有「按语种/昵称判」这一类：真人用外文昵称太常见，
+  // 他既然主动申诉过来，基本就是被昵称带走的本人。放回是五件事一套（appealUnban）。
+  if (tone.tone === 'high') {
+    const res = await appealUnban(env, uid, rec);
+    await sendMessage(env, chatId, res.ok
+      ? [
+        '✅ 我这边判下来了：这一类是按语种/昵称判的，最容易误伤真人，已经把你放回来了。',
+        '',
+        `时间：${when}（东八区）`,
+        `当时判定：${why}`,
+        rec.quote ? `原文：${rec.quote.slice(0, 80)}` : null,
+        '',
+        res.link
+          ? `这是给你一个人的入群链接（只能进 1 个人，7 天内有效）：\n${res.link}`
+          : '入群链接我没能生成（我在群里可能没有「邀请用户」权限），让群主在群设置里发你一条。',
+        '',
+        '进来正常说话就行：违规次数已清零，另外 7 天内不会再拿昵称判你（正文是外语照旧删）。',
+      ].filter((x) => x !== null && x !== undefined).join('\n')
+      : [
+        `我这边判下来是误封，但解封没成功：${res.error}`,
+        '把这句话截图发给群主，让他手动解。',
+      ].join('\n'));
+    // 记进申诉记录（留个痕），但不进「等你定」——已经办完了
+    await appealLogSave(env, uid, {
+      name: who,
+      reason: why,
+      action: rec.action,
+      quote: rec.quote ? String(rec.quote).slice(0, 200) : '',
+      state: res.ok ? 'auto-ok' : 'pending',
+      tone: 'high',
+      auto: true,
+    });
+    if (!res.ok) await appealPing(env);   // 只有「判了误封却没解开」才值得喊你
+    return true;
+  }
+
+  // ── 二档：看着判得没错 —— 第一次直接回绝，不占你的待办 ─────────────
+  // 这一档是硬特征（链接、拉人、兑换、黑名单）。他自己知道发了什么，
+  // 真觉得冤会再来；第二次就进你的待办（见下面），既不吵你，也不把真冤的堵死。
+  if (tone.tone === 'low' && times === 0) {
+    await sendMessage(env, chatId, [
+      '📮 收到，我把当初的情况理清了：',
+      '',
+      `时间：${when}（东八区）`,
+      `当时判定：${why}`,
+      `处置：${actionText}${strikeText}`,
+      rec.quote ? `原文：${rec.quote.slice(0, 80)}` : null,
+      '',
+      '我这边看，当初那一条判得不算冤：这类规则看的是链接、拉人、兑换这些硬特征。',
+      '要是确实不是你发的（号被盗、手机借人了），再发一句「申诉」并说明情况，我这次会直接交群主。',
+    ].filter((x) => x !== null && x !== undefined).join('\n'));
+    await appealLogSave(env, uid, {
+      name: who,
+      reason: why,
+      action: rec.action,
+      quote: rec.quote ? String(rec.quote).slice(0, 200) : '',
+      state: 'auto-no',
+      tone: 'low',
+      auto: true,
+    });
+    return true;
+  }
+
+  // ── 三档：我拿不准（含「判得没错但他说不是本人」）—— 进你的待办 ─────
   await sendMessage(env, chatId, [
     '📮 收到，我把当初的情况理清了：',
     '',
@@ -4815,18 +4971,11 @@ async function handleAppeal(env, chatId, message) {
     `处置：${actionText}${strikeText}`,
     rec.quote ? `原文：${rec.quote.slice(0, 80)}` : null,
     '',
-    tone.tone === 'high'
-      ? '我这边看，这一类确实容易误伤真人。情况已经发给群主，他确认后你就能回来。'
-      : (tone.tone === 'low'
-        ? '我这边看，当初那一条判得不算冤。还是发给群主了，由他定。'
-        : '我这边判不准，已经把原文和记录发给群主了，他看一眼就能定。'),
+    tone.tone === 'low'
+      ? '你说这种情况，我判不了，已经把原文和记录交给群主了，他看一眼就能定。'
+      : '我这边判不准，已经把原文和记录交给群主了，他看一眼就能定。',
   ].filter((x) => x !== null && x !== undefined).join('\n'));
 
-  if (!env.ADMIN_CHAT_ID) return true;
-
-  const who = from.username ? `@${from.username}` : (from.first_name || '某人');
-  // 写进申诉看板（一次一人一条，并发不互相覆盖）。位置在冷却、次数、升级三道关之后，
-  // 所以「被冷却挡回去的第 2 条」不会把这条记录刷成第 2 次，看板上的时间是第一次申诉的时间。
   await appealLogSave(env, uid, {
     name: who,
     reason: why,
@@ -4835,32 +4984,10 @@ async function handleAppeal(env, chatId, message) {
     state: 'pending',
     tone: tone.tone,
   });
-  const hourKey = `appeal-hour:${Math.floor(Date.now() / 3600000)}`;
-  let hourUsed = 0;
-  try { hourUsed = Number(await env.STATS.get(hourKey)) || 0; } catch { hourUsed = 0; }
-  try { await env.STATS.put(hourKey, String(hourUsed + 1), { expirationTtl: 3600 }); } catch {}
-
-  await sendMessage(env, String(env.ADMIN_CHAT_ID), [
-    '📮 有人申诉了，你定',
-    '',
-    `谁：${who}（${uid}）`,
-    `他说的：${text.slice(0, 200)}`,
-    '',
-    `当初判定：${why}`,
-    `处置：${actionText}${strikeText}`,
-    rec.quote ? `原文：${rec.quote.slice(0, 200)}` : null,
-    '',
-    `我的初筛：${APPEAL_TONE_TEXT[tone.tone]} —— ${tone.note}`,
-    '（只是初筛，不是结论；原文就在上面，你一眼能看出来）',
-  ].filter((x) => x !== null && x !== undefined).join('\n'), false, null, {
-    inline_keyboard: [[
-      { text: '↩️ 确认误封，放他回来', callback_data: `ap:ok:${uid}` },
-      { text: '✅ 维持处理', callback_data: `ap:no:${uid}` },
-    ]],
-  }, hourUsed >= 8); // 一小时超过 8 张就静默发：申诉不丢，私聊不被震成筛子
+  // 不再一条一条推卡：全并到同一张「申诉待办」卡里，只有条数在变
+  await appealPing(env, text, tone);
   return true;
 }
-
 /**
  * 给他一扇门：一次性入群链接（只能进 1 个人、7 天有效）。
  * 解封只是「不拦他」，他手上未必还有能用的邀请链接 —— 不给门，等于放回来了还进不来。
@@ -5818,6 +5945,56 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 封禁记录：翻页 / 就地放回。清单就是处置档案本身，不另存一份
+  if (data === 'sl:0' || data.startsWith('sl:p:') || data.startsWith('sl:ok:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const admin = String(env.ADMIN_CHAT_ID);
+    const cardMsgId = (cq.message || {}).message_id || null;
+    const [, slAction, slA, slB] = data.split(':');
+
+    if (slAction === 'ok') {
+      const targetUid = slA;
+      const page = Number(slB) || 0;
+      const rec = await spamCaseRead(env, targetUid);
+      const res = await appealUnban(env, targetUid, rec);
+      if (res.ok) {
+        await sendMessage(env, String(targetUid), [
+          '✅ 群主从封禁记录里把你放回来了：封禁已撤、违规次数清零。',
+          '',
+          res.link
+            ? `这是给你一个人的入群链接（只能进 1 个人，7 天内有效）：\n${res.link}`
+            : '入群链接我没能生成（我在群里可能没有「邀请用户」权限），让群主在群设置里发你一条。',
+          '',
+          '另外给了你 7 天名字豁免：这期间不会再拿昵称判你（正文是外语照旧删）。',
+        ].join('\n'));
+        await appealLogSave(env, targetUid, {
+          name: (rec && rec.name) || String(targetUid),
+          reason: (rec && rec.reason) || '群主从封禁记录里放回',
+          action: (rec && rec.action) || 'ban',
+          quote: rec && rec.quote ? String(rec.quote).slice(0, 200) : '',
+          state: 'ok',
+          handledAt: Date.now(),
+        });
+      }
+      const rows = await spamLogRows(env);
+      const note = res.ok
+        ? `↩️ 已放回 ${(rec && rec.name) || targetUid}：解封、撤标记、次数清零，并私聊了他一条一次性入群链接。`
+        : `⚠️ 放回没成功：${res.error}`;
+      if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogText(rows, page, note), spamLogKb(rows, page));
+      await answerCallback(env, cq.id, res.ok ? '已放回来' : '没解开');
+      return;
+    }
+
+    const page = slAction === 'p' ? (Number(slA) || 0) : 0;
+    const rows = await spamLogRows(env);
+    if (cardMsgId) await editCard(env, admin, cardMsgId, spamLogText(rows, page), spamLogKb(rows, page));
+    await answerCallback(env, cq.id, `第 ${page + 1} 页`);
+    return;
+  }
+
   // 申诉卡：确认误封 / 维持处理。只有你能点，点完两边都有回音
   if (data.startsWith('ap:')) {
     if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
@@ -5867,6 +6044,7 @@ async function handleCallback(cq, env) {
           ].filter(Boolean).join('\n'), { inline_keyboard: [] });
         }
       }
+      await appealPing(env);   // 待办卡跟着减：办完一条就少一条，不另发新消息
       await answerCallback(env, cq.id, res.ok ? '已放回来' : '没解开');
       return;
     }
@@ -5885,6 +6063,7 @@ async function handleCallback(cq, env) {
           ].join('\n'), { inline_keyboard: [] });
         }
       }
+      await appealPing(env);   // 维持也算办完：待办卡同步减一条
       await answerCallback(env, cq.id, '维持');
       return;
     }
@@ -7447,7 +7626,7 @@ async function banFloodBatch(env, chat, items) {
     }
     // 说明只发前 6 个（省 API），但档案要全员留：以前第 4 个人起来申诉，我只会回
     // 「我这边没有你的处置记录」——真被朋友拉进那一波的人就彻底没路了。
-    // 洪水不算「百分百确定」，所以这一档也给申诉口子（判死的那几档仍然是 false）。
+    // 洪水不算「百分百确定」，这一档从开始就给口子；现在其它档也都给了（见 spamTellTarget）。
     if (!toldThis) {
       await spamCaseSave(env, chat, one, {
         kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban', appealable: true,
@@ -7596,7 +7775,8 @@ async function postAppealNotice(env) {
     '',
     '这两条都是「看着像」，不是铁证，确实有看走眼的可能。',
     `如果你或你的朋友其实是正常来听歌的：私聊 @${BOT_USERNAME} 发一句「申诉」，`,
-    '我会把当初的判定和原文调出来给你看，再交给群主定 —— 他点一下就能把人放回来。',
+    '我会把当初的判定和原文调出来给你看：按语种/昵称判的，我判准了当场就放回来（附一条一次性入群链接）；',
+    '拿不准的才交给群主，他点一下也能放回来。',
     '',
     '（这条只在群里发一次；被清掉的人看不到，麻烦还在群里的朋友转一下。）',
   ].join('\n');
