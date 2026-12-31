@@ -4110,7 +4110,7 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
 function appealVerdictClosed(rec) {
   if (!rec) return false;
   if (rec.appealable !== false) return false;
-  return !/外语昵称|名字就可疑|昵称|简介/.test(String(rec.reason || ''));
+  return !/外语昵称|名字就可疑|昵称/.test(String(rec.reason || ''));
 }
 
 // ---------------- 误封申诉：他先找我，我再找你 ----------------
@@ -7332,13 +7332,18 @@ async function floodNotice(env, chat, inviteLink, seen, badCount) {
  */
 const BIO_INVITE_RE = /(?:https?:\/\/)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:\+[A-Za-z0-9_-]{6,}|joinchat\/[A-Za-z0-9_-]{6,}|[A-Za-z0-9_]{4,})/i;
 
+// 一次性拉人私链（+xxx / joinchat/xxx）在正常群友的简介里没有任何用处 —— 这是拉人链，铁证。
+// 公开频道 / 用户名链接（t.me/xxx）可能是本人在放自己的频道或作品 —— 算「看着像」，照封但给申诉。
+const BIO_HARD_RE = /(?:\+[A-Za-z0-9_-]{6,}|joinchat\/)/i;
+
 async function joinBioInviteLink(env, uid) {
-  if (!uid || !env.TG_BOT_TOKEN) return '';
+  if (!uid || !env.TG_BOT_TOKEN) return null;
   const body = await tgCallJson(env, 'getChat', { chat_id: Number(uid) });
   const bio = String((body && body.ok && body.result && body.result.bio) || '');
-  if (!bio) return '';
+  if (!bio) return null;
   const hit = bio.match(BIO_INVITE_RE);
-  return hit ? hit[0] : '';
+  if (!hit) return null;
+  return { link: hit[0], hard: BIO_HARD_RE.test(hit[0]) };
 }
 
 /**
@@ -7374,12 +7379,12 @@ const APPEAL_NOTICE_KB = {
   inline_keyboard: [[{ text: '📢 群里发申诉说明', callback_data: 'a:appealnotice' }]],
 };
 
-async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
+async function foreignJoinBan(env, chat, user, reason = '外语昵称', appealable = true) {
   if (!user || !user.id) return false;
   // 他刚进来、人还在群里，先说明再封；封完这条就递不到了。
   // 按昵称判的这一档本来就可能看走眼（正常的外国用户、用了外语名的老群友），
   // 所以给申诉口子：文案里直接告诉他「私聊我发一句申诉」。
-  const told = await spamTellTarget(env, chat, user, { kind: 'join', reason, action: 'ban', appealable: true });
+  const told = await spamTellTarget(env, chat, user, { kind: 'join', reason, action: 'ban', appealable });
   const banned = await tgCall(env, 'banChatMember', {
     chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
   });
@@ -7396,7 +7401,8 @@ async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
   const why = banned
     ? [`⛔ 刚进来一个${reason}的号，已经封掉`, `谁：${sweepLabel(user)}（${user.id}）`, told ? '说明：已单独告诉他一句' : '说明：没递到他手里', '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
     : [`⚠️ 刚进来一个${reason}的号，我封不掉`, `谁：${sweepLabel(user)}（${user.id}）`, '', '检查我有没有「封禁用户」权限。'];
-  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null, APPEAL_NOTICE_KB, true);
+  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null,
+    appealable ? APPEAL_NOTICE_KB : null, true);
   if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
   if (sent && sent !== true) {
     try { await env.STATS.put(key, String(sent)); } catch {}
@@ -7803,9 +7809,11 @@ async function handleChatMember(change, env) {
   // 名字关没暴露的号（Willow、Avery 这种）很容易从这里露馅，所以放在名字判定之后再查，
   // 名字已经判过的就不再多花一次 getChat。
   if (!passed) {
-    const bioLink = await joinBioInviteLink(env, user.id);
-    if (bioLink) {
-      await foreignJoinBan(env, chat, user, '个人简介挂邀请链接');
+    const bio = await joinBioInviteLink(env, user.id);
+    if (bio) {
+      await foreignJoinBan(env, chat, user,
+        bio.hard ? '个人简介放一次性邀请链接' : '个人简介挂频道链接',
+        !bio.hard);
       return;
     }
   }
