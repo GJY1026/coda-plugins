@@ -92,6 +92,36 @@ def preserve_bindings():
     return items
 
 
+def read_source():
+    """取要上传的 worker.js 文本。
+
+    坑（2026-12-31 踩过）：workflow 的「取最新 worker.js」是从
+    raw.githubusercontent.com/…/main/worker/worker.js 下载的，那条链路有 CDN 缓存 ——
+    连续两次部署时会拿回上一版，于是这次提交的改动根本没上传，部署完的「回填」还把
+    仓库覆盖成旧版（权限补丁整段消失）。所以部署源默认以本次提交的 HEAD 为准：
+    下载结果只在 HEAD 拿不到时兜底。要在本地部署未提交的改动，设 DEPLOY_USE_WORKTREE=1。
+    """
+    path = os.path.join(WORKER_DIR, "worker.js")
+    worktree = open(path, "r", encoding="utf-8").read()
+    if os.environ.get("DEPLOY_USE_WORKTREE") == "1":
+        print("   [提示] DEPLOY_USE_WORKTREE=1：按工作区文件部署（含未提交改动）")
+        return worktree
+    try:
+        head = subprocess.run(
+            ["git", "show", "HEAD:worker/worker.js"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout
+    except Exception as error:                       # noqa: BLE001 - 不在 git 里就照用工作区
+        print(f"   [提示] 取不到本次提交的 worker.js（{error}），按工作区文件部署")
+        return worktree
+    if not head.strip():
+        return worktree
+    if head != worktree:
+        print("   [提示] 工作区 worker.js 与本次提交不一致（多半是 raw 缓存拿到了旧版），按提交内容部署")
+        open(path, "w", encoding="utf-8").write(head)
+    return head
+
+
 def upload(bindings=None):
     """multipart 上传 worker.js，Cloudflare 的 Workers Scripts API 要这个格式。
 
@@ -99,8 +129,7 @@ def upload(bindings=None):
     没写进去的 KV / Workers AI 绑定会被直接抹掉 —— 上传一次就把 STATS 和 AI 弄丢了。
     所以这里每次都先把线上现有绑定读回来，再叠加默认绑定。
     """
-    with open(os.path.join(WORKER_DIR, "worker.js"), "rb") as handle:
-        source = handle.read()
+    source = read_source().encode("utf-8")
     metadata = {
         "main_module": "worker.js",
         "compatibility_date": "2026-01-01",
