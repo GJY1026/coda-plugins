@@ -3061,6 +3061,20 @@ const SPAM_CRYPTO = /(?:usdt|泰达币|trc20|erc20|u商|u卡|场外|otc|上分|�
 const SPAM_MONEY = /(?:\d+|[零一二两三四五六七八九十百千万]+)\s*[来多]?\s*(?:块|元|刀|u|usdt|人民币|rmb|cny|万)/i;
 const SPAM_GROW = /(?:滚雪球|翻倍|回本|保本|稳赚|包赚|日结|周结|返水|返利|彩金|首存|高佣|佣金|分成|收益|日入|月入|年入|日进|躺赚)/;
 const SPAM_AT = /@[A-Za-z0-9_]{4,}/;
+// 「稳定赚过仟」「轻松日入几百」这类：光有「赚」不算，得有「稳定/轻松/在家/日结」这种拉人话术垫着，
+// 或者「赚 + 一个钱数」。这样才能既不漏（2026-12-31「有微支来稳定赚过仟 @Mitzoh」），
+// 又不误伤（群众正常说「今天赚了好多」「这插件能赚钱吗」都不算）。
+const SPAM_SCAM_EARN = /(?:稳定|轻松|躺|在家|手机|每天|日结|周结|一天|下班)[^。！？\n]{0,6}(?:赚|挣|入账|收米)|(?:赚|挣|收)[^。！？\n]{0,4}(?:仟|千|百|万|米|块|元)/;
+// 黑产专属词。不单拎出来判死——群里真会有人问「有微支吗」「代收付是什么梗」，
+// 必须和「收益话术」或「@一个人」同现、且不是提问语气，才算广告。
+const SPAM_BLACK_WORD = /(?:微支|支微|薇支|支富宝|支付保|薇信我|加薇|加微|v信我|加我vx|加我wx|代收付|卡商|接码平台|发卡网|接单群|带单群|刷流水|跑分日结|洗码)/;
+// 提问语气：正常群友问「是什么梗」「有这个吗」，广告不会这么问
+const SPAM_ASKING = /(?:吗|呢|么|啥|什么|怎么|为什么|是不是|有没有|问一下|请教)/;
+// 本群的正常话题词：出现这些就说明他在聊插件/音乐，不是拉人赚钱
+const SPAM_GROUP_CONTEXT = /(?:插件|音源|coda|安装|装在|版本|歌词|播放|音质|歌单|闪退|崩溃|下载|ipa|apk|dylib|面板|作者|群主|管理员|封禁|机器人)/i;
+// 黑产号常用「已销号用户 / Deleted Account」当昵称：真注销的号发不了言，
+// 能说话还能反复进群的，就是在拿这个身份躲检查（2026-12-31 那波 @Mitzoh 广告全是这种）。
+const SPAM_FAKE_DEAD = /(?:已\s*销\s*号|已\s*注\s*销|注销账号|账号已注销|已封号|deleted\s*(?:account|user)|tác\s*tài\s*khoản)/i;
 // 「介绍日入20oo」这类：收益词后面直接跟一个钱数，但故意不写「元/块」单位，
 // 好绕开 SPAM_MONEY。所以单独认一次「收益词 + 数字」，字母 O 当 0 后再比。
 // 2026-12-23 漏网案例：同一个人 20 分钟里连发 4 条「介绍日入20oo」，三层规则一条都没碰到。
@@ -3080,6 +3094,8 @@ function spamNameHit(from) {
   if (!name) return '';
   // 昵称本身就是外语（阿语/俄语/泰语/印地…）：这批刷屏号清一色是这种名字，
   // 名字先暴露了，正文再干净也照封。带汉字或日韩文的不算（群里有人叫「月亮 搬」）。
+  // 伪装成「已注销账号」的：真注销号发不了言，能说话的都是在冒充，直接封
+  if (SPAM_FAKE_DEAD.test(name)) return '昵称伪装成注销号';
   if (!HAS_HAN.test(name) && !HAS_JA_KO.test(name)
     && (FOREIGN_SCRIPT.test(name) || VIET_SCRIPT.test(name))) return '昵称是外语';
   if (SPAM_NAME_WORD.test(name)) return '昵称带推广词';
@@ -4287,9 +4303,25 @@ function spamRules(text, newbie, nameHit = '', foreignText = false) {
   if (nameHit === '昵称是外语') {
     return { level: 'hard', reason: '昵称是外语（刷屏号特征）', banNow: true };
   }
+  // 冒充「已销号用户」的号：这种昵称本身没有任何正常用途，一票封，不看是不是新人
+  if (nameHit === '昵称伪装成注销号') {
+    return { level: 'hard', reason: '昵称伪装成已注销账号', banNow: true };
+  }
   if (nameHit && newbie && !weakName) return { level: 'hard', reason: `新人 + ${nameHit}` };
   for (const [re, why] of SPAM_HARD) {
     if (re.test(flat) || re.test(text)) return { level: 'hard', reason: why };
+  }
+  // 黑产变体词（微支/加微/代收付/卡商）：配上收益话术或 @ 一个人就判死；提问语气放过
+  if (SPAM_BLACK_WORD.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)
+    && (SPAM_SCAM_EARN.test(flat) || (SPAM_AT.test(text) && !SPAM_ASKING.test(flat)))) {
+    return { level: 'hard', reason: '黑产引流话术' };
+  }
+  // 结构特征：一条短句、只 @ 一个人、讲「稳定赚多少」，而且整条不提插件/音乐这些本群的东西。
+  // 词表天天被改一个字就绕过去，但结构很难改——拉人赚钱的文案总是短、总是 @ 一个人、总不提插件。
+  const compactText = flat.replace(/[\s,，.。!！?？~～、:：;；]+/g, '');
+  if (compactText.length > 0 && compactText.length <= 42
+    && SPAM_AT.test(text) && SPAM_SCAM_EARN.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)) {
+    return { level: 'hard', reason: '收益诱导 + 只 @ 一个人' };
   }
   // 组合特征：币圈/收益 + 金额或 @账号。兑换类广告没有链接、不写「日赚」，单靠硬词永远漏
   if (SPAM_CRYPTO.test(flat) && (SPAM_MONEY.test(flat) || SPAM_GROW.test(flat) || SPAM_AT.test(text))) {
@@ -8975,6 +9007,12 @@ async function handleChatMember(change, env) {
   // 昵称是外语的：直接封，不等他开口（截图那批「❁ أمة الرحمن ❁」「৹ مزن ৸」全是这种）
   if (!passed && nameHit === '昵称是外语') {
     await foreignJoinBan(env, chat, user, '外语昵称');
+    return;
+  }
+  // 冒充「已销号用户 / Deleted Account」的：真注销号进不了群也发不了言，这种进来就是来发广告的
+  if (!passed && nameHit === '昵称伪装成注销号') {
+    // 名字已经判死（真注销号发不了言），不给申诉口子
+    await foreignJoinBan(env, chat, user, '昵称伪装成已注销账号', false);
     return;
   }
   // 「昵称像随机串」太常见（真人也会叫 tom2024），只在发消息时算弱信号，进群不单独打扰
