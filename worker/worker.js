@@ -4685,7 +4685,19 @@ async function appealPing(env, latestText = '', tone = null) {
 // ---------- 封禁记录：一份清单，点一下就看 ----------
 // 不额外记账：直接拿处置档案（spam-case:，30 天）当清单 —— 每条处置本来就写了一份，
 // 再单开一套等于把 KV 写额度用两遍。放回的人档案会被删，所以这里是「现在还在封着的人」。
-const SPAMLOG_PAGE = 10;   // 一页 10 人：39 个人只有 4 页，翻页不再受罪（列表本身不带按钮，不怕挤）
+const SPAMLOG_PAGE = 20;   // 一页 20 人：39 个人只剩 2 页。列表本身不带按钮，一行一个不怕挤
+
+/** 封禁记录的日期小标题：今天的写「今天」，其余写 12-29 这样，一屏就知道哪些是刚封的 */
+function spamLogDay(at, nowMs = Date.now()) {
+  const shift = 8 * 3600 * 1000;              // 一律按北京时间分天，免得凌晨封的人算到前一天
+  const day = (ms) => new Date(Number(ms) + shift).toISOString().slice(0, 10);
+  const thisDay = day(nowMs);
+  const thatDay = day(at);
+  if (thatDay === thisDay) return '📅 今天';
+  const y = day(nowMs - 24 * 3600 * 1000);
+  if (thatDay === y) return '📅 昨天';
+  return `📅 ${thatDay.slice(5)}`;
+}
 
 async function spamLogRows(env) {
   if (!env.STATS) return [];
@@ -4713,13 +4725,15 @@ function spamLogText(rows, page = 0, note = '') {
   }
   const lines = [head, '', `共 ${total} 人 · 第 ${cur + 1}/${pages} 页 · 一页 ${SPAMLOG_PAGE} 个`];
   if (note) lines.push('', note);
-  lines.push('');
-  // 一行一个人：名字 + uid + 处置 + 多久之前 + 判定。原文、细节都在详情页里看，
-  // 这里写得太长就又要翻好几页（一页能放 10 个才是这个清单的意义）
+  // 一行一个人：名字 + uid + 处置 + 多久之前 + 判定。原文、细节都在详情页里看。
+  // 按天加小标题：一屏 20 人，没有分隔就只能靠「21 分钟前」自己算哪些是今天的。
+  let lastDay = '';
   for (const { uid, rec } of rows.slice(cur * SPAMLOG_PAGE, cur * SPAMLOG_PAGE + SPAMLOG_PAGE)) {
+    const day = spamLogDay(rec.at);
+    if (day !== lastDay) { lines.push('', day); lastDay = day; }
     const act = rec.action === 'kick' ? '踢出' : (rec.action === 'delete' ? '只删' : '封号');
     const why = rec.reason ? ` · ${String(rec.reason).replace(/（.*?）/g, '').slice(0, 12)}` : '';
-    lines.push(`${rec.name || '（名字没取到）'}（${uid}）· ${act} · ${agoText(Number(rec.at) / 1000)}${why}`);
+    lines.push(`· ${rec.name || '（名字没取到）'}（${uid}）· ${act} · ${agoText(Number(rec.at) / 1000)}${why}`);
   }
   lines.push('', '要放谁回来：点「🔎 按 uid 放回」把 uid 发给我，我先把详情摆出来，再点「确认放回」才动他。');
   return lines.join('\n');
@@ -4730,7 +4744,7 @@ function spamLogKb(rows, page = 0) {
   const pages = Math.max(1, Math.ceil(total / SPAMLOG_PAGE));
   const cur = Math.min(Math.max(0, Number(page) || 0), pages - 1);
   const kb = [];
-  // 列表页一个记录按钮都不放：10 条纯文字看着快，也就不存在「手滑点中谁」
+  // 列表页一个记录按钮都不放：纯文字看着快，也就不存在「手滑点中谁」
   if (total) kb.push([{ text: '🔎 按 uid 放回', callback_data: 'sl:find' }]);
   // 翻页单独一行（无害动作），回面板压在最底 —— 跟记录按钮隔开，滑屏不会顺手碰到
   const nav = [];
@@ -8362,25 +8376,73 @@ async function foreignJoinBan(env, chat, user, reason = '外语昵称', appealab
     chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
   });
   if (!env.ADMIN_CHAT_ID) return banned;
-  const key = 'meta:foreign_join_notice';
-  const countKey = 'meta:foreign_join_count';
-  let prev = null;
+  // 「今天第几个」必须准（你会拿它判断这波有多凶），仍旧记在 KV：每人 1 写。
+  // 「哪一张卡」这种重复一次也只是多一张卡的状态，放边缘缓存，不花额度。
   let round = 0;
   try {
-    prev = await env.STATS.get(key);
-    round = (Number(await env.STATS.get(countKey)) || 0) + 1;
-    await env.STATS.put(countKey, String(round), { expirationTtl: 86400 });
-  } catch {}
-  const why = banned
-    ? [`⛔ 刚进来一个${reason}的号，已经封掉`, `谁：${sweepLabel(user)}（${user.id}）`, told ? '说明：已单独告诉他一句' : '说明：没递到他手里', '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
-    : [`⚠️ 刚进来一个${reason}的号，我封不掉`, `谁：${sweepLabel(user)}（${user.id}）`, '', '检查我有没有「封禁用户」权限。'];
-  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null,
-    appealable ? APPEAL_NOTICE_KB : null, true);
-  if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
-  if (sent && sent !== true) {
-    try { await env.STATS.put(key, String(sent)); } catch {}
-  }
+    round = (Number(await env.STATS.get('meta:foreign_join_count')) || 0) + 1;
+    await env.STATS.put('meta:foreign_join_count', String(round), { expirationTtl: 86400 });
+  } catch { round = 0; }
+  await foreignJoinCard(env, String(env.ADMIN_CHAT_ID), {
+    uid: String(user.id), name: sweepLabel(user).slice(0, 28), banned, told, round,
+  }, reason, appealable);
   return banned;
+}
+
+/**
+ * 外语号进群的私聊卡：60 秒内连着进来的，全并到同一张卡上原地改。
+ * 以前是「一人一条、发新的删旧的」，一波 11 个就是 11 次发 + 10 次删，私聊里闪个不停。
+ * 现在这一波只留一张卡，人数、名单、今天第几个都在上面，你点 /unban 还是照旧看 uid。
+ * 卡的位置记在边缘缓存里（按机房各一份）：最坏结果是多出一两张卡，代价很小，不值得为它花 KV 写。
+ */
+const FOREIGN_JOIN_CARD = 'foreignjoin-card';
+const FOREIGN_JOIN_MERGE_MS = 60 * 1000;
+
+async function foreignJoinCard(env, admin, item, reason, appealable) {
+  const now = Date.now();
+  let buf = null;
+  try { const raw = await recall(FOREIGN_JOIN_CARD); buf = raw ? JSON.parse(raw) : null; } catch { buf = null; }
+  const fresh = Boolean(buf && buf.id && buf.at && now - buf.at < FOREIGN_JOIN_MERGE_MS);
+  let items = (fresh && Array.isArray(buf.items) ? buf.items : []).filter((x) => x && x.uid !== item.uid);
+  items = items.slice(-11);
+  items.push(item);
+
+  const gone = items.filter((x) => !x.banned);
+  const rounds = items.map((x) => Number(x.round) || 0).filter((n) => n > 0);
+  const first = rounds.length ? Math.min(...rounds) : 0;
+  const last = rounds.length ? Math.max(...rounds) : 0;
+  const span = first ? (first === last ? `今天第 ${last} 个` : `今天第 ${first}–${last} 个`) : '';
+  const toldCount = items.filter((x) => x.told).length;
+
+  const head = items.length === 1
+    ? (item.banned ? `⛔ 刚进来一个${reason}的号，已经封掉` : `⚠️ 刚进来一个${reason}的号，我封不掉`)
+    : `⛔ 刚处理了 ${items.length} 个${reason}的号（${span}）`;
+  const lines = [head, ''];
+  items.forEach((x, i) => {
+    lines.push(`${i + 1}. ${x.banned ? '⛔' : '⚠️'} ${x.name || '某人'}（${x.uid}）${x.banned ? '' : ' · 没封掉'}`);
+  });
+  if (items.length === 1 && span) lines.push('', `${span}。`);
+  if (toldCount) lines.push('', `说明：${toldCount} 个还留在群里的，我单独告诉他一句了。`);
+  if (gone.length) lines.push('', '⚠️ 有封不掉的：检查我有没有「封禁用户」权限。');
+  lines.push('', `封错了私聊 /unban ${item.uid}。`);
+
+  const text = lines.join('\n');
+  const kb = appealable ? APPEAL_NOTICE_KB : null;
+
+  if (fresh && buf && buf.id) {
+    if (await editCard(env, admin, Number(buf.id), text, kb)) {
+      await rememberValue(FOREIGN_JOIN_CARD, JSON.stringify({ id: Number(buf.id), at: Number(buf.at), items }), 15 * 60);
+      return true;
+    }
+  }
+  const sent = await sendMessage(env, admin, text, false, null, kb, true);
+  const msgId = sent && sent !== true ? Number(sent) : 0;
+  // 换新卡时把上一张撤掉：私聊里始终只留一张外语封禁卡，不堆
+  if (buf && buf.id && Number(buf.id) !== msgId) await deleteMessage(env, admin, Number(buf.id)).catch(() => {});
+  if (msgId) {
+    await rememberValue(FOREIGN_JOIN_CARD, JSON.stringify({ id: msgId, at: now, items }), 15 * 60);
+  }
+  return Boolean(sent);
 }
 
 function sweepCard(list) {
