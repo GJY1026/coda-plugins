@@ -1841,6 +1841,9 @@ async function route(update, env, ctx) {
       await handleCallback(update.callback_query, env);
     } catch (error) {
       console.error('处理按钮失败', error && error.stack ? error.stack : error);
+      // 出了异常也必须回一句：不应答的话客户端会一直转圈，用户只会看到「点了没反应」。
+      // 以前这里只写日志，于是任何一处意外都会表现成「永远在加载」。
+      await answerCallback(env, update.callback_query.id, '刚才那下没处理完，再点一次').catch(() => {});
     }
     return;
   }
@@ -6814,7 +6817,9 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这个按钮过期了');
       return;
     }
-    const card = { text, kb };
+    // 这里必须取 panel 自己的文案：写成 { text, kb } 会去抓外层同名变量，
+    // 而这一层根本没有 text/kb —— 一点按钮就抛 ReferenceError，客户端只会一直转圈
+    const card = { text: panel.text, kb: panel.kb };
     // 跟其它群友卡一样原地翻：点进来是换掉上一张，不再多占一条
     if (chat && chat.type === 'private') {
       await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
