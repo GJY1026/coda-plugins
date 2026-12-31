@@ -9329,7 +9329,89 @@ function modifiedReviewCard(nick, authorId, fileName, url, messageId, linkUrl = 
   return { text, kb };
 }
 
+/**
+ * 群主回填：在群里回复某位作者发的那条安装包，说一句「设为最新」，
+ * 那位作者对应的按钮就直接指到那一条。
+ * 只给两种情况用：作者当时发的时候机器人没跟上（比如上线前），或者自动跟新写失败。
+ * 只认管理员，别人说这句一点用都没有。
+ */
+async function adminBackfillModified(env, message) {
+  const from = message.from || {};
+  if (!env.ADMIN_CHAT_ID || String(from.id) !== String(env.ADMIN_CHAT_ID)) return false;
+  const said = String(message.text || message.caption || '');
+  if (!/设为最新|指到这条|指到这条上|\/modbind/i.test(said)) return false;
+  const target = message.reply_to_message || null;
+  if (!target) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID),
+      '要回填的话，在群里回复那位作者发的那条安装包，再说「设为最新」——回复哪条，按钮就指哪条。',
+      false, null, null);
+    return true;
+  }
+  const doc = target.document || {};
+  const fileName = String(doc.file_name || '');
+  const packPlat = modifiedPackPlat(fileName);
+  const saidThere = String(target.text || target.caption || '');
+  const linkUrl = packPlat ? null : modifiedLinkTarget(saidThere);
+  if (!packPlat && !linkUrl) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), '你回复的那条既不是安装包、也没有链接，没法设成指向。', false, null, null);
+    return true;
+  }
+  const author = target.from || target.forward_from || null;
+  if (!author || !author.id) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), '这条看不出是谁发的（匿名或转发得太干净），认不出该记到哪位作者名下。', false, null, null);
+    return true;
+  }
+  const authors = await readModifiedAuthors(env);
+  const nameHay = `${author.first_name || ''} ${author.last_name || ''} ${author.username || ''}`;
+  const owned = authors[String(author.id)] && authors[String(author.id)].slot;
+  const byName = guessModifiedSlot(nameHay);
+  const slotKey = owned || byName || null;
+  if (!slotKey) {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID),
+      `认不出「${personName(author)}」是哪位作者。要认他的话，得先在后台把这条包当新作者加进去。`, false, null, null);
+    return true;
+  }
+  const slot = await slotByKey(env, slotKey);
+  if (!slot) return false;
+  const msgId = target.message_id;
+  const plat = packPlat === 'ios' ? null : packPlat;
+  const iosOk = packPlat === 'ios' && (!slot.hideIos || (slot.plats || []).includes('ios'));
+  let ok = false;
+  const ver = (fileName.match(MODIFIED_VER_RE) || [''])[0] || '';
+  try {
+    if (plat) {
+      await applyModifiedPlat(env, slot.key, plat, msgId, author, fileName, false, { auto: false, ver, byAdmin: true });
+      ok = true;
+    } else if (iosOk) {
+      await applyModified(env, slot.key, msgId, author, fileName, false, { auto: false, ver, byAdmin: true, plat: 'ios' });
+      ok = true;
+    }
+  } catch (error) {
+    console.error('回填二改版指向失败', error && error.message);
+  }
+  const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : 'iOS 版';
+  const targetLabel = plat ? `${slot.who} ${platLabel}` : slot.label;
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), ok
+    ? [
+      '✅ 指过去了',
+      '',
+      `「${targetLabel}」现在指：${fileName || linkUrl}`,
+      groupMessageUrl(msgId),
+      '',
+      '群友点面板上那个按钮就直接到这条，置顶卡不用重发。',
+    ].join('\n')
+    : [
+      '⚠️ 没写进去',
+      '',
+      `「${slot.who}」这位作者没有 ${platLabel}，或者这次 KV 写入失败（今天额度满了）。`,
+      '要换别的平台，回复那条包的时候把平台说清楚点，比如「设为安卓最新」。',
+    ].join('\n'), false, null, null);
+  return true;
+}
+
 async function maybeAskModifiedUpdate(env, chat, message) {
+  // 先看是不是群主在回填（回复某条包 + 「设为最新」）：这条优先，别被下面的自动跟新抢走
+  if (await adminBackfillModified(env, message)) return true;
   const doc = message.document || {};
   const fileName = doc.file_name || '';
   // 先认平台：iOS 的 ipa、安卓的 apk、Windows 的 exe/[windows-x64].zip
@@ -9417,7 +9499,9 @@ async function maybeAskModifiedUpdate(env, chat, message) {
 
   // 同一个人半小时内只问一次：连发两条包时别连环弹；不同平台分开算，iOS + Windows 一起发也各问一次
   const coolKey = `modified-ask:${from.id}:${updateUrl ? `link:${plat || '-'}` : (plat || 'ios')}`;
-  if (await cached(coolKey)) return true;
+  // 真的安装包不受半小时冷却限制：他连发两条（先发错了又补一条对的），按钮要跟到最后那条。
+  // 冷却只挡「只发链接 / 只发文字」那种容易重复打扰的情况。
+  if (!packPlat && await cached(coolKey)) return true;
   // 他刚发过安装包（已经问过一轮），紧接着一条链接是在补充说明，别再单开一张卡
   if (updateUrl && await cached(`modified-ask:${from.id}:packsent`)) return true;
   await remember(coolKey, 30 * 60);
@@ -9470,6 +9554,56 @@ async function maybeAskModifiedUpdate(env, chat, message) {
     const slot = await slotByKey(env, slotKey);
     const platLabel = plat ? (MODIFIED_PLATS[plat] || {}).label || plat : '';
     const targetLabel = plat ? `${slot.who} ${platLabel}` : slot.label;
+
+    // 作者本人发的真安装包（apk/ipa/exe/zip）：直接指到最新这条，不再问他「要不要换」。
+    // 以前这里发一张「要不要换」的卡等他点，他不点按钮就永远停在旧包上——面板看着像没更新，
+    // 其实是他没空点那张只有他自己能看见的卡。他只管发包，按钮该自己跟上。
+    // iOS 那边存的是「整槽一条」（map[slot.key]），安卓/Windows 才是按平台存，两条路得分开写
+    const iosOk = packPlat === 'ios' && (Boolean(slot && !slot.hideIos) || ((slot && slot.plats) || []).includes('ios'));
+    const autoTarget = plat ? plat : (iosOk ? 'ios' : null);
+    if (autoTarget) {
+      const ver = (String(fileName).match(MODIFIED_VER_RE) || [''])[0] || '';
+      const bound = Boolean(authors[String(from.id)]);
+      let wrote = true;
+      try {
+        // 第一次认下这个人时顺手把 uid 锁死（多花一次写）；之后每次发包只写一份指向
+        if (plat) {
+          await applyModifiedPlat(env, slot.key, plat, message.message_id, from, fileName, !bound, { auto: true, ver });
+        } else {
+          await applyModified(env, slot.key, message.message_id, from, fileName, !bound, { auto: true, ver, plat: 'ios' });
+        }
+      } catch (error) {
+        wrote = false;
+        console.error('自动跟新二改版指向失败', error && error.message);
+      }
+      const text = wrote
+        ? [
+          '✅ 已经指到最新这条',
+          '',
+          `群友面板「${targetLabel}」现在就是：`,
+          fileName ? `${fileName}${ver ? `（${ver}）` : ''}` : url,
+          '',
+          '群友点一下就到这里，不用你再说一遍，也不用点任何按钮。',
+          '下次再发包，我照样跟着换。',
+          '',
+          '（这条只有你能看到）',
+        ].join('\n')
+        : [
+          '⚠️ 这条没能写进去',
+          '',
+          `群友面板「${targetLabel}」还指着上一条：`,
+          url,
+          '',
+          '多半是今天 KV 写入额度满了（一天 1000 次）。额度北京 0 点重置，重发一次包我就再试一遍；',
+          '着急的话让群主在后台「🧩 二改版指向」里手动换一下。',
+          '',
+          '（这条只有你能看到）',
+        ].join('\n');
+      await sendEphemeral(env, chat.id, from.id, text, null)
+        || await sendMessage(env, String(from.id), text, false, null, null);
+      return true;
+    }
+
     const text = [
       '🧩 检测到二改版更新',
       '',
@@ -9604,15 +9738,23 @@ async function modifiedStatusText(env) {
     lines.push(slot.label + (slot.dynamic ? '（新增）' : ''));
     lines.push(`  ${item && item.url ? item.url : `${slot.defaultUrl}（默认）`}`);
     if (item && item.url) {
-      lines.push(`  ${jst(item.at)} · ${item.fromName || '（没记）'}${item.file ? ` · ${item.file}` : ''}`);
+      lines.push(`  ${jst(item.at)} · ${item.fromName || '（没记）'}${item.file ? ` · ${item.file}` : ''}${item.ver ? ` · ${item.ver}` : ''}${item.auto ? ' · 自动跟' : ''}`);
     }
     // 跨平台：安卓 / Windows 各自指到哪条，没发就写「还没发」
     for (const plat of (slot.plats || [])) {
       const tgt = await modifiedPlatTarget(env, slot, plat);
       const platLabel = (MODIFIED_PLATS[plat] || {}).label || plat;
-      lines.push(tgt
-        ? `  ${platLabel}：${tgt.url}${tgt.rec && tgt.rec.at ? ` · ${jst(tgt.rec.at)}` : '（内置默认）'}`
-        : `  ${platLabel}：还没发`);
+      // 一行看清：指到哪条、什么时候、作者发的什么文件、是自动跟的还是人手点的
+      if (!tgt) {
+        lines.push(`  ${platLabel}：还没发`);
+      } else {
+        const rec = tgt.rec || {};
+        const bits = [];
+        if (rec.at) bits.push(jst(rec.at));
+        if (rec.file) bits.push(rec.file);
+        if (rec.auto) bits.push('自动跟');
+        lines.push(`  ${platLabel}：${tgt.url}${bits.length ? ` · ${bits.join(' · ')}` : '（内置默认）'}`);
+      }
     }
     // 他发过文字说明但还没发包：标一条，方便你判断是不是该催
     const note = notes[slot.key];
@@ -9627,10 +9769,12 @@ async function modifiedStatusText(env) {
     ? `作者白名单：${who.map(([uid, a]) => `${a.name || '?'}${a.username ? ` @${a.username}` : ''}（${uid}）→${a.slot}`).join('、')}`
     : '作者白名单还是空的：现在靠昵称认人，哪位作者发一次包、你点一次确认，就把他的 uid 锁进来。');
   lines.push('');
-  lines.push('白名单里的人发新版：只问他本人；别人转发他们的版本：不理，谁都不打扰；');
+  lines.push('认得出的作者本人发安装包：直接指到最新那条，不再问他、也不问你（他只管发，按钮自己跟）；');
+  lines.push('别人转发他们的版本：不理，谁都不打扰；');
   lines.push('不在白名单、又只说「二改/魔改/重制版」的新包：发给你审，点「新增」就多一行按钮。');
-  lines.push('白名单作者只发日志不发包：只记一条（带 ⚠️ 说明比按钮新），顺手回他一句，按钮不动。');
+  lines.push('作者只发链接/只发日志不发包：那一支仍然问他本人一句，他不点就不动按钮（带 ⚠️ 标记说明比按钮新）。');
   lines.push('群友点「🧩 群友二改版」拿到的就是这里记的链接，置顶卡不用重发。');
+  lines.push('要手动换某一条（比如上线前作者已经发过、机器人没跟上）：在群里回复那条安装包，发一句「设为最新」。');
 
   // 原版两条：只读展示，作者一发包就自动跟，不用你点
   const orig = await readOriginalMap(env);
