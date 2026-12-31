@@ -114,11 +114,11 @@
     {
       "id": "netease",
       "name": "网易云音乐",
-      "version": "1.1.0",
+      "version": "1.1.2",
       "description": "接入网易云音乐，支持扫码、短信与网页登录、曲库与歌单管理、搜索、首页推荐、每日推荐、私人漫游、心动模式、排行榜与歌单广场。按登录账号权限支持标准至 Hi-Res、高清臻音、沉浸环绕声及超清母带播放，并提供逐字歌词与翻译、评论、听歌排行、云盘管理与听歌记录上报。",
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/netease.codaplugin",
-      "sha256": "5d1d3adb2084dfe86462c0d597fea4f27029e40b9d09180f5efc3ed43d8414ff",
+      "sha256": "edc7749a28068060cd39f3674c2ef0c7b941ffc218c0d72eb084600c1a2cebaa",
       "channel": "stable",
       "tag": "正式版"
     },
