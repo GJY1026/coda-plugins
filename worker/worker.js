@@ -4111,7 +4111,8 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
 function appealVerdictClosed(rec) {
   if (!rec) return false;
   if (rec.appealable !== false) return false;
-  return !/外语昵称|名字就可疑|昵称/.test(String(rec.reason || ''));
+  // 「同一批邀请链接」是洪水档的旧档案；简介放一次性私链是铁证档，别被这个词一起放进来
+  return !/外语昵称|名字就可疑|昵称|同一批邀请链接/.test(String(rec.reason || ''));
 }
 
 // ---------------- 误封申诉：他先找我，我再找你 ----------------
@@ -7309,7 +7310,19 @@ async function clearLinkFlood(env, chat, linkHash) {
  * 分开返回是因为封号会失败（权限、对方已自行退群、API 抖动），
  * 通知里不能把「进群数」当成「封掉数」写，否则数字对不上人。
  */
-async function banFloodBatch(env, chat, ids) {
+async function banFloodBatch(env, chat, items) {
+  const list = (Array.isArray(items) ? items : [])
+    .map((x) => {
+      if (!x) return null;
+      // 带对象进来的按对象里的 bad 分档；只传一串 id 的旧调用方式，当成「这一批都要封」（本来的语义）
+      if (typeof x === 'object') return { id: x.id, bad: x.bad ? 1 : 0, n: x.n || '' };
+      return { id: x, bad: 1, n: '' };
+    })
+    .filter((x) => x && x.id);
+  // 按人判，不按批判：以前是「这一波凑够可疑数就把整批 id 全封」，
+  // 跟着朋友链接一起进来的真人（09:11 那批里的 Allen）就是这么被带走的。
+  const badOnes = list.filter((x) => x.bad);
+  const cleanOnes = list.filter((x) => !x.bad);
   const banned = [];
   let told = 0;
   // 一批可能十几个号：说明最多试 6 次，够让还留在群里的人收到，也不至于把 API 打满。
@@ -7317,8 +7330,8 @@ async function banFloodBatch(env, chat, ids) {
   // 有人还在群里、有人已经退群，一刀切会让还在的那几个也拿不到申诉入口。
   let tellBudget = 6;
   let missStreak = 0;
-  for (const id of ids) {
-    const one = { id: Number(id) };
+  for (const item of badOnes) {
+    const one = { id: Number(item.id) };
     let toldThis = false;
     if (missStreak < 2 && tellBudget > 0) {
       tellBudget -= 1;
@@ -7329,7 +7342,7 @@ async function banFloodBatch(env, chat, ids) {
       if (toldThis) { told += 1; missStreak = 0; }
       else missStreak += 1;
     }
-    // 说明只发前 3 个（省 API），但档案要全员留：以前第 4 个人起来申诉，我只会回
+    // 说明只发前 6 个（省 API），但档案要全员留：以前第 4 个人起来申诉，我只会回
     // 「我这边没有你的处置记录」——真被朋友拉进那一波的人就彻底没路了。
     // 洪水不算「百分百确定」，所以这一档也给申诉口子（判死的那几档仍然是 false）。
     if (!toldThis) {
@@ -7337,10 +7350,18 @@ async function banFloodBatch(env, chat, ids) {
         kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban', appealable: true,
       });
     }
-    const ok = await tgCall(env, 'banChatMember', { chat_id: (chat || {}).id, user_id: Number(id), revoke_messages: true });
-    if (ok) banned.push(String(id));
+    const ok = await tgCall(env, 'banChatMember', { chat_id: (chat || {}).id, user_id: Number(item.id), revoke_messages: true });
+    if (ok) banned.push(String(item.id));
   }
-  return { done: banned.length, ids: banned, told };
+  // 名字看着正常的：群里一个都不动，只进待封清单，等群主自己点「全部封禁」
+  const kept = [];
+  for (const item of cleanOnes) {
+    kept.push({ id: String(item.id), n: String(item.n || '') });
+    try {
+      await sweepAdd(env, { id: Number(item.id), first_name: String(item.n || '') });
+    } catch { /* 清单写不进去就少一条记录，人照旧留在群里 */ }
+  }
+  return { done: banned.length, ids: banned, told, kept };
 }
 
 /**
@@ -7348,29 +7369,36 @@ async function banFloodBatch(env, chat, ids) {
  * 进来多少（seen）和封掉多少（banned）是两个数，必须分开写 ——
  * 封号会失败（权限、对方已退群、API 抖动），把两者混成一个数就是在编数字。
  */
-async function floodAlert(env, inviteLink, seen, banned, badCount, people, bannedIds, told = 0) {
+async function floodAlert(env, inviteLink, seen, banned, badCount, people, bannedIds, told = 0, keptList = []) {
   if (!env.ADMIN_CHAT_ID) return;
   const rows = Array.isArray(people) ? people : [];
   const doneIds = Array.isArray(bannedIds) ? bannedIds.map(String) : [];
+  const kept = Array.isArray(keptList) ? keptList : [];
+  const keptIds = kept.map((x) => String(x.id));
   const lines = [
     `🚪 同一条邀请链接 10 分钟内进来 ${seen} 个，其中 ${badCount} 个名字就可疑`,
     `链接（我没动它）：${inviteLink}`,
     '',
   ];
-  if (banned >= seen) {
-    lines.push(`这一波 ${seen} 个全封了，连他们发过的消息一起撤。`);
-  } else {
-    lines.push(`这一波 ${seen} 个，封掉了 ${banned} 个，还有 ${seen - banned} 个没封成。`);
-    const missed = rows.filter((item) => !doneIds.includes(String(item.id)));
-    if (missed.length) {
-      lines.push(`没封成的是这几个（我自己再试一次，或你手动踢）：`);
-      missed.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
-    }
+  const badRows = rows.filter((item) => item.bad);
+  const missed = badRows.filter((item) => !doneIds.includes(String(item.id)));
+  if (doneIds.length) lines.push(`按人判：名字可疑的 ${doneIds.length} 个封了，连他们发过的消息一起撤。`);
+  if (missed.length) {
+    lines.push(`还有 ${missed.length} 个我封不掉（权限 / 已退群 / 接口抖动），你自己试一下：`);
+    missed.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
+  }
+  if (kept.length) {
+    lines.push('');
+    lines.push(`名字看着正常的 ${kept.length} 个，我一个都没动 —— 已放进待封清单：`);
+    kept.slice(0, 20).forEach((item) => lines.push(`· ${item.n || '?'}（${item.id}）`));
+    lines.push('确认是同一波就点下面「全部封禁」；不想动就放着，清单自己会过期。');
   }
   if (rows.length) {
+    lines.push('');
     lines.push('这一波都有谁：');
     rows.slice(0, 20).forEach((item) => {
-      const mark = doneIds.includes(String(item.id)) ? '已封' : '未封';
+      const mark = doneIds.includes(String(item.id)) ? '已封'
+        : (keptIds.includes(String(item.id)) ? '名字正常·未动（进清单）' : '未封');
       lines.push(`· ${item.n || '?'}（${item.id}）${mark}`);
     });
     if (rows.length > 20) lines.push(`…另外 ${rows.length - 20} 个`);
@@ -7379,9 +7407,14 @@ async function floodAlert(env, inviteLink, seen, banned, badCount, people, banne
   lines.push(told
     ? `说明：其中 ${told} 个收到了单独说明（群里只有他自己能看到）。`
     : '说明：这批人刚进来就走，单独说明没递到他们手里。');
-  lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免。');
-  lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
-  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, APPEAL_NOTICE_KB, false);
+  lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免；被封的人私聊我发「申诉」也能走复核。');
+  lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，名字正常的进清单等你点头。');
+  const rowsKb = [
+    ...(kept.length ? SWEEP_KEYBOARD.inline_keyboard : []),
+    ...APPEAL_NOTICE_KB.inline_keyboard,
+  ];
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null,
+    rowsKb.length ? { inline_keyboard: rowsKb } : APPEAL_NOTICE_KB, false);
 }
 
 /**
@@ -7847,11 +7880,11 @@ async function handleChatMember(change, env) {
     const rush = await linkFloodMark(env, chat, inviteLink, user);
     const enough = rush.count >= LINK_FLOOD_LIMIT;
     if (enough && rush.bad >= LINK_FLOOD_SUSPECT && rush.bad * 2 >= rush.count) {
-      const result = await banFloodBatch(env, chat, rush.ids.map((x) => x.id));
+      const result = await banFloodBatch(env, chat, rush.ids);
       await clearLinkFlood(env, chat, rush.linkHash);
       // 封照做（幂等，宁可重复封不可漏封）；通知只发一次
       if (await floodAlertAllowed(env, chat, rush.linkHash)) {
-        await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids, result.told);
+        await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids, result.told, result.kept);
       }
       return;
     }
