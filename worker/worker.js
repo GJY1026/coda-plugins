@@ -7035,17 +7035,38 @@ function welcomeText() {
 }
 
 const WELCOME_SEEN = new Map();
+// 上一次没递到他手上（客户端太旧、群里不支持 ephemeral、他当场就退了）：
+// 记一笔，他 20 分钟内再进来一次时补发 —— 「进群都发欢迎卡」不能卡在第一次没送出去上
+const WELCOME_MISS = new Map();
 
 /** 同一个人进群可能连发几条 chat_member，10 分钟内只欢迎一次，别刷屏也别重复耗接口 */
 function welcomeOnce(chatId, userId) {
   const key = `${chatId}:${userId}`;
   const now = Date.now();
-  if (now - (WELCOME_SEEN.get(key) || 0) < 10 * 60 * 1000) return false;
+  const missed = WELCOME_MISS.get(key) || 0;
+  const retry = missed && now - missed <= 20 * 60 * 1000;
+  if (!retry && now - (WELCOME_SEEN.get(key) || 0) < 10 * 60 * 1000) return false;
   WELCOME_SEEN.set(key, now);
   if (WELCOME_SEEN.size > 500) {
     for (const [k, v] of WELCOME_SEEN) if (now - v > 10 * 60 * 1000) WELCOME_SEEN.delete(k);
   }
   return true;
+}
+
+/**
+ * 有人进群、而且人还留在群里：给他发欢迎卡。
+ * 先走群内 ephemeral（群里只有他自己看得到，不留痕），递不到再退一步私聊
+ * （对方没点过机器人就发不出去，也不吵人），两次都不成记一笔等他下次进来补。
+ */
+async function sendWelcomeCard(env, chat, user) {
+  if (!chat || !chat.id || !user || !user.id) return false;
+  const key = `${chat.id}:${user.id}`;
+  const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
+  if (delivered) { WELCOME_MISS.delete(key); return true; }
+  const dmed = await sendMessage(env, String(user.id), welcomeText(), false, null, PANEL_KEYBOARD);
+  if (dmed) WELCOME_MISS.delete(key);
+  else WELCOME_MISS.set(key, Date.now());
+  return Boolean(dmed);
 }
 
 /** 有人进群：只给他本人发一张欢迎卡，群里不留痕，也不记账 */
@@ -7886,7 +7907,8 @@ async function handleChatMember(change, env) {
       if (await floodAlertAllowed(env, chat, rush.linkHash)) {
         await floodAlert(env, inviteLink, rush.count, result.done, rush.bad, rush.ids, result.ids, result.told, result.kept);
       }
-      return;
+      // 被封掉的人到此为止；名字正常、被我放过的人还要往下走，照样领欢迎卡
+      if (result.ids.includes(String(user.id))) return;
     }
     // 进得够密、但名字都没暴露（纯英文名那一批）：一个人都不动，只报一声。
     if (enough) await floodNotice(env, chat, inviteLink, rush.count, rush.bad);
@@ -7948,11 +7970,8 @@ async function handleChatMember(change, env) {
     }
   }
 
-  const delivered = await sendEphemeral(env, chat.id, user.id, welcomeText(), PANEL_KEYBOARD);
-  if (!delivered) {
-    // 客户端太旧或群里不支持，退一步私聊（对方没点过机器人就发不出去，也不吵人）
-    await sendMessage(env, String(user.id), welcomeText(), false, null, PANEL_KEYBOARD);
-  }
+  // 走到这儿的人都是「还留在群里」的：统一发欢迎卡（被黑名单/外语昵称/简介挂链封掉的早就 return 了）
+  await sendWelcomeCard(env, chat, user);
 
 }
 
