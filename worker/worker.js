@@ -74,10 +74,13 @@ const PANEL_DUE_KEY = 'meta:panel_due';       // 最早要到期的时刻；没�
 const PANEL_TTL = 1 * 60 * 1000;              // 公开面板活 1 分钟（cron 每分钟扫，实际 1~2 分钟内消失）
 
 // 按钮组：动能自己走，别让人记指令
+// 所有群友卡的「回去」都长这一样：一级卡底部一行回菜单，二级卡先回上一级、再回菜单
+const BACK_ROW = [{ text: '🏠 回菜单', callback_data: 'p:help' }];
+
 const PANEL_KEYBOARD = {
   inline_keyboard: [
     // 卡是原地翻的（点一张换一张，不新发），所以必须留一条回菜单的路，否则进了子卡回不去
-    [{ text: '🗂 回到菜单', callback_data: 'p:help' }],
+    [{ ...BACK_ROW[0] }],
     [{ text: '🔗 插件源', callback_data: 'p:source' }, { text: '🎵 音源', callback_data: 'p:audio' }],
     [{ text: '📦 文件使用说明', callback_data: 'p:install' }, { text: '📲 怎么装 Coda', callback_data: 'p:coda' }],
     [{ text: '📢 关于 CarPlay', callback_data: 'p:carplay' }, { text: '📢 关于灵动岛', callback_data: 'p:island' }],
@@ -271,8 +274,6 @@ async function audioAutoAdd(env, message, item) {
   return rec;
 }
 
-const BACK_ROW = [{ text: '⬅️ 回菜单', callback_data: 'p:help' }];
-
 async function audioListKeyboard(env) {
   const auto = await audioAutoList(env);   // 新的在前
   const rows = [];
@@ -356,6 +357,7 @@ async function originalKb(env) {
   const rows = [];
   if (map.stable && map.stable.url) rows.push([{ text: '最新正式版', url: map.stable.url }]);
   if (map.beta && map.beta.url) rows.push([{ text: '最新测试版', url: map.beta.url }]);
+  rows.push(BACK_ROW);
   return { inline_keyboard: rows };
 }
 
@@ -553,6 +555,8 @@ async function modifiedKb(env) {
     if (!url) continue;
     rows.push([{ text: slot.label, url }]);
   }
+  // 这张卡以前没留回头路：点进来就只能再发一次「菜单」，多一张废卡
+  rows.push(BACK_ROW);
   return { inline_keyboard: rows };
 }
 
@@ -576,7 +580,10 @@ Coda 开源免费，一直靠作者自己维护。
 
 // 兜底提示只有一个按钮：直接把这个人的私聊窗口带出来，省得他去找
 const DONATE_KB = {
-  inline_keyboard: [[{ text: '💬 领收款码', url: `https://t.me/${BOT_USERNAME}?start=donate` }]],
+  inline_keyboard: [
+    [{ text: '💬 领收款码', url: `https://t.me/${BOT_USERNAME}?start=donate` }],
+    [{ ...BACK_ROW[0] }],
+  ],
 };
 
 const DONATE_DM_OK = `❤️ 二维码已经私发给你了，微信/支付宝扫一扫就行。
@@ -6082,7 +6089,10 @@ async function publishPublicPanel(env, message) {
   // 只把 ephemeral_message_id 记进边缘缓存，接下来点按钮就能在同一张卡上原地翻（见 ephCardKey）
   const shown = await sendEphemeral(env, chat.id, from.id, PUBLIC_PANEL_TEXT, PANEL_KEYBOARD);
   if (shown) {
-    if (Number(shown) > 1) await rememberValue(ephCardKey(chat.id, from.id), Number(shown), EPH_CARD_TTL);
+    if (Number(shown) > 1) {
+      ephMemoSet(ephCardKey(chat.id, from.id), Number(shown));
+      await rememberValue(ephCardKey(chat.id, from.id), Number(shown), EPH_CARD_TTL);
+    }
     return true;
   }
 
@@ -6187,7 +6197,7 @@ async function modifiedAuthorPanel(env, slotKey) {
   for (const plat of plats) platBtns.push(platBtn(plat));
   const rows = [];
   for (let i = 0; i < platBtns.length; i += 2) rows.push(platBtns.slice(i, i + 2));
-  rows.push([{ text: '🔙 返回二改版', callback_data: 'p:modified' }]);
+  rows.push([{ text: '🔙 返回二改版', callback_data: 'p:modified' }], BACK_ROW);
 
   const platNames = [
     ...(showIos ? ['iOS'] : []),
@@ -6237,6 +6247,7 @@ async function modifiedPlatPanel(env, slotKey, plat) {
     inline_keyboard: [
       ...(target ? [[{ text: '⬇️ 去下载', url: target.url }]] : []),
       back,
+      BACK_ROW,
     ],
   };
   return { text, kb, ready: Boolean(target), slot, platMeta };
@@ -6789,13 +6800,12 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, '这个按钮过期了');
       return;
     }
-    const { text, kb } = panel;
-
+    const card = { text, kb };
+    // 跟其它群友卡一样原地翻：点进来是换掉上一张，不再多占一条
     if (chat && chat.type === 'private') {
-      await sendMessage(env, String(chat.id), text, false, null, kb);
+      await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
     } else if (chat && chat.id) {
-      const ok = await sendEphemeral(env, chat.id, userId, text, kb);
-      if (!ok) await sendMessage(env, String(userId), text, false, null, kb);
+      await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
     } else {
       await sendMessage(env, String(userId), text, false, null, kb);
     }
@@ -6812,11 +6822,11 @@ async function handleCallback(cq, env) {
       return;
     }
     const { text, kb, ready: target } = panel;
+    const card = { text, kb };
     if (chat && chat.type === 'private') {
-      await sendMessage(env, String(chat.id), text, false, null, kb);
+      await replyPrivateCard(env, chat.id, (cq.message || {}).message_id, card);
     } else if (chat && chat.id) {
-      const ok = await sendEphemeral(env, chat.id, userId, text, kb);
-      if (!ok) await sendMessage(env, String(userId), text, false, null, kb);
+      await replyGroupCard(env, chat.id, userId, card, (cq.message || {}).ephemeral_message_id);
     } else {
       await sendMessage(env, String(userId), text, false, null, kb);   // 连群 id 都没记住：退私聊，别静默丢掉
     }
@@ -7524,13 +7534,14 @@ async function handleCallback(cq, env) {
       return;
     }
     const sentPrivate = await sendDonate(env, String(userId), null);
+    const ephHint = (cq.message || {}).ephemeral_message_id;
     if (sentPrivate) {
-      await sendEphemeral(env, chat.id, userId, DONATE_DM_OK, PANEL_KEYBOARD);
+      await replyGroupCard(env, chat.id, userId, { text: DONATE_DM_OK, kb: PANEL_KEYBOARD }, ephHint);
       await answerCallback(env, cq.id, '已私发');
       return;
     }
     // 没跟机器人私聊过：Telegram 不允许机器人主动开私聊，图发不过去，只能先给他本人一条文字 + 领码按钮
-    await sendEphemeral(env, chat.id, userId, DONATE_FALLBACK, DONATE_KB);
+    await replyGroupCard(env, chat.id, userId, { text: DONATE_FALLBACK, kb: DONATE_KB }, ephHint);
     await answerCallback(env, cq.id, '点「💬 领收款码」按开始，两张码就发你');
     return;
   }
@@ -7637,6 +7648,19 @@ async function deleteEphemeralCard(env, chatId, uid, ephId) {
 /** 记住「某人在某个群里的那张卡」在哪，好让下次点按钮原地改它（边缘缓存，零 KV） */
 const EPH_CARD_PREFIX = 'ephcard:';
 const EPH_CARD_TTL = 15 * 60;
+// 位置两级记：isolate 内存（同机房连续点击必中）+ 边缘缓存（跨 isolate 兜底）。
+// 先前只有边缘缓存，换机房就丢位置、只能再发一张新卡，用户看到的就是「怎么又新发了」。
+const EPH_CARD_MEMO = new Map();
+const EPH_CARD_MEMO_MAX = 400;
+function ephMemoSet(key, id) {
+  EPH_CARD_MEMO.delete(key);
+  EPH_CARD_MEMO.set(key, id);
+  if (EPH_CARD_MEMO.size > EPH_CARD_MEMO_MAX) EPH_CARD_MEMO.delete(EPH_CARD_MEMO.keys().next().value);
+}
+function ephMemoGet(key) {
+  return Number(EPH_CARD_MEMO.get(key)) || 0;
+}
+
 function ephCardKey(chatId, uid) {
   return `${EPH_CARD_PREFIX}${chatId}:${uid}`;
 }
@@ -7648,8 +7672,9 @@ function ephCardKey(chatId, uid) {
  */
 async function replyGroupCard(env, chatId, uid, card, ephIdHint = 0) {
   const placeKey = ephCardKey(chatId, uid);
-  const ephId = Number(ephIdHint) || Number(await recall(placeKey)) || 0;
+  const ephId = Number(ephIdHint) || ephMemoGet(placeKey) || Number(await recall(placeKey)) || 0;
   if (ephId && await editEphemeralCard(env, chatId, uid, ephId, card.text, card.kb)) {
+    ephMemoSet(placeKey, ephId);
     await rememberValue(placeKey, ephId, EPH_CARD_TTL);
     return 'edited';
   }
@@ -7657,7 +7682,10 @@ async function replyGroupCard(env, chatId, uid, card, ephIdHint = 0) {
   const sent = Number(await sendEphemeral(env, chatId, uid, card.text, card.kb)) || 0;
   if (sent) {
     // 1 只代表「发出去了没带回 id」，那种别记，记了下次也改不动
-    if (sent > 1) await rememberValue(placeKey, sent, EPH_CARD_TTL);
+    if (sent > 1) {
+      ephMemoSet(placeKey, sent);
+      await rememberValue(placeKey, sent, EPH_CARD_TTL);
+    }
     return 'new';
   }
   await sendMessage(env, String(uid), card.text, false, null, card.kb);
