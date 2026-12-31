@@ -138,7 +138,10 @@ def deploy_latest():
     items = (versions.get("items") or []) if isinstance(versions, dict) else []
     if not items:
         return None
-    newest = sorted(items, key=lambda v: v.get("number", 0))[-1]
+    # 坑（2026-12-31 踩过）：按 number 挑「最新」在连续两次部署时会挑到上一版，
+    # 平台上就成了「最新版本没部署」，紧接着写 secret 直接 400/10215 整轮失败。
+    # 按 created_on 排序才真的取到刚上传那一版。
+    newest = sorted(items, key=lambda v: (str(v.get("created_on") or ""), v.get("number") or 0))[-1]
     body = json.dumps({"strategy": "percentage",
                        "versions": [{"version_id": newest["id"], "percentage": 100}]}).encode()
     return cf("POST", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/deployments", body,
@@ -153,8 +156,24 @@ def enable_workers_dev():
 
 def put_secret(name, value):
     body = json.dumps({"name": name, "text": value, "type": "secret_text"}).encode()
-    return cf("PUT", f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/secrets", body,
-              {"Content-Type": "application/json"})
+    path = f"/accounts/{account_id()}/workers/scripts/{SCRIPT_NAME}/secrets"
+    try:
+        return cf("PUT", path, body, {"Content-Type": "application/json"})
+    except SystemExit as error:
+        # 10215 = 平台认为「最新版本还没部署」。代码本身已经部署成功，
+        # 这里再发布一次再写；还是不行就只告警 —— 值没变，线上原值继续生效，
+        # 不该因为一次 secret 写入把整轮部署判成失败（2026-12-31 就这样白挂过一次）。
+        if "10215" not in str(error):
+            raise
+        print(f"   [提示] {name}：平台报 10215（最新版本未部署），重新发布后再写一次")
+        deploy_latest()
+        try:
+            return cf("PUT", path, body, {"Content-Type": "application/json"})
+        except SystemExit as again:
+            if "10215" not in str(again):
+                raise
+            print(f"   [警告] {name} 没写进去，线上原值继续生效（值没变就不用管）")
+            return None
 
 
 def workers_subdomain():
