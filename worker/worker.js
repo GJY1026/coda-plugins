@@ -5579,7 +5579,26 @@ function floodRepeatSig(text) {
 }
 
 /** 记一条，返回「这次凑够同款了」的清单；没凑够返回 null */
+// 机器人自己的指令词：连着发三次「菜单」只是卡没出来、想再要一张，不是刷屏。
+// 2026-12-31 @Zmay19ta 连发「菜单」被当成同款刷屏删了并警告 —— 这种误伤比漏判更伤群友。
+const FLOOD_BARE_CMD = ['菜单', '帮助', '面板', '小助手', '小助理', '喂饭', '插件源', '装法', '投稿', '设置', '规则'];
+
+/** 整条消息就是一个指令（「菜单」「/menu」「菜单@机器人」「@机器人 菜单」）→ 不算刷屏 */
+function floodIsBareCommand(text) {
+  const bare = spamFlatten(String(text || ''))
+    .replace(new RegExp(`@${BOT_USERNAME}`, 'ig'), '')
+    .replace(/^@\S+\s*/, '')
+    .replace(/[\s,，.。!！?？~～、:：;；]+$/g, '')
+    .trim();
+  if (!bare || bare.length > 12) return false;
+  if (/^\/[a-z]{2,12}$/i.test(bare)) return true;   // /start、/menu、/ban 这类
+  if (/^\/[^\s]{1,10}$/.test(bare)) return true;    // /命令 这类中文 slash 命令
+  return FLOOD_BARE_CMD.includes(bare);
+}
+
 function floodRepeatMark(chatId, uid, message, text) {
+  // 指令不算刷屏：他在要菜单，不是在打广告
+  if (floodIsBareCommand(text)) return null;
   const sig = floodRepeatSig(text);
   if (!sig || String(text).length > FLOOD_REPEAT_MAX_LEN) return null;
   const key = `${chatId}:${uid}`;
