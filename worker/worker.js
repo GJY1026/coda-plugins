@@ -20,6 +20,7 @@ const INDEX_URL = `${REPO_RAW}/index.json`;
 // 自建镜像：Worker 反代 GitHub raw，边缘缓存 5 分钟。jsDelivr 对 @main 有最长 12 小时缓存，
 // 会出现「清单写 1.2.3、包已经是 1.2.4」这种错配，装的时候 sha 校验直接失败。
 const INDEX_MIRROR = 'https://coda-plugins-bot.2849846457.workers.dev/index.json';
+const MIRROR_ORIGIN = INDEX_MIRROR.replace(/\/index\.json$/, '');   // 镜像站自己的域名（包地址改写要用）
 /** 插件包第二上游：raw 被按 IP 限流（429）时改走 jsDelivr 的同一份文件 */
 const PLUGIN_CDN = 'https://cdn.jsdelivr.net/gh/GJY1026/coda-plugins@main/plugins';
 const PLUGIN_FILE_RE = /^\/plugins\/([A-Za-z0-9._-]{1,120}\.codaplugin)$/;
@@ -1345,7 +1346,9 @@ async function pollUpdates(env) {
 /** 自建插件源镜像：清单和包都反代，边缘缓存 5 分钟，手机不用直连 raw（绕开 429） */
 async function indexMirrorResponse(request, env) {
   const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' };
-  const origin = new URL(request.url).origin;
+  // 自检是在本机直接调这个函数、手里没有 request，所以不能拿 request.url 硬拼域名。
+  // 站点域名本身就是固定的（INDEX_MIRROR 指向它），从那里派生一份即可。
+  const origin = request && request.url ? new URL(request.url).origin : MIRROR_ORIGIN;
   try {
     const upstream = await fetch(INDEX_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
     const body = await upstream.text();
@@ -2197,7 +2200,7 @@ async function diagText(env) {
 
   // 镜像在本机上验：直接走镜像自己的处理逻辑，不去 fetch 自己的域名（Worker 请求自己的路由会被拦，会误报）
   const mirror = await timed(async () => {
-    const response = await indexMirrorResponse(env);
+    const response = await indexMirrorResponse(null, env);
     const text = await response.text();
     if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
     const data = JSON.parse(text);
