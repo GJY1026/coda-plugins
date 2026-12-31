@@ -3608,22 +3608,22 @@ async function tgCall(env, method, payload) {
  * 能说话、能发文件、能发贴纸和投票、能出链接预览；拉人、置顶、改群资料、管理话题一律没有。
  */
 const MEMBER_RIGHTS = {
-  // 群主定的档：只留「发送消息 / 发送媒体文件 / 添加成员」这三行是开的，
-  // 其余全关（贴纸和 GIF、投票、链接预览、置顶、编辑成员标签、创建话题、改群资料）。
+  // 群主定的档 = 群里正常群友的面板（截图核对过）：发送消息 + 发送媒体文件 10/10 全开 + 添加成员；
+  // 管理类一律不给（置顶消息、编辑成员标签、创建话题、修改群组信息）。
   can_send_messages: true,
-  can_send_audios: true,
-  can_send_documents: true,
-  can_send_photos: true,
-  can_send_videos: true,
-  can_send_video_notes: true,
-  can_send_voice_notes: true,
-  can_invite_users: true,
-  can_send_polls: false,
-  can_send_other_messages: false,
-  can_add_web_page_previews: false,
-  can_change_info: false,
-  can_pin_messages: false,
-  can_manage_topics: false,
+  can_send_photos: true,          // 发送图片
+  can_send_videos: true,          // 发送视频
+  can_send_other_messages: true,  // 发送贴纸和 GIF 动态图
+  can_send_audios: true,          // 发送音乐
+  can_send_documents: true,       // 发送文件
+  can_send_voice_notes: true,     // 发送语音消息
+  can_send_video_notes: true,     // 发送视频消息
+  can_add_web_page_previews: true,// 嵌入链接预览
+  can_send_polls: true,           // 发起投票
+  can_invite_users: true,         // 添加成员
+  can_change_info: false,         // 修改群组信息
+  can_pin_messages: false,        // 置顶消息
+  can_manage_topics: false,       // 创建/管理话题
 };
 
 /** 把某个人的权限钉成普通群友（解封之后必须调一次，否则他比群友多权） */
