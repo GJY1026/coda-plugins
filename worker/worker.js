@@ -649,6 +649,7 @@ const ADMIN_CMDS = [
       { label: '✅ 打开拦截', data: 'c:spamon' },
       { label: '⏸ 关闭拦截', data: 'c:spamoff' },
       { label: '🔤 关键词', data: 'a:rules' },
+      { label: '📢 误封申诉说明', data: 'a:appealnotice' },
       { label: '🧾 白名单', data: 'c:white' },
       { label: '🧪 试判一条', data: 'c:test' },
     ],
@@ -4099,6 +4100,19 @@ async function spamTellTarget(env, chat, target, plan, quote = '') {
   return shown;
 }
 
+/**
+ * 这条处置记录还接不接申诉。
+ * 默认看档案里的 appealable：判死的档写 false，就不接、不回。
+ * 例外是「只凭昵称判」的那一档（外语昵称 / 名字可疑 / 昵称看着像批量号）——
+ * 这类本来就可能看走眼，早期档案又被写成 appealable=false，人在私聊里申诉过来
+ * 会被机器人一言不发吞掉，等于没有申诉口子。所以按 reason 兜一层，老档案也受理。
+ */
+function appealVerdictClosed(rec) {
+  if (!rec) return false;
+  if (rec.appealable !== false) return false;
+  return !/外语昵称|名字就可疑|昵称/.test(String(rec.reason || ''));
+}
+
 // ---------------- 误封申诉：他先找我，我再找你 ----------------
 // 以前文案让被处置的人「去找群主」，等于把活推给一个不在场的人。
 // 现在他私聊我发一句「申诉」，我先把当初怎么判的、判得站不站得住理清，
@@ -4623,7 +4637,7 @@ async function handleAppeal(env, chatId, message) {
   const rec = await spamCaseRead(env, uid);
   // 判死的档（硬特征、语种、黑名单、洪水、你亲手点的）：不接、不回、不给你发卡。
   // 这些是「百分百确定」那一类，再走复核只会把噪声搬到你面前，也让号知道申诉这条路通着。
-  if (rec && rec.appealable === false) return true;
+  if (appealVerdictClosed(rec)) return true;
 
   // 冷却走 KV 而不是 caches.default：caches.default 按机房各存一份，
   // 他换个出口 IP 落到别的机房，6 小时冷却就白设了，重点是你会被同一件事刷两遍。
@@ -6473,6 +6487,15 @@ async function handleCallback(cq, env) {
       await answerCallback(env, cq.id, null);
       return;
     }
+    else if (action === 'appealnotice') {
+      // 封完一批之后补一条全群可见的说明：已封的人看不到，但还在群里的朋友能转给他
+      const posted = await postAppealNotice(env);
+      await answerCallback(env, cq.id, posted ? '已在群里发了' : '没发出去');
+      if (!posted) {
+        await sendMessage(env, adminChat, '⚠️ 那条群消息没发出去（可能没发消息权限，或群 ID 不对）。过一会儿再点一次。', false, null, await backKb(env));
+      }
+      return;
+    }
     else if (action === 'rules') {
       await swapPanel(env, cq, adminChat, await ruleText(env), ruleKb(await spamCustomRules(env)));
       await answerCallback(env, cq.id, null);
@@ -7192,19 +7215,22 @@ async function clearLinkFlood(env, chat, linkHash) {
 async function banFloodBatch(env, chat, ids) {
   const banned = [];
   let told = 0;
-  let tellBudget = 3; // 一批可能十几个号：说明最多试 3 次，够让人知道，也不至于把 API 打满
-  let tellReachable = true;
+  // 一批可能十几个号：说明最多试 6 次，够让还留在群里的人收到，也不至于把 API 打满。
+  // 以前是「第一个人递不到就整批放弃」，但那一个人的可达性不代表别人：这批人常常是
+  // 有人还在群里、有人已经退群，一刀切会让还在的那几个也拿不到申诉入口。
+  let tellBudget = 6;
+  let missStreak = 0;
   for (const id of ids) {
     const one = { id: Number(id) };
     let toldThis = false;
-    if (tellReachable && tellBudget > 0) {
+    if (missStreak < 2 && tellBudget > 0) {
       tellBudget -= 1;
       // 先说明再封：封完他就收不到群内消息了
       toldThis = await spamTellTarget(env, chat, one, {
         kind: 'flood', reason: '同一批邀请链接涌进来', action: 'ban', appealable: true,
       });
-      if (toldThis) told += 1;
-      else tellReachable = false;
+      if (toldThis) { told += 1; missStreak = 0; }
+      else missStreak += 1;
     }
     // 说明只发前 3 个（省 API），但档案要全员留：以前第 4 个人起来申诉，我只会回
     // 「我这边没有你的处置记录」——真被朋友拉进那一波的人就彻底没路了。
@@ -7258,7 +7284,7 @@ async function floodAlert(env, inviteLink, seen, banned, badCount, people, banne
     : '说明：这批人刚进来就走，单独说明没递到他们手里。');
   lines.push('封错了就 /unban 上面括号里的数字id，会顺手给他 7 天名字豁免。');
   lines.push('链接不撤也不标，后面再涌进来还是按人判：名字可疑的当场封，成批进来就一批一起封。');
-  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null, false);
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, APPEAL_NOTICE_KB, false);
 }
 
 /**
@@ -7299,14 +7325,44 @@ async function floodNotice(env, chat, inviteLink, seen, badCount) {
 }
 
 /**
+ * 发一条全群可见的申诉说明（普通消息，不是 ephemeral）。
+ * 为什么要这条：被封的人当场就被移出群了，群内单人消息递不到，他也看不到群公告；
+ * 但他朋友还在群里，能被转给他 —— 这是「已经封完了」之后唯一还能补上的一条路。
+ * 只在管理员点按钮时发，不自动刷群。
+ */
+async function postAppealNotice(env) {
+  const groupId = await groupChatId(env);
+  if (!groupId) return false;
+  const text = [
+    '📢 关于刚才那批清理，统一说一次',
+    '',
+    '本群只聊 Coda：招募、拉人、带单、导流到私聊一律不留。',
+    '刚才清掉的一批，是按两件事判的：昵称像批量注册的外语推广名，或者跟着同一条可疑邀请链接一起进来。',
+    '',
+    '这两条都是「看着像」，不是铁证，确实有看走眼的可能。',
+    `如果你或你的朋友其实是正常来听歌的：私聊 @${BOT_USERNAME} 发一句「申诉」，`,
+    '我会把当初的判定和原文调出来给你看，再交给群主定 —— 他点一下就能把人放回来。',
+    '',
+    '（这条只在群里发一次；被清掉的人看不到，麻烦还在群里的朋友转一下。）',
+  ].join('\n');
+  return Boolean(await sendMessage(env, String(groupId), text, false, null, null, false));
+}
+
+/**
  * 昵称是外语的号进群：这批刷屏号名字先暴露了，不等他开口，进来就封
  * （banChatMember + revoke_messages，连他之前发过的消息一起撤）。
  * 提示只留一条会自我替换的消息 —— 洪水进群也不会刷你一屏卡。
  */
+const APPEAL_NOTICE_KB = {
+  inline_keyboard: [[{ text: '📢 群里发申诉说明', callback_data: 'a:appealnotice' }]],
+};
+
 async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
   if (!user || !user.id) return false;
-  // 他刚进来、人还在群里，先说明再封；封完这条就递不到了
-  const told = await spamTellTarget(env, chat, user, { kind: 'join', reason, action: 'ban' });
+  // 他刚进来、人还在群里，先说明再封；封完这条就递不到了。
+  // 按昵称判的这一档本来就可能看走眼（正常的外国用户、用了外语名的老群友），
+  // 所以给申诉口子：文案里直接告诉他「私聊我发一句申诉」。
+  const told = await spamTellTarget(env, chat, user, { kind: 'join', reason, action: 'ban', appealable: true });
   const banned = await tgCall(env, 'banChatMember', {
     chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
   });
@@ -7323,7 +7379,7 @@ async function foreignJoinBan(env, chat, user, reason = '外语昵称') {
   const why = banned
     ? [`⛔ 刚进来一个${reason}的号，已经封掉`, `谁：${sweepLabel(user)}（${user.id}）`, told ? '说明：已单独告诉他一句' : '说明：没递到他手里', '', `今天第 ${round} 个。封错了私聊 /unban ${user.id}。`]
     : [`⚠️ 刚进来一个${reason}的号，我封不掉`, `谁：${sweepLabel(user)}（${user.id}）`, '', '检查我有没有「封禁用户」权限。'];
-  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null, null, true);
+  const sent = await sendMessage(env, String(env.ADMIN_CHAT_ID), why.join('\n'), false, null, APPEAL_NOTICE_KB, true);
   if (prev) await deleteMessage(env, String(env.ADMIN_CHAT_ID), Number(prev));
   if (sent && sent !== true) {
     try { await env.STATS.put(key, String(sent)); } catch {}
