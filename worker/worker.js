@@ -3600,44 +3600,6 @@ async function tgCall(env, method, payload) {
   }
 }
 
-/**
- * 解封时「放回来」不等于「给特权」。
- * Telegram 的 unbanChatMember 会把这个人身上的限制整片清空，他随后按群默认权限走；
- * 很多群默认是宽松的，后台就显示成一屏加号（拉人、置顶、改群资料全都允许），
- * 比正常群友还多权。所以每次解封后显式写一份「普通群友」权限：
- * 能说话、能发文件、能发贴纸和投票、能出链接预览；拉人、置顶、改群资料、管理话题一律没有。
- */
-const MEMBER_RIGHTS = {
-  can_send_messages: true,
-  can_send_audios: true,
-  can_send_documents: true,
-  can_send_photos: true,
-  can_send_videos: true,
-  can_send_video_notes: true,
-  can_send_voice_notes: true,
-  can_send_polls: true,
-  can_send_other_messages: true,
-  can_add_web_page_previews: true,
-  can_change_info: false,
-  can_invite_users: false,
-  can_pin_messages: false,
-  can_manage_topics: false,
-};
-
-/** 把某个人的权限钉成普通群友（解封之后必须调一次，否则他比群友多权） */
-async function unrestrictMember(env, chatId, uid) {
-  if (!chatId || !uid) return false;
-  const res = await tgResult(env, 'restrictChatMember', {
-    chat_id: Number(chatId),
-    user_id: Number(uid),
-    permissions: MEMBER_RIGHTS,
-    // 独立权限：不被群默认「补齐」掉，写什么就是什么
-    use_independent_chat_permissions: true,
-  });
-  if (!res.ok) console.error('解封后收权限失败', uid, res.error || '无返回');
-  return res.ok;
-}
-
 /** 先封后解 = 踢出群（消息一并收回），人还能被重新邀请；计数不清零，再犯一次又是踢 */
 async function spamKick(env, chatId, uid) {
   const banned = await tgCall(env, 'banChatMember', { chat_id: chatId, user_id: uid, revoke_messages: true });
@@ -4589,7 +4551,6 @@ async function unbanAllRun(env, chatId) {
         chat_id: groupId, user_id: Number(uid), only_if_banned: true,
       });
       if (!res.ok) return { uid, ok: false, error: res.error };
-      await unrestrictMember(env, groupId, uid);   // 解封=恢复普通群友，不是给特权
       await spamRemoveBlock(env, uid);
       await spamPassSet(env, uid);
       await spamClearStrike(env, groupId, uid);
@@ -5056,8 +5017,6 @@ async function appealUnban(env, uid, rec = null) {
     chat_id: Number(groupId), user_id: Number(uid), only_if_banned: true,
   });
   if (!res.ok) return res;
-  // 先收权限再放人：不清限制的话他一进来就是「全部允许」，比群友多权
-  await unrestrictMember(env, groupId, uid);
   await spamRemoveBlock(env, uid);   // 平反就要把标记一起撤，否则他进群立刻又被封
   await spamPassSet(env, uid);
   await spamClearStrike(env, Number(groupId), String(uid));
@@ -7999,10 +7958,6 @@ async function handleSweep(message, env) {
         return true;
       }
       const res = await tgResult(env, 'unbanChatMember', { chat_id: Number(groupId), user_id: Number(arg), only_if_banned: true });
-      // 不管他当初是不是被封着，都把权限钉回普通群友：
-      // 反过来最常出问题的就是「人其实在群里，只是解封动作把他的限制清空了」，这时 unban 是空操作，
-      // 但权限已经放开（后台一屏加号）—— 这条命令就是他收权限的入口。
-      const rights = await unrestrictMember(env, Number(groupId), arg);
       // 顺手给一张 7 天的名字豁免：他再进来时名字不判，免得刚放回来又被同一个外语昵称踢出去
       if (res.ok) await spamPassSet(env, arg);
       // 黑名单也一起摘掉：解封的语义就是「我判错了」，留着标记他一进群又会被封（和申诉卡同一个道理）
@@ -8012,7 +7967,6 @@ async function handleSweep(message, env) {
           `已解封 ${arg}。`,
           unbanned ? '如果他在黑名单里，标记也一起摘掉了（不然他一进群又会被当成「黑名单的号又回来了」再封一次）。' : '',
           '名字豁免给了 7 天：这期间他再进群、再说话，都不拿名字判他（正文是外语照旧删）。',
-          rights ? '权限已经钉回普通群友：能说话发文件，拉人/置顶/改群资料都收掉了。' : '⚠️ 权限没收掉（我可能缺「限制成员」权限），去群里手动设一下。',
         ].filter(Boolean).join('\n')
         : `解封失败：${res.error}`);
       return true;
@@ -8200,9 +8154,6 @@ async function handleChatMember(change, env) {
 
   // 你亲手解封过的人：名字不再判（正文照判）。不然他刚被放回来，一进群又被同一个名字踢出去。
   const passed = await spamPassed(env, user.id);
-  // 被放回来的人重新进群：再钉一次权限。解封那一刻他不在群里，部分情况下 restrict 不生效，
-  // 人一进来就是「全部允许」——就在这一步补上。
-  if (passed) await unrestrictMember(env, chat.id, user.id);
 
   // 进群洪水：一批号攥着同一条邀请链接十分钟里涌进来，是刷广告最顺手的入口。
   // 链接本身一个字都不动（不撤、不标脏）—— 只按人处置：这一波里已经有好几个名字暴露了，
