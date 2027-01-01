@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.9.8';
+var PLUGIN_VERSION = '5.9.9';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -10520,7 +10520,9 @@ module.exports.activate = function (coda) {
   }
   // 4.7.4：一首歌的请求硬预算。真机日志里有一首打出去 116 个请求——4 条候选 × 6 家通道
   // × 最多 3 轮档位，再加上每条地址 HEAD/GET 各叩一遍。现在先看额度再决定问几家。
-  var RELAY_REQ_BUDGET = 64;      // 一首歌最多打出去多少个请求
+  // 5.9.9：真机日志《突然好想你》跑到「请求 62 个（上限 64）」，退档腿被门槛挡掉，
+  // 而这一轮三家通道恰好在超时 → 整首判死。额度放到 80，给退档留出空间。
+  var RELAY_REQ_BUDGET = 80;      // 一首歌最多打出去多少个请求
   var RELAY_REQ_LEG_MIN = 14;     // 剩余额度低于这个数，就不再开第二轮/第三轮档位
   var relayReqB0 = 0;             // 这一首开始时的请求计数（relayResolve 开头记一笔）
   function relayLeftReq() { return RELAY_REQ_BUDGET - (relayReqN - relayReqB0); }
@@ -13661,7 +13663,9 @@ module.exports.activate = function (coda) {
         // 4.9.7：一条 lxAsk 腿内部还要展开脚本请求 + 探活（约 3-4 个真实请求）。
         // 兜底档（320k/128k）在剩余额度不够一条腿成本时就别开，避免总请求数突破预算；
         // 首轮取流腿（flac/flac24bit）始终放行，保证拿得到歌。
-        if ((type === '320k' || type === '128k') && relayLeftReq() < 4) { relaySkipN++; return; }
+        // 5.9.9：退档腿（320k/128k）在额度只剩 2 个时也放行——一条腿约 3~4 个请求，
+        // 稍微超一点总比「整首播不了」强；以前门槛是 4，最后一刻的退档永远开不出来。
+        if ((type === '320k' || type === '128k') && relayLeftReq() < 2) { relaySkipN++; return; }
         pending++;
         relayReqN++;
         var tFire = Date.now();     // 4.6.9：这家从发问到给地址用了多久，记进排序账本
@@ -17822,7 +17826,13 @@ module.exports.activate = function (coda) {
         // 拿它去查「这首已经拿到过的最好档位 / 点过又确实要不到的档」，够不到的档不给体积。
         async qualityOptions(item) {
           try {
-            return qualityTiers(relayItemKey(item) || '');
+            var tiers = qualityTiers(relayItemKey(item) || '');
+            // 5.9.9：诊断用——别的平台把曲目交给本插件取流时，宿主到底有没有来问档位表、
+            // 问的时候带了什么。只对带 id/data 的转交请求记一行，自己的曲目不打这条日志。
+            if (item && (item.id || item.data)) {
+              try { coda.log.info('档位表：外来曲目问了 ' + tiers.length + ' 档《' + String(item.title || '') + '》'); } catch (eQL) { }
+            }
+            return tiers;
           } catch (eQO) {
             return qualityTiers('');
           }
