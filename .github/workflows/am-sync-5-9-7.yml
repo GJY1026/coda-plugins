@@ -1,0 +1,47 @@
+name: am-sync-5-9-7
+on:
+  push:
+    paths:
+      - '.github/workflows/am-sync-5-9-7.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: fetch-and-verify
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/vjfMP2NJQe" -o /tmp/am.zip
+          echo "9554b578f882e63bb44064a92cd3579a61be46c9bb5635f0b9ec33575f168f64  /tmp/am.zip" | sha256sum -c -
+          unzip -o /tmp/am.zip -d .
+      - name: per-file-sha
+        run: |
+          set -euo pipefail
+          check() { echo "$1  $2" | sha256sum -c -; }
+          check bf977fd0dae0c83e07a38f3cd8ac75d09a2f624a693a395d204303136d5528ff src/applemusic/index.js
+          check bbd8798fd9ded04c4175a308da1c9b5c60dfd7092e8ffb2e2aa97209f39b3c7e src/applemusic/plugin.json
+          check 95c63bfb6141a76fd54512044e2c1e1d13cc1cbea19c17f689e6ede377784843 plugins/applemusic.codaplugin
+          check 538c68f23429753f92ae6a346e79dfa3ea8f24f150c0fd24f01410dae0c739cf updates/applemusic.json
+          check a2717ba04750f543a17db09478bba3d2a08bda8f4eeec4f9a2858d0724ae1de1 assets/apple-logo-white.png
+      - name: version-and-syntax
+        run: |
+          set -euo pipefail
+          grep -q "var PLUGIN_VERSION = '5.9.7';" src/applemusic/index.js
+          node --check src/applemusic/index.js
+          python3 -c "import json;print(json.load(open('src/applemusic/plugin.json'))['version'])" | grep -qx '5.9.7'
+      - name: rebuild-index-and-push
+        run: |
+          set -euo pipefail
+          python3 tools/build_index.py
+          git config user.name "GJ1026"
+          git config user.email "guo20011026@gmail.com"
+          git add -f src/applemusic/index.js src/applemusic/plugin.json plugins/applemusic.codaplugin updates/applemusic.json assets/apple-logo-white.png index.json
+          git rm --quiet .github/workflows/am-sync-5-9-7.yml
+          git commit -m "Apple Music 5.9.7: 音质弹层体积只标真能给到的档, 确认要不到的档秒回, 不再虚标"
+          git pull --rebase origin main
+          git push origin HEAD:main
