@@ -62,6 +62,18 @@ def safe_pid(value):
     return pid
 
 
+def _next_version(text):
+    """把 1.1.0 变成 1.1.1（最后一节 +1），给作者一个具体该填什么。"""
+    parts = [p for p in str(text or "").strip().split(".") if p.isdigit()]
+    if len(parts) < 2:
+        return "1.0.1"
+    nums = [int(p) for p in parts[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    nums[-1] += 1
+    return ".".join(str(n) for n in nums)
+
+
 def version_tuple(text):
     parts = []
     for chunk in str(text).strip().split("."):
@@ -399,7 +411,7 @@ def _url_cooling(state, link, now=None):
     return False
 
 
-def process_documents(updates, state, approved=(), receipts=None):
+def process_documents(updates, state, approved=(), receipts=None, skips=None):
     """处理一批 update，返回 (结果列表, 是否动了插件目录)。
 
     approved：管理员在私聊卡片上点了「收进插件源」的插件 id 名单。
@@ -439,7 +451,7 @@ def process_documents(updates, state, approved=(), receipts=None):
             }
             document = message.get("document")
             if document:
-                _take_document(document, state, local, allow_new, allow_ids, results, receipts, context)
+                _take_document(document, state, local, allow_new, allow_ids, results, receipts, context, skips)
                 # 音源本体（.js / 「音源更新」zip）不进插件目录，只归到 sources/audio/，
                 # 由 am-source-check.yml 跑体检后再决定要不要内置进 AM 插件
                 audio_archive.take(document, state, message, chat_id, download_file, results)
@@ -489,7 +501,8 @@ def _collect_link_receipts(before, after, receipts, context):
         })
 
 
-def _take_document(document, state, local, allow_new, allow_ids, results, receipts=None, context=None):
+def _take_document(document, state, local, allow_new, allow_ids, results, receipts=None, context=None,
+                   skips=None):
     """处理一条 .codaplugin 文件消息，结果追加进 results。"""
     name = str(document.get("file_name") or "")
     if not name.lower().endswith(".codaplugin"):
@@ -502,12 +515,17 @@ def _take_document(document, state, local, allow_new, allow_ids, results, receip
     size = int(document.get("file_size") or 0)
     if size > MAX_BYTES:
         results.append(("跳过", f"{name} 超过 {MAX_BYTES // 1024 // 1024} MB", name))
+        if skips is not None and context:
+            skips.append({**context, "name": name, "reason": f"包太大（{size // 1024 // 1024} MB），源这边一次只收 8 MB 以内的"})
         return
     try:
         data = download_file(document["file_id"])
         manifest = read_manifest(data)
     except Exception as error:
         results.append(("跳过", f"{name} 无法解析：{error}", name))
+        # 打不开的包要说一声：投稿的人以为进去了，其实源里什么都没有
+        if skips is not None and context:
+            skips.append({**context, "name": name, "reason": "这个包打不开（不是完整的 ZIP，或者里面没有 plugin.json）"})
         return
 
     pid = safe_pid(manifest.get("id"))
@@ -529,6 +547,19 @@ def _take_document(document, state, local, allow_new, allow_ids, results, receip
         note = ("同版本但内容不一样，得把版本号往上加一位才能收" if changed
                 else "同版本同内容，什么都不用做")
         results.append(("跳过", f"{pid} 已在 {installed}，收到 {offered}（{note}）", name))
+        # 只有「版本没变但内容变了」才需要作者动手，也最容易让人以为收进去了 —— 一定回他一句
+        if changed and skips is not None and context:
+            meta = manifest_meta(target) if installed else {}
+            skips.append({
+                **context,
+                "pid": pid,
+                "name": local_text(manifest.get("name")) or meta.get("name") or pid,
+                "version": offered,
+                "installed": installed,
+                "reason": (f"源里已经是 v{installed}，这个包的内容和它不一样，但版本号没往上加。"
+                           f"客户端是按版本号判断更新的，装过的人收不到这个改动。"
+                           f"把 plugin.json 的 version 往上挪一位（{_next_version(installed)}）再发一次，就会自动收录。"),
+            })
         return
 
     with open(target, "wb") as handle:
@@ -585,8 +616,12 @@ def selftest():
     return 0
 
 
-def _payload_update():
-    """--payload <文件>：从 repository_dispatch 的事件里取出这一条 update 和批准名单。"""
+def _payload_updates():
+    """--payload <文件>：从 repository_dispatch 的事件里取出这一批 update 和批准名单。
+
+    Worker 一次可能派发好几条（同一波投稿合批，见 worker 里 queueIngestUpdate 的注释）：
+    payload 里要么是 update（一条），要么是 updates（多条），两种都认。
+    """
     if "--payload" not in sys.argv:
         return None
     index = sys.argv.index("--payload")
@@ -601,9 +636,25 @@ def _payload_update():
         print(f"[跳过] 读不到事件内容：{error}")
         return None
     payload = event.get("client_payload") or {}
-    update = payload.get("update")
-    if not isinstance(update, dict):
-        print("[跳过] 事件里没有 client_payload.update（手动触发或类型不对）")
+    single = payload.get("update")
+    batch = payload.get("updates")
+    updates = []
+    if isinstance(single, dict):
+        updates.append(single)
+    if isinstance(batch, list):
+        updates += [item for item in batch if isinstance(item, dict)]
+    # 同一条 update_id 只处理一次（合批和单条可能同时带上）
+    unique = []
+    seen_ids = set()
+    for update in updates:
+        key = update.get("update_id")
+        if key is not None:
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+        unique.append(update)
+    if not unique:
+        print("[跳过] 事件里没有 client_payload.update(s)（手动触发或类型不对）")
         return None
     approved = payload.get("approved")
     if isinstance(approved, str):
@@ -612,10 +663,11 @@ def _payload_update():
         approved = []
     approved = [str(x).strip() for x in approved if str(x).strip()]
     # update 里也带一份（Worker 的重试队列就是这么存的），两处都认
-    for extra in (update.get("approved"),):
-        if isinstance(extra, list):
-            approved += [str(x).strip() for x in extra if str(x).strip() and str(x).strip() not in approved]
-    return update, approved
+    for update in unique:
+        for extra in (update.get("approved"),):
+            if isinstance(extra, list):
+                approved += [str(x).strip() for x in extra if str(x).strip() and str(x).strip() not in approved]
+    return unique, approved
 
 
 def main():
@@ -629,35 +681,49 @@ def main():
         print("[跳过] 未配置 TG_CHAT_ID：为避免任意群都能投稿，必须指定接收的群/频道")
         return 0
 
-    # Cloudflare Worker 收到群消息会立刻 dispatch 过来，这里只处理那一条，不用轮询
-    got = _payload_update()
-    single, approved = (got if got else (None, []))
-    if single is None and "--payload" in sys.argv:
+    # Cloudflare Worker 收到群消息会立刻 dispatch 过来，这里只处理这一批，不用轮询
+    got = _payload_updates()
+    batch, approved = (got if got else ([], []))
+    if got is None and "--payload" in sys.argv:
         return 0  # 手动触发或事件类型不对，不退回轮询（webhook 模式下轮询会 409）
-    if single is not None:
+    if got is not None:
         state = load_state()
         # 幂等：Worker 那边转发失败会进队列、由定时器补交，同一条 update 可能被送进来两次。
         # 处理过就跳过，免得同一个插件包被收两遍（多打一次包、多推一个提交）。
-        update_id = single.get("update_id")
         handled = state.setdefault("seen_updates", [])
-        if not approved and update_id is not None and update_id in handled:
-            print(f"[跳过] update {update_id} 已经收过，不重复处理")
+        fresh = []
+        for update in batch:
+            update_id = update.get("update_id")
+            if not approved and update_id is not None and update_id in handled:
+                print(f"[跳过] update {update_id} 已经收过，不重复处理")
+                continue
+            fresh.append(update)
+        if not fresh:
+            print("[跳过] 这一批都收过了")
             return 0
+        if len(fresh) > 1:
+            print(f"[合批] 这一轮一共 {len(fresh)} 条投稿，一起处理")
         if approved:
             print(f"[批准] 管理员批准新增：{'、'.join(approved)}")
         receipts = []
-        results = process_documents([single], state, approved, receipts)
-        if not approved and update_id is not None:
-            handled.append(update_id)
+        skips = []
+        results = process_documents(fresh, state, approved, receipts, skips)
+        if not approved:
+            for update in fresh:
+                update_id = update.get("update_id")
+                if update_id is not None and update_id not in handled:
+                    handled.append(update_id)
             state["seen_updates"] = handled[-300:]
         state["last_run"] = {
             "at": int(time.time()),
             "kind": "approve" if approved else "ingest",
-            "messages": 1,
+            "messages": len(fresh),
             "results": [[a, d] for a, d, _ in results],
         }
         save_state(state)
-        notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=1, receipts=receipts)
+        notify.write_run("ingest", [(a, d) for a, d, _ in results], messages=len(fresh), receipts=receipts)
+        # 被跳过的包里，凡是作者自己能改的，直接在群里回他一句（同一个包一天只提一次）
+        notify.explain_skips(skips)
         for action, detail, _ in results:
             print(f"[{action}] {detail}")
         print(f"完成：{sum(1 for a, _, _ in results if a == '更新')} 个插件已更新")

@@ -1791,6 +1791,8 @@ export default {
     const cronExpr = String((event && event.cron) || '');
     if (cronExpr === '* * * * *') {
       ctx.waitUntil(purgePanelQueue(env));
+      // 投稿合批：到点才派发，没到点只有一次 KV 读（别让同一波三个包互相顶掉）
+      ctx.waitUntil(flushIngestBatch(env).catch(() => 0));
       // 进群验证的超时清理也挂这一条：没到期就是一次 KV 读，不 list
       ctx.waitUntil(gateSweep(env));
       // 群日报也挂这一条：不会为了它新增定时任务，22 点前每分钟只做一次缓存判断
@@ -10258,16 +10260,14 @@ async function forwardToGitHub(update, env) {
     return false;
   }
 
-  const result = await pushUpdateToGitHub(env, update);
+  // 走合批：第一包立即派发，后面跟上的包并成一批（详见 queueIngestUpdate 的注释）
+  const routed = await queueIngestUpdate(env, update);
   await recordSubmission(env, origin);
+  if (routed) return true;
 
-  if (result.ok) {
-    // 上一轮可能攒了没转出去的，顺手清一下，别等定时
-    return true;
-  }
-
-  // 三次都失败：先进队列，等下一轮 cron 自动补交，这条投稿就不会凭空消失
+  // 连派发/入批都失败：进补交队列，等下一轮 cron 自动再来，这条投稿就不会凭空消失
   const queued = await enqueuePendingDispatch(env, update);
+  const result = { status: 0, detail: '合批派发失败' };
   console.error('dispatch 失败（已排队）', result.status, result.detail, 'queued=', queued);
   // 6 小时内只提醒一次，别刷屏
   if (!(await cached('dispatch-fail-alert'))) {
@@ -10843,12 +10843,8 @@ const PENDING_MAX = 20;
 const PENDING_TRYS = 12;
 
 /** 真的去敲 GitHub 的 dispatch 口：网络错/5xx/429 重试，4xx 直接放弃（重试没意义） */
-async function pushUpdateToGitHub(env, update, extra = null) {
+async function dispatchPayload(env, payload) {
   const repo = env.REPO || 'GJY1026/coda-plugins';
-  // 管理员点了「收进插件源」的那一条，要在 payload 里带上批准名单，收件脚本才敢新增 id
-  const payload = { update };
-  if (update && Array.isArray(update.approved) && update.approved.length) payload.approved = update.approved;
-  if (extra) Object.assign(payload, extra);
   let last = { ok: false, status: 0, detail: '未尝试' };
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -10873,6 +10869,114 @@ async function pushUpdateToGitHub(env, update, extra = null) {
     if (attempt < 3) await sleep(attempt === 1 ? 800 : 2000);
   }
   return last;
+}
+
+async function pushUpdateToGitHub(env, update, extra = null) {
+  // 管理员点了「收进插件源」的那一条，要在 payload 里带上批准名单，收件脚本才敢新增 id
+  const payload = { update };
+  if (update && Array.isArray(update.approved) && update.approved.length) payload.approved = update.approved;
+  if (extra) Object.assign(payload, extra);
+  return dispatchPayload(env, payload);
+}
+
+/**
+ * 一次派发多条 update。
+ *
+ * 为什么要有：Actions 那边 concurrency 只留一个 running + 一个 pending，第三个 run 一进
+ * 就把那个 pending 顶掉 —— 2026-12-31 15:35 群里连发三个包（netease / kugou / qq），
+ * kugou 那条的 run 就是这么被 cancel 的，插件在源里一直停在 1.1.0，谁都看不出来。
+ * 现在同一波投稿先合并成一条 dispatch，从根上不再让它们互相顶。
+ */
+async function dispatchIngestBatch(env, list) {
+  const updates = (list || []).filter((u) => u && u.update_id).slice(0, INGEST_BATCH_MAX);
+  if (!updates.length) return { ok: true, status: 0, empty: true };
+  if (updates.length === 1) return dispatchPayload(env, { update: updates[0] });
+  // 第一条也单独挂一份 update：workflow 那边「有 update 才传 --payload」的门闩不用动，
+  // 收件脚本认 updates 数组，第一条会被 update_id 去重，不会收两遍。
+  return dispatchPayload(env, { update: updates[0], updates });
+}
+
+// 同一波投稿的合批窗口：第一条立即派发（单包不拖），窗口内跟上的都并成一条
+const INGEST_BATCH_KEY = 'meta:ingest_batch';
+const INGEST_DUE_KEY = 'meta:ingest_batch_due';
+const INGEST_WINDOW_MS = 20 * 1000;
+const INGEST_BATCH_MAX = 8;
+
+/** 把一条投稿塞进待发批次。返回 'now'（已经直接派发）/'queued'（等着合批）/false（连 KV 都写不进） */
+async function queueIngestUpdate(env, update) {
+  if (!update || !update.update_id) return false;
+  let list = [];
+  let due = 0;
+  try {
+    const raw = await env.STATS.get(INGEST_BATCH_KEY);
+    list = raw ? JSON.parse(raw) : [];
+    due = Number(await env.STATS.get(INGEST_DUE_KEY)) || 0;
+  } catch {
+    list = [];
+    due = 0;
+  }
+  if (!Array.isArray(list)) list = [];
+
+  // 窗口是空的：这条直接走，别让单个包也等一轮 cron
+  if (!due && !list.length) {
+    const result = await dispatchPayload(env, { update });
+    if (!result.ok) return false;
+    // 派发成功的同时上锁：接下来 20 秒里到的包都并成一批，最多再多一条 dispatch
+    try {
+      await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + INGEST_WINDOW_MS), { expirationTtl: 1800 });
+    } catch { /* 锁没上成顶多多派发几次，不比丢包糟 */ }
+    return 'now';
+  }
+
+  // 同一条 update 只排一次（Telegram 会重投）
+  if (!list.some((u) => Number(u && u.update_id) === Number(update.update_id))) list.push(update);
+  list = list.slice(-INGEST_BATCH_MAX);
+  try {
+    await env.STATS.put(INGEST_BATCH_KEY, JSON.stringify(list), { expirationTtl: 1800 });
+    if (!due) await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + INGEST_WINDOW_MS), { expirationTtl: 1800 });
+    return 'queued';
+  } catch (error) {
+    console.error('投稿入批失败', error && error.message);
+    return false;
+  }
+}
+
+/** cron 每分钟：到点了就把这一批一次性派出去；没到点只有一次 KV 读 */
+async function flushIngestBatch(env, force = false) {
+  let due = 0;
+  try {
+    due = Number(await env.STATS.get(INGEST_DUE_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+  if (!due) return 0;
+  if (!force && due > Date.now()) return 0;
+
+  let list = [];
+  try {
+    const raw = await env.STATS.get(INGEST_BATCH_KEY);
+    list = raw ? JSON.parse(raw) : [];
+  } catch {
+    list = [];
+  }
+  list = (Array.isArray(list) ? list : []).filter((u) => u && u.update_id);
+
+  if (!list.length) {
+    // 窗口里没人跟发：把锁撤了，别让它每分钟白读一次
+    try { await env.STATS.delete(INGEST_DUE_KEY); } catch { /* TTL 兜底 */ }
+    return 0;
+  }
+
+  const result = await dispatchIngestBatch(env, list);
+  if (!result.ok) {
+    // 派发失败：批次一个字都不动，锁往后挪 30 秒，下一分钟再来
+    try { await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + 30 * 1000), { expirationTtl: 1800 }); } catch { /* 下一轮还会读旧的 */ }
+    console.error('合批派发失败', result.status, result.detail);
+    return 0;
+  }
+  try { await env.STATS.delete(INGEST_BATCH_KEY); } catch { /* TTL 兜底 */ }
+  try { await env.STATS.delete(INGEST_DUE_KEY); } catch { /* TTL 兜底 */ }
+  return list.length;
 }
 
 /**

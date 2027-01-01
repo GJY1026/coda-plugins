@@ -397,6 +397,46 @@ PUB_KEY = "pub:outbox"     # 还没发出去的公告都躺在 KV 里，多跑�
 PUB_WINDOW = 60            # 攒 60 秒再发：相册里连发三个包，只出一条公告
 PUB_MAX_GROUPS = 3         # 一轮最多处理几组，剩下的下一轮接着发
 
+# 被跳过、但作者自己能改的包：回他一句，别让人以为已经收进去了。
+# 每「同一个人 + 同一个包 + 同一个版本 + 同一天」只提醒一次，免得重发几遍就刷几遍屏。
+SKIP_KEY = "skip:noted"
+SKIP_MAX = 300
+
+
+def explain_skips(skips):
+    """包没进源、但原因是作者能改的（版本号没加、包打不开、太大）→ 在群里回复他原消息。"""
+    items = [item for item in (skips or []) if item.get("chatId") and item.get("messageId") and item.get("reason")]
+    if not items:
+        return 0
+    noted = [str(x) for x in (cf_kv.get_json(SKIP_KEY) or [])]
+    seen = set(noted)
+    sent = 0
+    for item in items:
+        pid = str(item.get("pid") or item.get("name") or "?")
+        version = str(item.get("version") or "")
+        day = int(item.get("at") or time.time()) // 86400
+        key = f"{item.get('chatId')}:{item.get('senderId')}:{pid}:{version}:{day}"
+        if key in seen:
+            continue
+        name = str(item.get("name") or pid).strip() or "这个插件"
+        head = f"⚠️「{name}」" + (f"v{version} " if version else "") + "这次没进源"
+        text = "\n".join([head, "", str(item.get("reason") or "").strip()])
+        try:
+            send_public(str(item["chatId"]), text,
+                        int(item.get("messageId") or 0) or None,
+                        int(item.get("threadId") or 0) or None)
+        except Exception as error:
+            print(f"[跳过说明] 发送失败，下一轮再试：{error}")
+            continue
+        seen.add(key)
+        noted.append(key)
+        sent += 1
+        print(f"[跳过说明] 已回 {pid}：{item.get('reason')}")
+    if sent:
+        cf_kv.put(SKIP_KEY, noted[-SKIP_MAX:], ttl=14 * 24 * 3600)
+    return sent
+
+
 # 收录回执邮件：Worker 那边存着 Resend 密钥，这里只把文案 POST 过去。
 # 口令优先用独立的 MAIL_KEY（配了就用它），没配才回退机器人 token——
 # 以前只有 token 当口令，换 token 邮件口就悄悄失效，token 泄漏也等于邮件口开了。
