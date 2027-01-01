@@ -10989,12 +10989,18 @@ async function flushIngestBatch(env, force = false) {
  *
  * 一次 dispatch 恰好对应一条 run、处理整批，所以台账按「一次派发」记一条，不按投稿条数记。
  * cron 每轮先读一次台账：没有在途就 0 写 0 API，直接返回；有在途且距上次查够 5 分钟，
- * 才拉一次 Actions 的 run 列表（一次 20 条），按时间窗对账：
- *   - 窗口里有 run 且 completed/success  → 销账（说明这一批已经收进去了）
- *   - 窗口里有 run 还在跑/排队          → 再等，不碰
- *   - 窗口里的 run 全是 failure/cancelled → 原样重派一次（tries+1）
- *   - 压根没生成 run 且已过 10 分钟       → 当作派发丢了，重派一次
- * 同一条最多重派 2 次；到上限就私聊管理员一次，不再无限撞。
+ * 才拉一次 Actions 的 run 列表，按时间窗对账。
+ *
+ * 只看 event=repository_dispatch 的 run（schedule 每 5 分钟一条，混进来会把失败当成成功）；
+ * 窗口取 [派发前 20 秒, 派发后 2 分钟]：
+ *   - 窗口里的 dispatch run 全都 success → 销账（这批已经收进去了）
+ *   - 还有 run 在跑/排队               → 再等，不碰
+ *   - 只要出现 cancelled/failure       → 重派（迟到的真相：同波兄弟成功不代表这条成功）
+ *   - 压根没生成 run 且已过 10 分钟      → 当作派发丢了，重派
+ * 重派的几条合并成一次派发，不再各自制造 run 互相顶。同一条最多重试 2 次，到上限私聊管理员一次。
+ *
+ * 为什么敢重派：收件脚本按 update_id 幂等（state 里的 seen_updates 跨 run 持久），
+ * 多派一次最多是多跑一条「跳过已收」，不会把插件收两遍。
  *
  * KV 成本：空闲期每分钟 1 次读；有在途时每 5 分钟 1 次读 + 1 次写。不新增定时任务。
  */
@@ -11003,6 +11009,8 @@ const INGEST_CONFIRM_GAP_MS = 5 * 60 * 1000;
 const INGEST_CONFIRM_MAX_TRIES = 2;
 const INGEST_NOT_SEEN_MS = 10 * 60 * 1000;
 const INGEST_INFLIGHT_MAX = 5;
+const INGEST_CONFIRM_LEAD_MS = 20 * 1000;   // 派发前 20 秒（dispatch 到 run 创建通常 <10 秒）
+const INGEST_CONFIRM_TAIL_MS = 2 * 60 * 1000; // 派发后 2 分钟
 const INGEST_WORKFLOW_PATH = 'tg-ingest.yml';
 
 async function readIngestInflight(env) {
@@ -11066,22 +11074,26 @@ async function flushIngestConfirm(env, force = false) {
 
   const keep = [];
   const giveUp = [];
+  const retryItems = [];
   let resent = 0;
   for (const item of list) {
     const at = Number(item.at || 0);
-    const from = at - 60 * 1000;
-    const to = at + 5 * 60 * 1000;
+    const from = at - INGEST_CONFIRM_LEAD_MS;
+    const to = at + INGEST_CONFIRM_TAIL_MS;
     const picked = runs.filter((r) => {
+      if (r && r.event && r.event !== 'repository_dispatch') return false; // schedule/手动触发的不算
       const created = Date.parse(String((r && r.created_at) || ''));
       return Number.isFinite(created) && created >= from && created <= to;
     });
-    if (picked.some((r) => r.status === 'completed' && r.conclusion === 'success')) continue; // 销账
-    if (picked.some((r) => r.status !== 'completed')) {
-      keep.push({ ...item, checked: now }); // 还在跑，等下一轮
+    const bad = picked.filter((r) => r.status === 'completed' && r.conclusion !== 'success');
+    const pending = picked.filter((r) => r.status !== 'completed');
+    if (picked.length && !bad.length && !pending.length) continue; // 全 success：销账
+    if (pending.length) {
+      keep.push({ ...item, checked: now }); // 还有 run 在跑，等下一轮
       continue;
     }
-    const failed = picked.length > 0;
-    if (!failed && now - at < INGEST_NOT_SEEN_MS) {
+    const seenRun = picked.length > 0;
+    if (!seenRun && now - at < INGEST_NOT_SEEN_MS) {
       keep.push({ ...item, checked: now }); // dispatch 刚发出去，run 还没生成
       continue;
     }
@@ -11089,14 +11101,30 @@ async function flushIngestConfirm(env, force = false) {
       giveUp.push(item); // 到上限：不撞了，交给管理员
       continue;
     }
-    const result = await dispatchIngestBatch(env, item.updates);
-    if (!result.ok) {
-      keep.push({ ...item, checked: now }); // 重派也没成，留到下轮
-      continue;
+    retryItems.push(item);
+  }
+
+  // 同一波要重派的合并成一次 dispatch：各自派发又会撞回同一个并发组，还会互相顶
+  if (retryItems.length) {
+    const merged = [];
+    for (const item of retryItems) {
+      for (const one of item.updates) {
+        if (!merged.some((x) => Number(x && x.update_id) === Number(one.update_id))) merged.push(one);
+      }
     }
-    resent += 1;
-    console.log('派发对账：重派', item.updates.map((u) => u.update_id).join(','), '第', Number(item.tries || 0) + 1, '次');
-    keep.push({ ...item, at: now, tries: Number(item.tries || 0) + 1, checked: now });
+    const batch = merged.slice(0, INGEST_BATCH_MAX);
+    const ids = new Set(batch.map((u) => Number(u.update_id)));
+    const result = await dispatchIngestBatch(env, batch);
+    for (const item of retryItems) {
+      const covered = item.updates.every((u) => ids.has(Number(u.update_id)));
+      if (!result.ok || !covered) {
+        keep.push({ ...item, checked: now }); // 这轮没送出去（或超出批上限），留到下一轮
+        continue;
+      }
+      resent += 1;
+      console.log('派发对账：重派', item.updates.map((u) => u.update_id).join(','), '第', Number(item.tries || 0) + 1, '次');
+      keep.push({ ...item, at: now, tries: Number(item.tries || 0) + 1, checked: now });
+    }
   }
 
   try { await env.STATS.put(INGEST_INFLIGHT_KEY, JSON.stringify(keep.slice(-INGEST_INFLIGHT_MAX)), { expirationTtl: 6 * 3600 }); } catch { /* TTL 兜底 */ }
