@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '6.0.0';
+var PLUGIN_VERSION = '6.0.7';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -1382,34 +1382,102 @@ module.exports.activate = function (coda) {
     var artists = s && s.artists;
     if (Array.isArray(artists)) artists = artists.map(function (a) { return (a && a.name) || ''; }).join(' ');
     var an = String(artists || '').trim();
+    var durMs = Number((s && (s.durationMs || s.durationMS || s.duration)) || 0);
+    // 6.0.5：风暴窗口里 cn 搜索必 429，直接从 edge 认（另一条配额），省掉一次白打；
+    // 6.0.6：edge 也不行就落到 itunes 公开接口（第三套配额）
+    if (amStormUntil > Date.now()) {
+      try { var gE0 = await amEdgeIdBySearch(title, an, durMs); if (gE0) return gE0; } catch (eS0) { }
+      return (await amItunesIdBySearch(title, an, durMs)) || '';
+    }
     try {
       var sf = await storefront();
       var json = await api('/v1/catalog/' + sf + '/search', {
         quiet: true,
+        // 6.0.3：这条搜索是「用户正点开音质菜单」的那一次，属于等不起的请求，
+        //   走 5.6.2 留的 cooling 缝（冷却开始 1.2 秒后、每 2.5 秒最多一发）。
+        //   以前它被整段冷却挡回去，真机 06:33《我的未来式》《十年》就整首只剩档名。
+        coldProbe: true,
         query: { term: (title + (an ? ' ' + an : '')).slice(0, 120), types: 'songs', limit: '8' },
       });
       var block = json && json.results && json.results.songs;
       var rows = (block && block.data) || [];
-      // 1.8.2：标题/艺人都用接力那套归一（繁简、全角、版本词、括号、重音、假名/谚文），
-      // 以前只做「繁简 + 小写」，带 (Remastered)/(TVサイズ)、Café 这类差一个字就漏认。
-      var wantKey = relayTitleKey(title);
-      var wantArtists = relayArtistKeys(an ? [an] : []);
-      var loose = '';
-      for (var i = 0; i < rows.length; i++) {
-        var a = rows[i].attributes || {};
-        var key = relayTitleKey(a.name);
-        if (!wantKey || !key || key !== wantKey) continue;
-        var theirs = relayArtistKeys([String(a.artistName || '')]);
-        if (wantArtists.length && !relayArtistHit(wantArtists, theirs)) {
-          if (!loose) loose = String(rows[i].id);
-          continue;
-        }
-        return String(rows[i].id);
-      }
-      return loose;
+      // 1.8.2：标题/艺人都用接力那套归一（繁简、全角、版本词、括号、重音、假名/谚文）。
+      // 6.0.6：匹配器统一成 amMatchId（多了「时长定版本」这一级），认不出再走 edge → itunes。
+      var gotCn = amMatchId(rows, title, an, durMs);
+      if (gotCn) return gotCn;
+      try { var gotE = await amEdgeIdBySearch(title, an, durMs); if (gotE) return gotE; } catch (eEg) { }
+      return (await amItunesIdBySearch(title, an, durMs)) || '';
     } catch (e) {
-      return '';
+      // 6.0.4/6.0.6：国区 /search 429（真机上这是常态）→ edge + us 货架 → itunes 公开接口
+      try {
+        var gotE2 = await amEdgeIdBySearch(title, an, durMs);
+        if (gotE2) return gotE2;
+      } catch (e2) { }
+      return (await amItunesIdBySearch(title, an, durMs)) || '';
     }
+  }
+
+  /* 6.0.6：所有「按名字认 id」的通路共用这一个匹配器。
+   * 三条铁律：① 标题必须归一后完全相同；② 艺人能对上才算强命中；
+   * ③ 艺人名跨语言对不上（林俊杰 ↔ JJ Lin、《儿时》刘昊霖 ↔ 田觅蜜 这种翻唱）时，
+   *    用「时长」定版本——差 8 秒以内才算同一录音；连时长也没有就只有唯一一条候选时才认。
+   *    认不准就返回空、只报档名，绝不把翻唱/另一个录音的码率冒充成这首的。 */
+  function amMatchId(rows, title, an, durMs) {
+    var wk = relayTitleKey(title);
+    if (!wk) return '';
+    var wa = relayArtistKeys(an ? [an] : []);
+    var want = Number(durMs) > 0 ? Number(durMs) : 0;
+    var byArtist = '', byDur = '', onlyOne = '';
+    var titleHits = 0;
+    for (var i = 0; i < (rows || []).length; i++) {
+      var r = rows[i] || {};
+      var a = r.attributes || {};
+      var name = a.name != null ? a.name : r.trackName;
+      var artist = a.artistName != null ? a.artistName : r.artistName;
+      var id = r.id != null ? r.id : r.trackId;
+      var dur = Number(a.durationInMillis || r.trackTimeMillis || 0);
+      if (!id) continue;
+      if (!relayTitleKey(name) || relayTitleKey(name) !== wk) continue;
+      titleHits++;
+      var artistOk = !wa.length || relayArtistHit(wa, relayArtistKeys([String(artist || '')]));
+      var durOk = want && dur > 0 ? Math.abs(dur - want) <= 8000 : false;
+      if (artistOk && durOk) return String(id);
+      if (artistOk && !byArtist) byArtist = String(id);
+      if (!artistOk && durOk && !byDur) byDur = String(id);
+      if (!onlyOne) onlyOne = String(id); else onlyOne = '';
+    }
+    if (byArtist) return byArtist;
+    if (byDur) return byDur;
+    // 只有一条同名候选、又没有时长可用时才认（有明确时长却对不上，说明是别的版本，宁可不认）
+    if (onlyOne && titleHits === 1 && !want) return onlyOne;
+    return '';
+  }
+
+  /** 6.0.5：走 edge + us 货架认 id（cn 搜索被塞死时的通路之一）。 */
+  async function amEdgeIdBySearch(title, an, durMs) {
+    var jm = await amEdgeApi('/v1/catalog/us/search', {
+      term: (title + (an ? ' ' + an : '')).slice(0, 120), types: 'songs', limit: '8',
+    }, 5000);
+    var bm = jm && jm.results && jm.results.songs;
+    return amMatchId((bm && bm.data) || [], title, an, durMs);
+  }
+
+  /* 6.0.6：第三条通路——itunes.apple.com/search。这是老的 iTunes Store 接口，
+   *  和 AMP 完全是两套服务、两套配额，不需要 token，实测连打 8 发都不限流；
+   *  它回的是 trackId，而歌曲的 catalog id 跨区通用，拿回来照样能在国区读阶梯。 */
+  var amItunesDownUntil = 0;
+  async function amItunesIdBySearch(title, an, durMs) {
+    if (Date.now() < amItunesDownUntil) return '';
+    var term = (title + (an ? ' ' + an : '')).slice(0, 120);
+    var url = 'https://itunes.apple.com/search?term=' + encodeURIComponent(term) +
+      '&country=us&entity=song&limit=12';
+    try {
+      var res = await coda.net.fetch(url, { timeout: 6000 });
+      if (res && res.status === 429) { amItunesDownUntil = Date.now() + 5 * 60 * 1000; return ''; }
+      var j = await res.json();
+      var rows = (j && j.results) || [];
+      return amMatchId(rows, title, an, durMs);
+    } catch (eIt) { return ''; }
   }
 
   /** 1.7.0 跨区换算：当前区服不认这只目录 id 时（换区后旧 id 会 404 /
@@ -2519,6 +2587,30 @@ module.exports.activate = function (coda) {
   var bootAt = Date.now();
   var throttleTold = false;
   var throttleTimer = null;
+  var throttleLogTimer = null;
+  /* 6.0.5：真机上每切一首汽水曲目，宿主都会拿「歌名 + 艺人」来问一次搜索；
+   * 配额一坏就是每 9 秒一条 429，跟着弹一次「限流了，稍等一会儿再操作」。
+   * 于是分两层处理：① 提示按 10 分钟一次节流、且后台/安静请求一律不弹；
+   * ② 短时间内连着吃 429 就进「风暴窗口」（3 分钟），这期间宿主那类搜索直接
+   *    给空结果、一条网都不打——反正打了也是 429，还白白把冷却拖长。 */
+  var amToastAt = 0;
+  var AM_TOAST_GAP = 10 * 60 * 1000;
+  var amStormUntil = 0;
+  /* 6.0.7：刚开播曲目的归一键 + 时间。用来把「宿主自动来的那一次搜索」和「用户在搜索页手打的词」
+   * 分开——静默只针对前者，搜索页功能一条都不削。 */
+  var amPlayKey = '';
+  var amPlayAt = 0;
+  function amLooksLikeAutoQuery(kw) {
+    if (!amPlayKey || !kw) return false;
+    if (Date.now() - amPlayAt > 120 * 1000) return false;
+    var k = amSongKey(kw, '');
+    if (!k) return false;
+    // 词的前半段就是歌名（宿主拼的是「歌名 + 空格 + 艺人」）
+    return amPlayKey.indexOf(k) === 0 || k.indexOf(String(amPlayKey.split('|')[0] || '')) === 0;
+  }
+  var AM_STORM_MS = 3 * 60 * 1000;      // 风暴窗口起点 3 分钟，每复发一次翻倍，封顶 15 分钟
+  var AM_STORM_HITS = 3;
+  var amStormLevel = 0;   // 6.0.3：内层「叫宿主重取」的定时器，重挂冷却时要一起撤
   var throttleHits = 0;         // 2.4.28：这一段时间里连续吃了几次 429
   var throttleLastAt = 0;       // 上一次 429 的时间，用来做衰减
 
@@ -2671,11 +2763,23 @@ module.exports.activate = function (coda) {
         var waitSec = 8 + Math.min(4, Math.max(0, throttleHits - 1)) * 4;
         throttleAt = Date.now();
         throttleUntil = throttleAt + waitSec * 1000;
+        // 6.0.5：短时间内反复 429 = 配额真的没了，进入风暴窗口，宿主那类自动搜索不再发网
+        if (throttleHits >= AM_STORM_HITS) {
+          // 窗口过去后一发试探又 429，说明配额还没回来：窗口加倍，别每 3 分钟再撞一次
+          if (amStormUntil && Date.now() > amStormUntil) amStormLevel = Math.min(3, amStormLevel + 1);
+          else if (!amStormUntil) amStormLevel = Math.min(3, amStormLevel + 1);
+          var stormMs = Math.min(15 * 60 * 1000, AM_STORM_MS * Math.pow(2, amStormLevel - 1));
+          amStormUntil = Math.max(amStormUntil, throttleAt + stormMs);
+        }
         if (!throttleTold) {
           throttleTold = true;
           lgWarn('AM 限流 429（' + path + '）：Apple 返回请求过多，' + waitSec + ' 秒内只读缓存，不再打网络' +
             (throttleHits > 1 ? '（这段时间第 ' + throttleHits + ' 次，已自动加长冷却）' : ''));
-          try { coda.ui.toast('Apple 限流了，稍等一会儿再操作'); } catch (e) { /* 没有 toast 就算了 */ }
+          var mayToast = !(opts && opts.quiet) && Date.now() - amToastAt > AM_TOAST_GAP;
+          if (mayToast) {
+            amToastAt = Date.now();
+            try { coda.ui.toast('Apple 限流中，音质信息稍后自动补齐'); } catch (e) { /* 没有 toast 就算了 */ }
+          }
         }
         // 冷却结束后自动让宿主重问一遍；但等 2.5 秒再叫，别和用户手上的操作撞成一堆。
         // 连着三次以上就不再自动重取（那只会再撞一次 429），日志写清楚让用户自己下拉。
@@ -2684,6 +2788,11 @@ module.exports.activate = function (coda) {
         //   请求接着撞 429、次数越撞越高、冷却越拖越长，整段网络（含宿主开场那次按名字认曲的
         //   搜索）全都拿不到数据。现在先撤旧表再按最新 waitSec 重挂，冷却时长真正生效。
         if (throttleTimer) { try { clearTimeout(throttleTimer); } catch (eClr) { } throttleTimer = null; }
+        // 6.0.3：内层「2.5 秒后叫宿主重取」那条也必须一起撤。
+        //   真机 06:33:42 明明刚挂上 8 秒冷却，227ms 后就打出「冷却结束」——外层被撤了，
+        //   早先那条外层已经走到内层 setTimeout(2500) 的尾巴还在，到点照样广播「冷却结束」，
+        //   宿主立刻重取、再撞 429，冷却形同虚设。
+        if (throttleLogTimer) { try { clearTimeout(throttleLogTimer); } catch (eCl2) { } throttleLogTimer = null; }
         throttleTimer = setTimeout(function () {
             throttleTimer = null;
             throttleUntil = 0;
@@ -2694,9 +2803,21 @@ module.exports.activate = function (coda) {
               try { lgWarn('AM 限流已连续 ' + throttleHits + ' 次，这次不再自动重取；稍后手动下拉刷新即可'); } catch (eL2) { }
               return;
             }
-            setTimeout(function () {
+            throttleLogTimer = setTimeout(function () {
+              throttleLogTimer = null;
+              // 到点再校一次：这期间又吃过 429 的话，别报「结束」
+              if (throttleUntil > Date.now()) return;
               try { lgWarn('AM 限流冷却结束，请宿主重新取一遍内容'); } catch (eLog) { }
               try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eCh) { }
+              // 6.0.2：冷却期间排队的阶梯预热，这会儿补做（失败就等下一次开播再补）
+              try {
+                var qk = Object.keys(AM_WARM);
+                for (var qi = 0; qi < qk.length && qi < 2; qi++) {
+                  var oneItem = AM_WARM[qk[qi]];
+                  delete AM_WARM[qk[qi]];
+                  if (oneItem) amWarmLadder(oneItem);
+                }
+              } catch (eWq) { }
             }, 2500);
           }, waitSec * 1000 + 1000);
         throw coda.sources.error('network', 'Apple 限流（429），稍后重试');
@@ -9119,6 +9240,137 @@ module.exports.activate = function (coda) {
   var amLadderCache = Object.create(null);     // 目录 id → { t, v: {tier: kbps} }
   var AM_CAT_MEMO = Object.create(null);       // 曲目键 → { t, id }  按名字认出来的目录 id
   var AM_CAT_MEMO_MS = 10 * 60 * 1000;
+  var AM_ID_DISK_KEY = 'am-id-map';            // 6.0.3：认出来的 id 落盘，30 天内复用
+  var AM_ID_DISK_MS = 30 * 24 * 60 * 60 * 1000;
+  var AM_LADDER_DISK_KEY = 'am-ladder-map';    // 6.0.3：码率阶梯落盘
+  var amIdDiskDirty = false, amLadderDiskDirty = false, amDiskTimer = null;
+
+  /* 6.0.3：真机上 429 是常驻的（一首歌开场就有 2–3 发搜索，连着听一小时配额基本耗尽），
+   * 于是「点开弹层那一刻按名字认曲」注定常常失败。认出来的 id 和读到的阶梯落盘后，
+   * 同一首歌下次开播是零请求命中，配额留给没听过的歌。 */
+  function amDiskLoad() {
+    try {
+      if (!coda.storage) return;
+      var a = JSON.parse(coda.storage.get(AM_ID_DISK_KEY, 'null'));
+      var now = Date.now();
+      if (a && typeof a === 'object') {
+        Object.keys(a).forEach(function (k) {
+          var one = a[k];
+          if (one && one.id && now - Number(one.t || 0) < AM_ID_DISK_MS) AM_CAT_MEMO[k] = { t: Number(one.t || now), id: String(one.id) };
+        });
+      }
+      var b = JSON.parse(coda.storage.get(AM_LADDER_DISK_KEY, 'null'));
+      if (b && typeof b === 'object') {
+        Object.keys(b).forEach(function (k) {
+          var one = b[k];
+          if (one && one.v && now - Number(one.t || 0) < AM_LADDER_TTL_MS) amLadderCache[k] = { t: Number(one.t || now), v: one.v };
+        });
+      }
+    } catch (eDL) { }
+  }
+  function amDiskFlush() {
+    amDiskTimer = null;
+    try {
+      if (!coda.storage) return;
+      if (amIdDiskDirty) {
+        amIdDiskDirty = false;
+        var now = Date.now(), out = {}, n = 0;
+        Object.keys(AM_CAT_MEMO).forEach(function (k) {
+          var one = AM_CAT_MEMO[k];
+          if (!one || !one.id || now - Number(one.t || 0) >= AM_ID_DISK_MS) return;
+          if (n++ > 400) return;           // 只留最近的一批，别把存储撑爆
+          out[k] = { t: one.t, id: one.id };
+        });
+        coda.storage.set(AM_ID_DISK_KEY, JSON.stringify(out));
+      }
+      if (amLadderDiskDirty) {
+        amLadderDiskDirty = false;
+        var now2 = Date.now(), out2 = {}, n2 = 0;
+        Object.keys(amLadderCache).forEach(function (k) {
+          var one = amLadderCache[k];
+          if (!one || !one.v || now2 - Number(one.t || 0) >= AM_LADDER_TTL_MS) return;
+          if (n2++ > 400) return;
+          out2[k] = { t: one.t, v: one.v };
+        });
+        coda.storage.set(AM_LADDER_DISK_KEY, JSON.stringify(out2));
+      }
+    } catch (eDF) { }
+  }
+  function amDiskTouch(which) {
+    if (which === 'id') amIdDiskDirty = true; else amLadderDiskDirty = true;
+    if (amDiskTimer) return;
+    amDiskTimer = setTimeout(amDiskFlush, 4000);   // 攒 4 秒写一次，别每首都落盘
+  }
+  var amDiskLoaded = false;
+  function amDiskEnsure() {
+    if (amDiskLoaded) return;
+    amDiskLoaded = true;
+    try { amDiskLoad(); } catch (eD0) { }
+  }
+
+  /* 6.0.2：同一首歌的「歌名 + 首位艺人」归一成一个键。
+   * 宿主把外来曲目交给插件时，标题/艺人仍是字符串数组，和内部那套 {name} 形状不同；
+   * 但只要按这个键归一，歌词、封面、档位表就能共用同一个「AM 目录 id」记忆，
+   * 从而把每首歌额外的那次目录搜索省掉（真机上搜索是最容易撞 429 的一环）。 */
+  function amSongKey(title, artists) {
+    var t = String(title == null ? '' : title).toLowerCase().replace(/[\s·・\-—_()（）\[\]【】'"“”‘’,，.。!！?？:：]/g, '');
+    var a = '';
+    try {
+      if (Array.isArray(artists)) {
+        for (var i = 0; i < artists.length && !a; i++) {
+          var one = artists[i];
+          a = String((one && one.name) || one || '');
+        }
+      } else if (artists) a = String((artists && artists.name) || artists);
+    } catch (eK) { a = ''; }
+    a = a.toLowerCase().replace(/[\s·・\-—_()（）\[\]【】'"“”‘’,，.。!！?？:：]/g, '');
+    return t + '|' + a;
+  }
+
+  /** 把「这首在 AM 目录里的 id」记下来（歌词/封面/搜索任何一处认出来都行） */
+  function amIdRemember(item, id) {
+    try {
+      var nid = String(id || '');
+      if (!/^\d{1,11}$/.test(nid)) return;
+      var k = amSongKey(item && item.title, item && item.artists) ||
+        amSongKey(item && item.name, item && item.artistName);
+      if (!k || k === '|') return;
+      var old = AM_CAT_MEMO[k];
+      if (!old || old.id !== nid) { AM_CAT_MEMO[k] = { t: Date.now(), id: nid }; amDiskTouch('id'); }
+    } catch (eIr) { }
+  }
+
+  /** 开播时后台预热阶梯：用户点开音质菜单时直接命中缓存，不再现场等搜索 */
+  var AM_WARM = Object.create(null);
+  var AM_WARM_BUSY = 0;
+  /* 6.0.6：预热改「单通道低频」——5 秒最多一首，绝不在听歌时一口气打出一串请求。
+   *   以前一次开播最多两首并发去认曲，配额一坏就是自己造 429。 */
+  var amWarmNextAt = 0;
+  var AM_WARM_GAP = 5000;
+  function amWarmLadder(item) {
+    var k = amSongKey(item && item.title, item && item.artists);
+    if (!k || k === '|') return;
+    var wait = amWarmNextAt - Date.now();
+    if (wait > 0) {
+      // 排队：到点再试一次，不丢（同一首只排一个）
+      if (!AM_WARM['~' + k]) {
+        AM_WARM['~' + k] = 1;
+        try { setTimeout(function () { delete AM_WARM['~' + k]; amWarmLadder(item); }, wait + 30); } catch (eWq0) { }
+      }
+      return;
+    }
+    if (AM_WARM_BUSY >= 1) return;
+    amWarmNextAt = Date.now() + AM_WARM_GAP;
+    AM_WARM_BUSY++;
+    var done = function () { AM_WARM_BUSY--; };
+    // 冷却期里不动网络，挂到「冷却结束」时再补
+    if (throttleUntil > Date.now()) { AM_WARM[k] = item; done(); return; }
+    amCatIdOf(item).then(function (cid) {
+      if (!cid) { done(); return null; }
+      if (throttleUntil > Date.now()) { AM_WARM[k] = item; done(); return null; }
+      return amLadderFor(cid).then(function (v) { done(); return v; });
+    }).catch(done);
+  }
 
   // 从 HLS 母带里读各档平均码率：GROUP-ID 决定是 alac 还是 aac，码率定档。
   function ladderFromMaster(text) {
@@ -9140,9 +9392,16 @@ module.exports.activate = function (coda) {
       var meta = groups[gid] || '';
       var tier;
       if (/alac/i.test(gid) || /alac/i.test(meta)) {
+        // 6.0.2：Apple 的「无损」是 16–24bit / 44.1–48kHz，「高解析度无损」才从 96kHz 起。
+        //   老规则把「24bit」也算成 hires，于是《倒数》这条 24bit/44.1kHz 的 ALAC(1668kbps)
+        //   被塞进 hires 档，lossless 一档直接没有码率 —— 真机上「无损」那行也就空着。
         var sr = Number((/SAMPLE-RATE=(\d+)/.exec(meta) || [])[1] || 0);
-        var bd = Number((/BIT-DEPTH=(\d+)/.exec(meta) || [])[1] || 0);
-        tier = (sr >= 88200 || bd >= 24 || kbps >= 1500) ? 'hires' : 'lossless';
+        if (!sr) {
+          // 组名里本来就写着采样率：audio-alac-stereo-44100-24
+          var gm = /-(\d{4,6})-(\d+)\s*$/.exec(gid);
+          if (gm) sr = Number(gm[1]) || 0;
+        }
+        tier = (sr >= 88200 || (!sr && kbps >= 2300)) ? 'hires' : 'lossless';
       } else if (kbps >= 200) tier = 'exhigh';
       else if (kbps >= 100) tier = 'higher';
       else tier = 'standard';
@@ -9151,20 +9410,63 @@ module.exports.activate = function (coda) {
     return out;
   }
 
+  /* 6.0.4：真机日志摆在那儿——「AM 限流 429（/v1/catalog/cn/search）」是一首接一首连着打的，
+   * 国区这条搜索路径的配额基本常驻耗尽，弹层现场认曲就永远失败。
+   * 实测发现 amp-api-edge（Apple 给网页版用的边缘网关）对 us/jp/hk/tw/sg 都能正常搜索，
+   * 且歌曲的 catalog id 是跨区通用的（edge/us 搜出的 id 拿回国区 /songs/{id} 照样能解析）。
+   * 于是 429 时改走 edge + us 货架认 id，再拿 id 去正常宿主读阶梯——绕开的是被塞住的
+   * 那一条路径，不是绕过校验：认回来的条目仍然要过「歌名 + 艺人」归一匹配。 */
+  var AM_EDGE_BASE = 'https://amp-api-edge.music.apple.com';
+  var amEdgeDownUntil = 0;      // edge 也 429 的话，60 秒内不再试，别把冷试探浪费在它上面
+  async function amEdgeApi(path, query, timeout) {
+    if (Date.now() < amEdgeDownUntil) throw coda.sources.error('network', 'edge 冷却中');
+    var headers = {
+      Origin: 'https://music.apple.com',
+      Authorization: 'Bearer ' + ((currentCred() && currentCred().dev) || devToken),
+    };
+    var cred = currentCred();
+    if (cred && cred.cookie) headers.Cookie = cred.cookie;
+    if (cred && cred.token) headers['Music-User-Token'] = cred.token;
+    var res = await coda.net.fetch(AM_EDGE_BASE + path, {
+      headers: headers, timeout: timeout || 6000, query: query || {},
+    });
+    if (res && res.status === 429) {
+      amEdgeDownUntil = Date.now() + 60 * 1000;
+      throw coda.sources.error('network', 'edge 也限流了');
+    }
+    return await res.json();
+  }
+
   async function amLadderFor(catId) {
     if (!catId || !/^\d+$/.test(String(catId))) return null;
     var hit = amLadderCache[catId];
     if (hit && Date.now() - hit.t < AM_LADDER_TTL_MS) return hit.v;
+    // 6.0.4：冷却期里不再整段放弃——主宿主不行就走 edge（另一条配额），
+    //   读阶梯只发 1 个请求、不碰被塞住的 /search，值得试。
     var hls = '';
-    try {
-      var sf = await storefront();
-      var json = await api('/v1/catalog/' + sf + '/songs/' + catId, {
-        quiet: true, timeout: 6000, query: { extend: 'extendedAssetUrls' },
-      });
+    var pick = function (json) {
       var row = dataList(json)[0];
       var a = (row && row.attributes) || {};
-      hls = (a.extendedAssetUrls && a.extendedAssetUrls.enhancedHls) || '';
-    } catch (eLd) { return null; }
+      return (a.extendedAssetUrls && a.extendedAssetUrls.enhancedHls) || '';
+    };
+    var cooling = throttleUntil > Date.now();
+    if (!cooling) {
+      try {
+        var sf = await storefront();
+        var json = await api('/v1/catalog/' + sf + '/songs/' + catId, {
+          quiet: true, timeout: 6000, query: { extend: 'extendedAssetUrls' },
+        });
+        hls = pick(json);
+      } catch (eLd) { hls = ''; }
+    }
+    if (!hls) {
+      try {
+        var sfE = await storefront();
+        hls = pick(await amEdgeApi('/v1/catalog/us/songs/' + catId, { extend: 'extendedAssetUrls' }, 5000))
+          || pick(await amEdgeApi('/v1/catalog/' + sfE + '/songs/' + catId, { extend: 'extendedAssetUrls' }, 5000));
+      } catch (eLd2) { hls = hls || ''; }
+    }
+    if (!hls) return null;
     if (!hls) return null;
     try {
       var res = await coda.net.fetch(hls, { timeout: 6000 });
@@ -9172,6 +9474,7 @@ module.exports.activate = function (coda) {
       var v = ladderFromMaster(String(text || ''));
       if (v && Object.keys(v).length) {
         amLadderCache[catId] = { t: Date.now(), v: v };
+        try { amDiskTouch('ladder'); } catch (eDt) { }   // 6.0.3：同一首下次开播零请求
         return v;
       }
     } catch (eHl) { }
@@ -9181,12 +9484,20 @@ module.exports.activate = function (coda) {
   // 这首歌在 AM 目录里的 id：自己的目录 id / data.catalogId 直接用；
   // 别的平台转交过来的曲目没有 id，就按「歌名 + 艺人」认一次（10 分钟 memo）。
   async function amCatIdOf(item) {
+    amDiskEnsure();
     try {
-      var id = keyOf(item) || '';
-      if (/^\d+$/.test(id)) return id;
-      var cid = String((item && item.data && item.data.catalogId) || '');
-      if (/^\d+$/.test(cid)) return cid;
-      var mkey = relayItemKey(item) || '';
+      // 6.0.1：真机上宿主把「汽水/网易」的 id 原样递进来（19 位），老写法直接当 AM 目录 id 去查，
+      // 必然查不到，整首歌的阶梯全空——这正是 6.0.0 装到 iPhone 后八档仍然只有一档体积的原因。
+      // 现在先看这条是不是本插件自己的曲目：只有自己的目录 id 才可用，别人的 id 一律不走这条路。
+      var src = String((item && (item.source || item.platform)) || '').toLowerCase();
+      var foreign = !!src && src.indexOf('apple') < 0;
+      if (!foreign) {
+        var id = keyOf(item) || '';
+        if (/^\d{1,11}$/.test(id)) return id;
+        var cid = String((item && item.data && item.data.catalogId) || '');
+        if (/^\d{1,11}$/.test(cid)) return cid;
+      }
+      var mkey = amSongKey(item && item.title, item && item.artists) || relayItemKey(item) || '';
       var memo = mkey && AM_CAT_MEMO[mkey];
       if (memo && Date.now() - memo.t < AM_CAT_MEMO_MS) return memo.id;
       var names = [];
@@ -9195,8 +9506,8 @@ module.exports.activate = function (coda) {
         arr.forEach(function (x) { names.push(String((x && x.name) || x || '')); });
       } else if (arr) names.push(String(arr));
       var an = names.filter(function (x) { return x; }).join(' ');
-      var found = await catalogIdBySearch({ title: (item && item.title) || '', artists: an });
-      if (mkey && found) AM_CAT_MEMO[mkey] = { t: Date.now(), id: found };
+      var found = await catalogIdBySearch({ title: (item && item.title) || '', artists: an, durationMs: (item && (item.durationMs || item.durationMS)) || 0 });
+      if (mkey) AM_CAT_MEMO[mkey] = { t: Date.now(), id: found || '' };
       return found || '';
     } catch (eCat) { return ''; }
   }
@@ -16289,6 +16600,8 @@ module.exports.activate = function (coda) {
       return null;
     }
     try { lgWarn('歌词：' + String(item && item.title || '') + ' 走 AM（catalog ' + target + (parsed.yrc ? ' · 逐字' : '') + '）'); } catch (e7) { }
+    // 6.0.2：这首的 AM 目录 id 就在手上，记下来给音质菜单用（省掉一次目录搜索）
+    amIdRemember(item, target);
     // 有词级时间轴就把 yrc 一起交上去，宿主据此做逐字高亮
     return parsed.yrc ? { lrc: parsed.lrc, yrc: parsed.yrc } : { lrc: parsed.lrc };
   }
@@ -16728,6 +17041,12 @@ module.exports.activate = function (coda) {
     // 空词直接回空：接口必回 400，白打一次还会在日志里刷一条失败
     var kw = String(term == null ? '' : term).trim();
     if (!kw) return emptySearchBlocks();
+    // 6.0.5/6.0.7：风暴窗口里只静默「宿主为刚开播那首歌自动发的那一次」，
+    //   打了必 429 还会拖长冷却；用户自己搜的词照旧发（搜索页功能不丢）。
+    if (amStormUntil > Date.now() && amLooksLikeAutoQuery(kw)) {
+      coda.log.info('AM 搜索风暴窗口内，自动请求先给空', kw);
+      return emptySearchBlocks();
+    }
     var sf = await storefront();
     var want = Math.min(Math.max(numOr(limit, 25), 1), SEARCH_SPAN_MAX);
     var skip = Math.max(numOr(offset, 0), 0);
@@ -16742,6 +17061,7 @@ module.exports.activate = function (coda) {
         if (searchBlocksEmpty(page)) break;
         got += take;
       }
+      amStormLevel = 0;                        // 6.0.5：真搜成功说明配额回来了，风暴等级清零
       return out;
     } catch (e) {
       var why = (e && e.message) || '请求失败';
@@ -17869,6 +18189,16 @@ module.exports.activate = function (coda) {
               };
             }
           } catch (eForeign) { }
+          // 6.0.2：开播后 1.5 秒在后台把这首歌的码率阶梯取好（弹层打开即命中，零等待）
+          try {
+            if (item && item.platform && String(item.platform).toLowerCase().indexOf('apple') < 0) {
+              // 6.0.7：记住刚开播的是哪首。宿主每切一首都会拿「歌名 艺人」来问一次搜索，
+              //   风暴窗口里只静默这一种自动请求；用户自己在搜索页敲的词一律照旧发。
+              try { amPlayKey = amSongKey(item.title, item.artists); amPlayAt = Date.now(); } catch (ePK) { }
+              var warmItem = { title: item.title, artists: item.artists };
+              setTimeout(function () { try { amWarmLadder(warmItem); } catch (eWm) { } }, 1500);
+            }
+          } catch (eWm0) { }
           // 4.7.4：真机上有两首在这一步整段抛出——日志里连「relay 用时」那行都没有，
           // 宿主只看到一句「没有找到同一首歌」，是候选 0 还是通道全挂完全看不出来。
           // 兜住：记一行原因，照常走「没找到」的流程，诊断信息不再丢。
@@ -17940,8 +18270,11 @@ module.exports.activate = function (coda) {
             //   等价于把「宿主要的两行体积」换成「六档全有，且是这首录音的真数」。
             var ladder = null;
             try {
-              var catId = await raceMs(amCatIdOf(item), 1200, '');
-              if (catId) ladder = await raceMs(amLadderFor(catId), 1800, null);
+              var catId = await raceMs(amCatIdOf(item), 1500, '');
+              if (catId) ladder = await raceMs(amLadderFor(catId), 2400, null);
+              else {
+                try { logOnce('ladfail#' + (relayItemKey(item) || ''), '档位阶梯：没认出《' + String(item.title || '') + '》在 AM 目录里的 id（这首只报档名不报码率）', 60 * 1000); } catch (eLF) { }
+              }
               try {
                 if (ladder) {
                   var kk = [];
