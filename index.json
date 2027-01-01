@@ -70,11 +70,11 @@
     {
       "id": "kugou",
       "name": "酷狗音乐",
-      "version": "1.1.0",
+      "version": "1.1.2",
       "description": "接入酷狗音乐，支持扫码与短信登录、曲库与歌单管理、搜索、首页推荐、每日推荐、私人漫游、排行榜、歌单广场、新碟与热门歌手。按登录账号权限支持标准至 Hi-Res、蝰蛇全景声及蝰蛇母带播放，并提供歌词、评论、播放历史与听歌排行、云盘管理及播放记录上报。",
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/kugou.codaplugin",
-      "sha256": "207ab9bae8aa2f217a7d1083b6e6f2e7fa132a203cab3a3fb549448d683b282b",
+      "sha256": "8f0fb16a2961893840badf939a9babb734c0a1e6a7ba843fbdc6089a6add5ab3",
       "channel": "stable",
       "tag": "正式版"
     },
