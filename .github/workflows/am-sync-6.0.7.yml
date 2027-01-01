@@ -1,0 +1,66 @@
+name: am-sync-6.0.7
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/am-sync-6.0.7.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 取包并校验 sha256
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 -o /tmp/am.zip "https://aka.doubaocdn.com/s/juNnXvC4N9"
+          echo "2d3852146a496aa9adf50a4c52514cc4d524b4e472e60ffed7d4bd8f864192dc  /tmp/am.zip" | sha256sum -c -
+          rm -rf /tmp/am && mkdir -p /tmp/am && cd /tmp/am && unzip -q /tmp/am.zip && ls -l
+
+      - name: 落盘
+        run: |
+          set -euo pipefail
+          cp /tmp/am/index.js src/applemusic/index.js
+          cp /tmp/am/plugin.json src/applemusic/plugin.json
+          cp /tmp/am/applemusic.codaplugin plugins/applemusic.codaplugin
+          cp /tmp/am/applemusic.json updates/applemusic.json
+          cp /tmp/am/apple-logo-white.png assets/apple-logo-white.png
+
+      - name: 断言
+        run: |
+          set -euo pipefail
+          node --check src/applemusic/index.js
+          grep -q "var PLUGIN_VERSION = '6.0.7'" src/applemusic/index.js
+          python3 - <<'PY'
+          import json
+          pj = json.load(open('src/applemusic/plugin.json'))
+          assert pj['version'] == '6.0.7', pj['version']
+          hosts = pj['hosts']
+          for h in ('aod.itunes.apple.com', 'amp-api-edge.music.apple.com', 'itunes.apple.com'):
+              assert h in hosts, h
+          upd = json.load(open('updates/applemusic.json'))
+          assert upd['version'] == '6.0.7', upd['version']
+          print('assert ok', pj['version'], len(hosts))
+          PY
+          sha256sum plugins/applemusic.codaplugin
+
+      - name: 重建索引
+        run: python3 tools/build_index.py
+
+      - name: 自删工作流并提交
+        run: |
+          set -euo pipefail
+          git config user.name GJ1026
+          git config user.email guo20011026@gmail.com
+          git rm -q .github/workflows/am-sync-6.0.7.yml
+          git add -A
+          git pull --rebase origin main || true
+          git commit -m "发布 applemusic 6.0.7：三级 id 解析 + 单通道预取 + 限流提示节流（保留搜索页功能）"
+          git push origin HEAD:main
