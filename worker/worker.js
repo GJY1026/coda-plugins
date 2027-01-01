@@ -492,7 +492,9 @@ const MODIFIED_SLOTS = [
     hideIos: true,
     // 他自己的仓库：他在群里贴这个仓库的任何一条链接（公告页、commit、tag、仓库首页）
     // 都算在发版，目标折算成这个仓库的 Releases 页，仍然要他本人点确认才换
-    repos: ['FeoEarth/CodaAndroid'],
+    // CodaWindows 是他 Windows 版发版的仓库（0.1.6 起），只登记 CodaAndroid 时
+    // 他贴 CodaWindows 的 tag 会被当成「只是在说事情」，群主看不到任何动静
+    repos: ['FeoEarth/CodaAndroid', 'FeoEarth/CodaWindows'],
     // 默认值可以写消息 id，也可以写完整链接（论坛群的 topic 链接要原样保留 /1/ 那段）
     platDefaults: {
       windows: 26776,
@@ -9919,7 +9921,17 @@ async function maybeAskModifiedUpdate(env, chat, message) {
   // 不带作者名、只说「二改 / 魔改 / 重制版」的新包：给你发待审核
   if (!mine) {
     if (slotFromText) return false;
-    if (!isGeneric) return false;
+    if (!isGeneric) {
+      // 带安装包、但认不出是谁发的：只要正文里贴的是登记作者的仓库，就别静默丢掉。
+      // 以前这里直接 return false —— 作者换了昵称或 uid 没绑定时，他发的新包对群主
+      // 是完全隐形的：按钮不换、也没有任何一条提示。认出仓库就交群主一张卡自己判断。
+      const repoHint = modifiedGhRepoLink(saidText);
+      const owner = repoHint
+        ? ((await readModifiedSlots(env)).find((sl) => slotOwnsRepo(sl, repoHint)) || null)
+        : null;
+      if (owner) return await askAdminRepoUpdate(env, message, owner, repoHint, said);
+      return false;
+    }
   }
 
   const url = updateUrl || groupMessageUrl(message.message_id);
@@ -10045,6 +10057,8 @@ async function maybeAskModifiedUpdate(env, chat, message) {
         ].join('\n');
       await sendEphemeral(env, chat.id, from.id, text, null)
         || await sendMessage(env, String(from.id), text, false, null, null);
+      // 换向是静默动作：作者本人有 ephemeral，群主那边以前什么都看不到
+      await notifyModifiedAutoAdmin(env, { slot, plat, targetLabel, fileName, ver, url, from, wrote });
       return true;
     }
 
@@ -10168,6 +10182,42 @@ async function applyModifiedPlat(env, slotKey, plat, msgId, from, file, bindAuth
     }
   }
   return record;
+}
+
+/**
+ * 自动跟新之后给群主递一条：按钮换向是静默动作，以前只有作者本人在 ephemeral 里看得见，
+ * 群主那边永远不知道作者发包时按钮跟没跟。同一作者同一平台半小时只递一条，别连发刷屏。
+ */
+async function notifyModifiedAutoAdmin(env, info) {
+  if (!env.ADMIN_CHAT_ID || !info || !info.slot) return;
+  const key = `mod-auto-admin:${info.slot.key}:${info.plat || 'ios'}`;
+  if (await cached(key)) return;
+  await remember(key, 30 * 60);
+  const who = info.from ? personName(info.from) : '作者';
+  const what = info.fileName ? `${info.fileName}${info.ver ? `（${info.ver}）` : ''}` : info.url;
+  const lines = info.wrote
+    ? [
+      '🧩 二改版按钮已自动跟着换',
+      '',
+      `${who} 在群里发了新包：`,
+      what,
+      '',
+      `群友面板「${info.targetLabel}」现在指向：`,
+      info.url,
+    ]
+    : [
+      '⚠️ 二改版按钮没能跟着换',
+      '',
+      `${who} 发了新包，但这条没写进去（多半是当天 KV 写入额度满了）：`,
+      what,
+      '',
+      `群友面板「${info.targetLabel}」还指着上一条，可以在后台「🧩 二改版指向」里手动换。`,
+    ];
+  try {
+    await sendMessage(env, String(env.ADMIN_CHAT_ID), lines.join('\n'), false, null, null);
+  } catch (error) {
+    console.error('通知群主二改版换向失败', error && error.message);
+  }
 }
 
 /** 后台看一眼：每个作者现在指向哪条、谁绑的、什么时候 */
