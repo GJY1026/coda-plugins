@@ -5390,21 +5390,22 @@ async function dailyReportText(env, now = Date.now()) {
   } catch { members = 0; }
 
   const day = dayKeyOf(now / 1000).slice(5);
-  const lines = [`🎧 Coda Music · 今日小结（${day}）`, ''];
+  const sep = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const lines = [`🎧 Coda Music · ${day} 群务小结`, ''];
   if (!cases.length && !joinBan) {
-    lines.push('今天群里很安静，没有广告要处理。');
+    lines.push('今天群里很安静，一条广告都没有。');
   } else {
-    // 只说数，不点名、不贴 id、不提申诉怎么审、不提后台
-    lines.push(`🛡 今天拦下 ${cases.length} 个发广告的号`);
+    // 只说数，不点名、不贴 id、不提审核流程、不提后台
+    lines.push(`今天拦下 ${cases.length} 个发广告的号`);
     const parts = [];
     if (ban) parts.push(`封禁 ${ban} 个`);
     if (kick) parts.push(`移出群 ${kick} 个`);
-    if (del) parts.push(`只删消息 ${del} 个`);
+    if (del) parts.push(`只删了消息 ${del} 个`);
     if (parts.length) lines.push(`· ${parts.join(' · ')}`);
-    if (joinBan) lines.push(`· 名字本身就是广告 / 外语刷屏号：近 24 小时进群就被挡住 ${joinBan} 个`);
+    if (joinBan) lines.push(`· 另有 ${joinBan} 个名字本身就是广告或外语刷屏号，进群就被挡在门外（近 24 小时）`);
   }
-  if (members) lines.push('', `👥 群人数：${members}`);
-  lines.push('', '被误伤了？私聊我发一句「申诉」，我把当时的记录翻出来给群主看。');
+  if (members) lines.push('', `群人数：${sep(members)}`);
+  lines.push('', '被误伤了？私聊我发一句「申诉」，我核对当时的记录。');
   return lines.join('\n');
 }
 
