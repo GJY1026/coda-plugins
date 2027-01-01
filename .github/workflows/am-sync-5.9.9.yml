@@ -1,0 +1,54 @@
+name: am-sync-5.9.9
+
+on:
+  push:
+    paths:
+      - '.github/workflows/am-sync-5.9.9.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 取包并校验
+        run: |
+          set -e
+          curl -fsSL -o /tmp/pack.zip "https://aka.doubaocdn.com/s/XYtgF02FYP"
+          echo "bed175bf1287f8cb636e37fbc917e7ab5387c3c8ee218fc81c941f67ab4a1afd  /tmp/pack.zip" | sha256sum -c
+          rm -rf /tmp/pack && mkdir -p /tmp/pack && unzip -q /tmp/pack.zip -d /tmp/pack
+          ls -l /tmp/pack
+
+      - name: 落盘
+        run: |
+          set -e
+          cp /tmp/pack/src_applemusic_index.js src/applemusic/index.js
+          cp /tmp/pack/src_applemusic_plugin.json src/applemusic/plugin.json
+          cp /tmp/pack/plugins_applemusic.codaplugin plugins/applemusic.codaplugin
+          cp /tmp/pack/updates_applemusic.json updates/applemusic.json
+          mkdir -p assets
+          cp /tmp/pack/assets_apple-logo-white.png assets/apple-logo-white.png
+
+      - name: 断言
+        run: |
+          set -e
+          node --check src/applemusic/index.js
+          grep -q "PLUGIN_VERSION = '5.9.9'" src/applemusic/index.js
+          python3 -c "import json,hashlib;pj=json.load(open('src/applemusic/plugin.json'))['version'];up=json.load(open('updates/applemusic.json'));h=hashlib.sha256(open('plugins/applemusic.codaplugin','rb').read()).hexdigest();assert pj==up['version']=='5.9.9',(pj,up['version']);assert h==up['sha256'],(h,up['sha256']);print('ok',pj,h)"
+          python3 tools/build_index.py
+
+      - name: 提交并自删工作流
+        run: |
+          set -e
+          git config user.name "GJ1026"
+          git config user.email "guo20011026@gmail.com"
+          git rm --quiet .github/workflows/am-sync-5.9.9.yml
+          git add -A
+          git commit -m "applemusic 5.9.9：退档腿（320k）额度门槛放开 + 外来曲目档位表诊断日志"
+          git pull --rebase origin main || true
+          git push origin HEAD:main
