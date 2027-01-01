@@ -3091,6 +3091,10 @@ const SPAM_LURE_PAGE = /(?:已放主页|放主页了|看我主页|看主页|主�
 // 「召散户或车队」「收代理」「招徒弟」：拉人做灰产的行话，音乐插件群里绝不会有这种正常聊天
 // （名字跟 SPAM_RECRUIT 区分开，那个管正文里的「招人/兼职」语气）
 const SPAM_RECRUIT_AD = /(?:招|召|找|收|拉)\s*(?:散户|车队|代理|会员|徒弟|下线|卡农|刷手)/;
+// 「介绍有活 一单 200」「有活，一单三百」：比「招散户」更口语的派活行话——不写链接、不提日结，
+// 只报个单价，词表里那些硬词一条都碰不到（2027-01-01 群里 @KutSSNiXfOqo 就是这套）。
+// 只认「介绍/安排 + 活」或「一单 + 钱数」这种结构，光有「找活」「接活」不算。
+const SPAM_JOB_AD = /(?:(?:介绍|推荐|安排|派)\s*有?\s*活|有活[，,、\s]*一单|一单\s*[0-9一二三四五六七八九十百千]{2,}|一单\s*[一二三四五六七八九十]{1,2}[百千万])/;
 // 黑产号常用「已销号用户 / Deleted Account」当昵称：真注销的号发不了言，
 // 能说话还能反复进群的，就是在拿这个身份躲检查（2026-12-31 那波 @Mitzoh 广告全是这种）。
 const SPAM_FAKE_DEAD = /(?:已\s*销\s*号|已\s*注\s*销|注销账号|账号已注销|已封号|deleted\s*(?:account|user)|tác\s*tài\s*khoản)/i;
@@ -4362,6 +4366,11 @@ function spamRules(text, newbie, nameHit = '', foreignText = false) {
   // 往主页兜人 + 钱数：不写链接也不 @ 人，光看词表永远漏（「有个好活 已放主页 二百壹单」）
   if (SPAM_LURE_PAGE.test(flat) && SPAM_AD_NUM.test(flat)) {
     return { level: 'hard', reason: '往主页引流 + 报价', banNow: true };
+  }
+  // 「介绍有活 一单 200」：招人做灰产的派活广告，只报单价、不写链接不 @ 人。
+  // 问句（「有活吗」）和带本群语境的话（「这个插件一单 200 太贵」）都放过。
+  if (SPAM_JOB_AD.test(flat) && !SPAM_ASKING.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)) {
+    return { level: 'hard', reason: '招活做灰产', banNow: true };
   }
   // 结构特征：一条短句、只 @ 一个人、讲「稳定赚多少」，而且整条不提插件/音乐这些本群的东西。
   // 词表天天被改一个字就绕过去，但结构很难改——拉人赚钱的文案总是短、总是 @ 一个人、总不提插件。
@@ -8776,6 +8785,12 @@ async function foreignJoinBan(env, chat, user, reason = '外语昵称', appealab
   const banned = await tgCall(env, 'banChatMember', {
     chat_id: (chat || {}).id, user_id: user.id, revoke_messages: true,
   });
+  // 名字判死的档（整套广告/主页引流/招人/伪装注销）封成功就顺手进黑名单：
+  // 他改个昵称、换个邀请链接再进来，进群那一刻就被挡住，不再指望名字还能认出来。
+  // 外语昵称那一档不写（真人用外文名很常见，误伤一个就是永久拉黑），靠昵称每次重判。
+  if (banned && /整套广告|主页引流|招人广告|伪装成已注销/.test(String(reason))) {
+    await spamAddBlock(env, user.id);
+  }
   if (!env.ADMIN_CHAT_ID) return banned;
   // 「今天第几个」必须准（你会拿它判断这波有多凶），仍旧记在 KV：每人 1 写。
   // 「哪一张卡」这种重复一次也只是多一张卡的状态，放边缘缓存，不花额度。
@@ -9214,7 +9229,10 @@ async function handleChatMember(change, env) {
     if (enough) await floodNotice(env, chat, inviteLink, rush.count, rush.bad);
   }
 
-  if (!welcomeOnce(chat.id, user.id)) return;
+  // 欢迎卡每人只发一次；但「该不该封他」每次进群都要重新算。
+  // 以前这行是 `if (!welcomeOnce(...)) return;`，把整段判定一起挡掉了 ——
+  // 于是同一个号被踢掉、改个 @ 或换个链接再进来，10 分钟内连名字都不判，直接放进群。
+  const firstTime = welcomeOnce(chat.id, user.id);
 
   // 名字本身就是广告的号（「USDT 兑换 +v …」「BC 兑换」）不用等他开口，
   // 先给管理员一张卡：他还没说话，不自动动他；点了「以后自动删此人」就进黑名单。
@@ -9299,8 +9317,8 @@ async function handleChatMember(change, env) {
     }
   }
 
-  // 走到这儿的人都是「还留在群里」的：统一发欢迎卡（被黑名单/外语昵称/简介挂链封掉的早就 return 了）
-  await sendWelcomeCard(env, chat, user);
+  // 走到这儿的人都是「还留在群里」的：第一次进来才发欢迎卡（被黑名单/外语昵称/简介挂链封掉的早就 return 了）
+  if (firstTime) await sendWelcomeCard(env, chat, user);
 
 }
 
