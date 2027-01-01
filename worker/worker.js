@@ -10059,6 +10059,8 @@ async function maybeAskModifiedUpdate(env, chat, message) {
         || await sendMessage(env, String(from.id), text, false, null, null);
       // 换向是静默动作：作者本人有 ephemeral，群主那边以前什么都看不到
       await notifyModifiedAutoAdmin(env, { slot, plat, targetLabel, fileName, ver, url, from, wrote });
+      // 群友也该知道：写成功才公开，没换成只在私聊里说
+      if (wrote) await announceModifiedAuto(env, { slot, plat, platLabel, targetLabel, fileName, ver, url, from });
       return true;
     }
 
@@ -10220,9 +10222,34 @@ async function notifyModifiedAutoAdmin(env, info) {
   }
 }
 
+/**
+ * 群里公开一条：作者发了新版、二改版按钮跟着换，群友也该知道点进去就是新包。
+ * 只在他真写成功时发（没换成别拿去群里打扰）；同一作者同一平台 10 分钟内只留一条，
+ * 连发两条包（先发错了又补一条对的）就地把那条改成最新，不再冒第二条。
+ */
+async function announceModifiedAuto(env, info) {
+  if (!env.GROUP_CHAT_ID || !info || !info.slot) return;
+  const key = `mod-auto-pub:${info.slot.key}:${info.plat || 'ios'}`;
+  const what = info.fileName ? `${info.fileName}${info.ver ? `（${info.ver}）` : ''}` : info.url;
+  const text = [
+    '🧩 群友二改版已更新',
+    '',
+    `${info.slot.who} 发了新的${info.platLabel ? ` ${info.platLabel}` : '版本'}：`,
+    what,
+    '',
+    `群友面板里「${info.targetLabel}」已经指到这条，点一下拿到的就是这个包。`,
+    '（作者下次再发包，指向会自己跟着换，不用重发置顶卡。）',
+  ].join('\n');
+  const kb = { inline_keyboard: [[{ text: '🧩 打开群友二改版', callback_data: 'p:modified' }]] };
+  // 十分钟窗口内已经发过一条：原地改成最新那版，别再冒第二条
+  const prev = await recall(key);
+  if (prev && await editCard(env, String(env.GROUP_CHAT_ID), Number(prev), text, kb)) return;
+  const sent = await sendMessage(env, String(env.GROUP_CHAT_ID), text, false, null, kb);
+  if (sent) await rememberValue(key, String(sent), 10 * 60);
+}
+
 /** 后台看一眼：每个作者现在指向哪条、谁绑的、什么时候 */
-async function modifiedStatusText(env) {
-  const map = await readModifiedMap(env);
+async function modifiedStatusText(env) {  const map = await readModifiedMap(env);
   const authors = await readModifiedAuthors(env);
   const slots = await readModifiedSlots(env);
   const notes = await readModifiedNotes(env);
