@@ -1858,6 +1858,8 @@ async function route(update, env, ctx) {
   try {
     // 发给别家机器人的命令（/start@SmartVerifyBot 这种）先清掉：对本群没用，留着只添乱
     if (await dropForeignBotCommand(message, env)) return;
+    // 入群提示（「已通过邀请链接加入群组」）：该封的号连这条提示一起删，别留一屏脏记录
+    if (await handleJoinNotice(message, env)) return;
     // 管理员清扫命令（/ban、转发收集、/banall…）先过一遍：不是管理员直接放行，不影响任何人
     if (await handleSweep(message, env)) return;
     if ((message.chat || {}).type === 'private') {
@@ -8640,6 +8642,37 @@ async function postAppealNotice(env) {
 const APPEAL_NOTICE_KB = {
   inline_keyboard: [[{ text: '📢 群里发申诉说明', callback_data: 'a:appealnotice' }]],
 };
+
+/**
+ * 「X 已通过邀请链接加入群组」这类入群提示，是 Telegram 自己发的服务消息（不是我们发的卡）。
+ * 那批刷屏号被踢掉之后，这条提示还留在群里，一屏全是「已通过邀请链接加入群组」，
+ * 看上去像是没人管。所以：判定该封的人，连他这条入群提示一起删掉。
+ * 判定只看得到的东西（昵称 + 黑名单），不依赖 chat_member 那条更新 —— 两条更新谁先到都有可能。
+ */
+async function handleJoinNotice(message, env) {
+  const joiners = message && message.new_chat_members;
+  if (!Array.isArray(joiners) || !joiners.length) return false;
+  if (env.DEL_JOIN_NOTICE === '0') return false; // 想留着看谁进来了就设 0
+  const chat = (message && message.chat) || {};
+  const mid = Number(message.message_id) || 0;
+  if (!chat.id || !mid) return false;
+  // 一条提示里通常是 1 个人；有几个就看有几个该封，只要中一个就整条撤掉
+  const all = env.DEL_JOIN_NOTICE === 'all'; // all = 不管好坏，入群提示一条都不留
+  let doomed = all;
+  if (!all) {
+    const blocklist = await spamBlockList(env);
+    doomed = joiners.some((u) => {
+      if (!u || !u.id || u.is_bot) return false;
+      if (blocklist.includes(String(u.id))) return true;
+      const hit = spamNameHit(u);
+      // 「昵称像随机串」进群不处置（真人也叫 tom2024），那就不删他的提示
+      return Boolean(hit) && hit !== '昵称像随机串';
+    });
+  }
+  if (!doomed) return false;
+  await deleteMessage(env, chat.id, mid);
+  return true;
+}
 
 async function foreignJoinBan(env, chat, user, reason = '外语昵称', appealable = true) {
   if (!user || !user.id) return false;
