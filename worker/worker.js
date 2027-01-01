@@ -515,6 +515,15 @@ const MODIFIED_SLOTS = [
     defaultUrl: 'https://t.me/c/5717500651/27844',
     hint: /TheSkyJie|五月天/i,
   },
+  {
+    // 影 @（GitHub ying-zi）：仿 QQ 音乐简洁版，发版直接放 Cadence-iOS 的 Release，
+    // 群里只留一句说明 + 链接，所以默认指向他的 Releases 页（永远是最新那版）
+    key: 'yingzi',
+    who: '影 @',
+    defaultUrl: 'https://github.com/ying-zi/Cadence-iOS/releases',
+    hint: /ying-?zi|影\s*@/i,
+    repos: ['ying-zi/Cadence-iOS'],
+  },
 ];
 
 /** 每位作者的版本路子，一句话写在按钮上；没登记的就只显示「昵称 二改」 */
@@ -525,6 +534,7 @@ const MODIFIED_TAGS = {
   'dyn-581826304': 'UI优化版',    // zhay
   'dyn-2140932684': '安卓车机版', // 耗子尾汁
   'dyn-5223276656': '映匣UI版',   // 五月天
+  yingzi: '仿QQ音乐简洁版',  // 影 @
 };
 
 /** 按钮文字只有一种写法：作者昵称 + 二改 · 备注 */
@@ -548,9 +558,12 @@ async function modifiedKb(env) {
   const rows = [];
   for (const slot of slots) {
     const item = map && map[slot.key];
-    const msgId = (item && item.msgId) || Number(String(slot.defaultUrl || '').split('/').pop());
+    const raw = String(slot.defaultUrl || '');
+    // 默认值有两种：群内消息 id / t.me 链接，以及作者自己的外链（GitHub Releases）
+    const extUrl = /^https?:\/\//i.test(raw) && !/^https?:\/\/t\.me\//i.test(raw);
+    const msgId = (item && item.msgId) || (extUrl ? 0 : Number(raw.split('/').pop()));
     // 记录里存的是完整链接就用它（作者的 GitHub Release 直接跳过去），否则按消息 id 拼群内链接
-    const url = (item && item.url) || (msgId ? msgDeepLink(msgId) : '');
+    const url = (item && item.url) || (extUrl ? raw : (msgId ? msgDeepLink(msgId) : ''));
     // 多平台作者：这一行不直跳，点开是他自己的面板，里面再按平台分按钮
     if ((slot.plats || []).length) {
       rows.push([{ text: `${slot.label} ›`, callback_data: `p:mods:${slot.key}` }]);
