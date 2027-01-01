@@ -1793,6 +1793,8 @@ export default {
       ctx.waitUntil(purgePanelQueue(env));
       // 进群验证的超时清理也挂这一条：没到期就是一次 KV 读，不 list
       ctx.waitUntil(gateSweep(env));
+      // 群日报也挂这一条：不会为了它新增定时任务，22 点前每分钟只做一次缓存判断
+      ctx.waitUntil(maybeDailyReport(env));
       return;
     }
     ctx.waitUntil((async () => {
@@ -5343,6 +5345,95 @@ async function maybeWeeklyReport(env) {
   return sent;
 }
 
+// ---------- 群日报：给群友看的「今天干了什么」 ----------
+// 零新增写：数字全部从已有数据里数出来（处置档案 + 进群即封的计数），
+// 不为了统计多写一次 KV。全量扫描一天只跑一次（22 点后第一次定时任务）。
+const DAILY_SENT_KEY = 'meta:daily_report_sent';
+const DAILY_TICK_KEY = 'daily-report-tick';
+const DAILY_HOUR_CST = 22;   // 北京 22 点之后发当天小结
+
+/** 北京今天 0 点的毫秒时间戳 */
+function cstDayStart(now = Date.now()) {
+  const bj = new Date(now + 8 * 3600 * 1000);
+  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate()) - 8 * 3600 * 1000;
+}
+
+async function dailyReportText(env, now = Date.now()) {
+  const start = cstDayStart(now);
+  // 处置：从档案里数（档案按人存一份，天然去重）。一天扫一次，不新增计数器
+  let cases = [];
+  try {
+    const out = await env.STATS.list({ prefix: CASE_PREFIX, limit: 1000 });
+    for (const key of ((out && out.keys) || [])) {
+      const raw = await env.STATS.get(String(key.name || ''));
+      if (!raw) continue;
+      try {
+        const rec = JSON.parse(raw);
+        if (rec && Number(rec.at) >= start) cases.push(rec);
+      } catch { /* 坏档案跳过，别让一条脏数据带崩整篇 */ }
+    }
+  } catch { cases = []; }
+  const of = (action) => cases.filter((rec) => String(rec.action || 'delete') === action).length;
+  const del = of('delete');
+  const kick = of('kick');
+  const ban = of('ban');
+  // 「进群就被挡」记在 meta:foreign_join_count，是滚动 24 小时的，文案按这个口径说
+  let joinBan = 0;
+  try { joinBan = Number(await env.STATS.get('meta:foreign_join_count')) || 0; } catch { joinBan = 0; }
+  let members = 0;
+  try {
+    const gid = Number(await env.STATS.get('meta:group'));
+    if (gid) {
+      const res = await tgResult(env, 'getChatMemberCount', { chat_id: gid });
+      if (res.ok && res.result) members = Number(res.result) || 0;
+    }
+  } catch { members = 0; }
+
+  const day = dayKeyOf(now / 1000).slice(5);
+  const lines = [`🎧 Coda Music · 今日小结（${day}）`, ''];
+  if (!cases.length && !joinBan) {
+    lines.push('今天群里很安静，没有广告要处理。');
+  } else {
+    // 只说数，不点名、不贴 id、不提申诉怎么审、不提后台
+    lines.push(`🛡 今天拦下 ${cases.length} 个发广告的号`);
+    const parts = [];
+    if (ban) parts.push(`封禁 ${ban} 个`);
+    if (kick) parts.push(`移出群 ${kick} 个`);
+    if (del) parts.push(`只删消息 ${del} 个`);
+    if (parts.length) lines.push(`· ${parts.join(' · ')}`);
+    if (joinBan) lines.push(`· 名字本身就是广告 / 外语刷屏号：近 24 小时进群就被挡住 ${joinBan} 个`);
+  }
+  if (members) lines.push('', `👥 群人数：${members}`);
+  lines.push('', '被误伤了？私聊我发一句「申诉」，我把当时的记录翻出来给群主看。');
+  return lines.join('\n');
+}
+
+/** 22 点后发当天小结，一天只发一次；关掉用 DAILY_REPORT=0，改点用 DAILY_REPORT_HOUR */
+async function maybeDailyReport(env, now = Date.now()) {
+  if (String(env.DAILY_REPORT || '') === '0') return false;
+  if (!env.STATS || !env.TG_BOT_TOKEN) return false;
+  const bjHour = new Date(now + 8 * 3600 * 1000).getUTCHours();
+  const hour = Number(env.DAILY_REPORT_HOUR || DAILY_HOUR_CST);
+  if (bjHour < hour) return false;
+  // 每分钟那条 cron 都会进来：先在边缘缓存上挡 5 分钟，别为了「今天发过没」反复读 KV
+  if (await cached(DAILY_TICK_KEY)) return false;
+  await remember(DAILY_TICK_KEY, 300);
+  const day = dayKeyOf(now / 1000);
+  let sentDay = '';
+  try { sentDay = String((await env.STATS.get(DAILY_SENT_KEY)) || ''); } catch { sentDay = ''; }
+  if (sentDay === day) return false;
+  let gid = 0;
+  try { gid = Number(await env.STATS.get('meta:group')) || 0; } catch { gid = 0; }
+  if (!gid) return false;
+  const text = await dailyReportText(env, now);
+  const sent = await sendMessage(env, gid, text);
+  // 发失败不写标记：下一个 5 分钟再试，宁可能重试也不要「标了但你没看到」
+  if (sent) {
+    try { await env.STATS.put(DAILY_SENT_KEY, day); } catch { /* 写不进去最多今天多来一条 */ }
+  }
+  return Boolean(sent);
+}
+
 // ==================== 管理增强结束 ====================
 
 /** 「申诉 / 误封 / 我没发广告」这十来种说法都认；长段话当提问，不吸进申诉 */
@@ -8857,6 +8948,13 @@ async function handleSweep(message, env) {
       await sweepNotice(env, chat.id, added
         ? `已收录 ${list.length} 个：${sweepLabel(target)}\n全部转完发 /banall。`
         : `这个号已在清单里（共 ${list.length} 个）：${sweepLabel(target)}`);
+      return true;
+    }
+
+    // /日报：先把今天这篇小结算一遍给你看，满意的话 22 点它自己会发到群里
+    if (command === 'daily' || command === '日报' || command === 'report') {
+      const preview = await dailyReportText(env);
+      await sendMessage(env, chat.id, `${preview}\n\n—— 以上是预览，只发给你。\n${Number(env.DAILY_REPORT_HOUR || DAILY_HOUR_CST)} 点后它会自己发到群里，一天一次。\n不想发就设环境变量 DAILY_REPORT=0。`);
       return true;
     }
 
