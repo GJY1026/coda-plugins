@@ -5389,9 +5389,10 @@ async function dailyReportText(env, now = Date.now()) {
     }
   } catch { members = 0; }
 
-  const day = dayKeyOf(now / 1000).slice(5);
+  const day = dayKeyOf(now / 1000);   // 2027-01-01
+  const md = `${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日`;
   const sep = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  const lines = [`🎧 Coda Music · ${day} 群务小结`, ''];
+  const lines = [`📋 Coda小助理${md}拦截日报`, ''];
   if (!cases.length && !joinBan) {
     lines.push('今天群里很安静，一条广告都没有。');
   } else {
