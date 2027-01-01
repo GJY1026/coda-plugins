@@ -136,11 +136,11 @@
     {
       "id": "qishui",
       "name": "汽水音乐",
-      "version": "1.1.2",
-      "description": "接入汽水音乐，支持扫码与短信登录、曲库与歌单管理、搜索、首页推荐、电台、排行榜与发现浏览。按登录账号权限支持标准至 Hi-Res 及全景声播放，并提供逐字歌词、评论与听歌时长上报。协议参考 guowenye/qishui-api（MIT）、libresoda（AGPL-3.0）与 SodaM 的公开签名服务。听歌时长上报需填真机指纹才可能计入官方总时长：指纹由 PC 官方客户端抓包获取，在其请求中取 device_id 与 iid 两串 16 位数字，在登录页点「网页登录」后选「填写汽水指纹」填入；未填时插件自注册设备号上报，可能不入账。",
+      "version": "1.1.3",
+      "description": "接入汽水音乐，支持扫码与短信登录、曲库与歌单管理、搜索、首页推荐、电台、排行榜与发现浏览。按登录账号权限支持标准至 Hi-Res 及全景声播放，并提供逐字歌词、评论与听歌时长上报。协议参考 guowenye/qishui-api（MIT）、libresoda（AGPL-3.0）与 SodaM 的公开签名服务。听歌时长上报：播放开始派发 applog audio_play、mcheck、play action 与进度上报，播放结束派发 audio_over、finish、metrics、tick 与 played_media，参数与官方抓包对齐（user_type、custom 字段、会员状态、场景与队列口径）。",
       "author": "coda-plugins",
       "url": "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/qishui.codaplugin",
-      "sha256": "b5f2fc3650756c7105079dd4d07a86f15407d7ec903ac19acadcd48f87acd509",
+      "sha256": "5f355232ba0cb62741ae9a7df29bf9a6b99932a54cf752d16807221098f45451",
       "channel": "stable",
       "tag": "正式版"
     },
