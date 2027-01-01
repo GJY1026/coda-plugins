@@ -3804,18 +3804,25 @@ const GATE_RIGHTS = {
 };
 
 async function gateEnabled(env) {
+  // 2027-01-01：进群验证改成「默认开」。群里以前靠第三方 bot（SmartVerifyBot）验人，
+  // 现在换回自己这套，靠默认值生效 —— 不用等谁去点面板，也不用本地拿 token 写 KV。
+  // 键不存在 = 开；管理员在面板上关掉会写 '0'，那才是关。
   try {
-    return Boolean(await env.STATS.get(GATE_ON_KEY));
+    const raw = await env.STATS.get(GATE_ON_KEY);
+    if (raw === null) return true;
+    return raw !== '0';
   } catch {
-    return false;
+    // KV 读挂了也别把这道关一起关掉：收权限/还权走的是 Telegram，不依赖 KV
+    return true;
   }
 }
 
 /** 开/关只写一个键；写不进就返回 false，调用方别嘴上说「已开」 */
 async function gateSwitch(env, on) {
   try {
+    // 关的时候必须写 '0' 而不是删键：键不存在现在的含义是「默认开」，删了等于又开回来
     if (on) await env.STATS.put(GATE_ON_KEY, String(Date.now()));
-    else await env.STATS.delete(GATE_ON_KEY);
+    else await env.STATS.put(GATE_ON_KEY, '0');
     return true;
   } catch {
     return false;
@@ -3845,13 +3852,16 @@ function gateName(user) {
   return [u.first_name, u.last_name].filter(Boolean).join(' ').slice(0, 24) || (u.username ? '@' + u.username : '新来的');
 }
 
-function gateText(user) {
-  return [
+function gateText(user, kick = false) {
+  const lines = [
     `👋 ${gateName(user)}，进来先点一下`,
     '',
-    '我是群里的机器人。点下面这个按钮，我立刻把发言权还给你。',
-    `⏳ ${Math.round(GATE_WAIT_MS / 1000)} 秒内点，超时我只能先把你请出去 —— 点错了也能重新进。`,
-  ].join('\n');
+    '我是群里的 Coda小助理。点下面这个按钮，我立刻把发言权还给你。',
+  ];
+  // 「超时请出去」只在真开了自动踢的时候说。没开的时候不能嘴上吓人 —— 不点的人只是一直只读
+  if (kick) lines.push(`⏳ ${Math.round(GATE_WAIT_MS / 1000)} 秒内点，超时我只能先把你请出去 —— 点错了也能重新进。`);
+  else lines.push('没点之前你在群里是只读的（能看不能说），点了马上恢复。');
+  return lines.join('\n');
 }
 
 function gateKb(uid, kick = false) {
@@ -3894,9 +3904,9 @@ async function gateStart(env, chat, user) {
   }
 
   // 优先只让他自己看到（ephemeral 删不掉但也不占群里的位置）；递不到才公开一条，一分钟后撤
-  const shown = await sendEphemeral(env, chatId, uid, gateText(user), gateKb(uid, kick));
+  const shown = await sendEphemeral(env, chatId, uid, gateText(user, kick), gateKb(uid, kick));
   if (!shown) {
-    const msgId = await sendMessage(env, chatId, gateText(user), false, null, gateKb(uid, kick), true);
+    const msgId = await sendMessage(env, chatId, gateText(user, kick), false, null, gateKb(uid, kick), true);
     if (msgId) await enqueuePanelDeletion(env, chatId, msgId, 60 * 1000);
   }
   return 'started';
@@ -4006,6 +4016,7 @@ async function gateStatusText(env, on, kick = false) {
     `验证：${on ? '已开启' : '已关闭'}`,
     `超时自动踢：${kick ? '已开启（花 KV：每人 1 写 + 1 删）' : '已关闭（零 KV）'}`,
   ];
+  if (on) lines.push('（这套是默认开的：第三方验证 bot 一撤，新人直接走这里）');
   if (on) {
     lines.push(
       '',
@@ -4029,6 +4040,8 @@ async function gateStatusText(env, on, kick = false) {
       '',
       '挡得住：脚本号、不会读题的批量注册号。',
       '挡不住：有人在手动操作的真号 —— 那类还得靠外语昵称/外语正文/同链接洪水那几条判定。',
+      '',
+      '别家验证 bot（SmartVerifyBot 之类）还挂着的话，新人会被两边同时收权、点了没反应：先点下面「别家验证 bot」清掉。',
     );
   } else {
     lines.push(
@@ -4049,7 +4062,92 @@ function gatePanelKb(on, kick = false) {
       ? [{ text: '🧹 超时自动踢：开 → 关（省 KV）', callback_data: 'g:kickoff' }]
       : [{ text: '🧹 超时自动踢：关 → 开（花 KV）', callback_data: 'g:kickon' }],
   ];
+  rows.push([{ text: '🧹 别家验证 bot（SmartVerify 之类）', callback_data: 'g:bots' }]);
   return { inline_keyboard: rows.concat([[{ text: '⬅️ 回后台面板', callback_data: 'a:panel' }]]) };
+}
+
+/** 群里除我以外的机器人管理员。做进群验证必须有封禁权限，所以别家验证 bot 一定在这张列表里 */
+async function gateOtherBots(env, chatId) {
+  const data = await tgCallJson(env, 'getChatAdministrators', { chat_id: chatId });
+  if (!data || !data.ok || !Array.isArray(data.result)) return null;
+  return data.result
+    .map((item) => item.user || {})
+    .filter((u) => u.is_bot && String(u.username || '').toLowerCase() !== BOT_USERNAME)
+    .map((u) => ({
+      id: Number(u.id) || 0,
+      name: [u.first_name, u.last_name].filter(Boolean).join(' ') || '别的机器人',
+      username: u.username ? '@' + u.username : '',
+    }))
+    .filter((b) => b.id);
+}
+
+function gateBotLabel(bot) {
+  const b = bot || {};
+  return b.username || b.name || '别的机器人';
+}
+
+/** 列表卡：一个 bot 一行按钮，点了才进确认页（不在一屏上直接踢） */
+async function gateBotsCard(env, chatId) {
+  const bots = await gateOtherBots(env, chatId);
+  const on = await gateEnabled(env);
+  const kick = await gateKickEnabled(env);
+  const back = gatePanelKb(on, kick);
+  if (bots === null) {
+    return {
+      text: ['🧹 别家验证 bot', '', '管理员列表没读到（Telegram 那边抖一下），过十秒再点一次。'].join('\n'),
+      kb: back,
+    };
+  }
+  if (!bots.length) {
+    return {
+      text: ['🧹 别家验证 bot', '', '群里没有别的机器人管理员 —— 新人只会收到我这里的一张验证卡。'].join('\n'),
+      kb: back,
+    };
+  }
+  const lines = [
+    '🧹 别家验证 bot',
+    '',
+    `群里还有 ${bots.length} 个机器人管理员：`,
+    ...bots.map((b, i) => `${i + 1}. ${gateBotLabel(b)}${b.name && b.username ? '（' + b.name + '）' : ''}`),
+    '',
+    '它们只要还拿着封禁权限，新人就可能被两边同时收权，出现「点了没反应」。',
+    '要清哪个点下面那一行，我会再问一次才动手。',
+  ];
+  const rows = bots.map((b) => [{
+    text: `🧹 移出 ${gateBotLabel(b)}`.slice(0, 60),
+    callback_data: `g:botkick:${b.id}`,
+  }]);
+  return { text: lines.join('\n'), kb: { inline_keyboard: rows.concat(back.inline_keyboard) } };
+}
+
+/** 确认页：这一页只说后果，动作按钮单独一行 */
+async function gateBotConfirmCard(env, chatId, botId) {
+  const bots = await gateOtherBots(env, chatId);
+  const on = await gateEnabled(env);
+  const kick = await gateKickEnabled(env);
+  const back = gatePanelKb(on, kick);
+  const bot = (bots || []).find((b) => Number(b.id) === Number(botId));
+  if (!bot) {
+    return { text: '这个机器人已经不在管理员列表里了（可能已经移出）。', kb: back };
+  }
+  const text = [
+    `🧹 要把 ${gateBotLabel(bot)} 移出群吗？`,
+    '',
+    '他留在这儿，新人会被两个机器人同时验证，经常「点了没反应」。',
+    '移出 = 先封后解（跟踢人一样）：他以后还能被别人加回来，不是永久封号。',
+  ].join('\n');
+  const kb = { inline_keyboard: [
+    [{ text: `✅ 确定移出 ${gateBotLabel(bot)}`.slice(0, 60), callback_data: `g:botkick2:${bot.id}` }],
+    [{ text: '⬅️ 算了，回上一页', callback_data: 'g:bots' }],
+  ] };
+  return { text, kb };
+}
+
+/** 真移出：封 + 解（踢），不 revoke 消息，别把群里正常的系统消息一起吞了 */
+async function gateKickBot(env, chatId, botId) {
+  const banned = await tgCall(env, 'banChatMember', { chat_id: chatId, user_id: botId, revoke_messages: false });
+  await tgCall(env, 'unbanChatMember', { chat_id: chatId, user_id: botId, only_if_banned: true });
+  return Boolean(banned);
 }
 
 /** 先封后解 = 踢出群（消息一并收回），人还能被重新邀请；计数不清零，再犯一次又是踢 */
@@ -6719,6 +6817,49 @@ async function handleCallback(cq, env) {
     return;
   }
 
+  // 别家验证 bot：列表 → 确认 → 移出。步骤拆开是因为踢错一个 bot 群里会立刻少一层防护
+  if (data === 'g:bots' || data.startsWith('g:botkick:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const listChat = (cq.message || {}).chat;
+    const listMsg = (cq.message || {}).message_id;
+    const chatId = Number((listChat || {}).id) || Number(env.ADMIN_CHAT_ID);
+    const card = data === 'g:bots'
+      ? await gateBotsCard(env, chatId)
+      : await gateBotConfirmCard(env, chatId, Number(data.split(':')[2]) || 0);
+    if (listChat && listChat.id && listMsg) await editCard(env, listChat.id, listMsg, card.text, card.kb);
+    else await sendMessage(env, String(env.ADMIN_CHAT_ID), card.text, false, null, card.kb);
+    await answerCallback(env, cq.id, null);
+    return;
+  }
+
+  // 确认之后才真动手
+  if (data.startsWith('g:botkick2:')) {
+    if (!env.ADMIN_CHAT_ID || String(userId) !== String(env.ADMIN_CHAT_ID)) {
+      await answerCallback(env, cq.id, '这不是给你点的');
+      return;
+    }
+    const kChat = (cq.message || {}).chat;
+    const kMsg = (cq.message || {}).message_id;
+    const chatId = Number((kChat || {}).id) || Number(env.ADMIN_CHAT_ID);
+    const botId = Number(data.split(':')[2]) || 0;
+    const before = await gateOtherBots(env, chatId);
+    const target = (before || []).find((b) => Number(b.id) === botId);
+    const label = target ? gateBotLabel(target) : String(botId);
+    const done = botId ? await gateKickBot(env, chatId, botId) : false;
+    const on = await gateEnabled(env);
+    const kick = await gateKickEnabled(env);
+    const text = done
+      ? [`✅ 已经移出 ${label}`, '', '新人现在只会收到我这里的那张验证卡。', '要再确认一次点「🧹 别家验证 bot」看列表。'].join('\n')
+      : [`⚠️ 没移出 ${label}`, '', '可能是它已经不在群里、它是群主，或者我在群里没有「封禁用户」权限。', '到群设置 → 管理员里手动移除也一样。'].join('\n');
+    if (kChat && kChat.id && kMsg) await editCard(env, kChat.id, kMsg, text, gatePanelKb(on, kick));
+    else await sendMessage(env, String(env.ADMIN_CHAT_ID), text, false, null, gatePanelKb(on, kick));
+    await answerCallback(env, cq.id, done ? '已移出' : '没移出');
+    return;
+  }
+
   // 封禁记录：翻页 / 就地放回。清单就是处置档案本身，不另存一份
   // sl:find 别忘了：它是「按 uid 放回」那个按钮，漏在外面就成了点了没反应的死按钮
   if (data === 'sl:0' || data === 'sl:find' || data.startsWith('sl:p:') || data.startsWith('sl:ok:')
@@ -9306,7 +9447,9 @@ async function handleChatMember(change, env) {
   if (!passed && (await gateEnabled(env)) && !(await cached(`${GATE_OK_KEY}${user.id}`))) {
     const gateResult = await gateStart(env, chat, user);
     // 收不了权限（我没权限/接口失败）就当没这道关，照旧欢迎，别让人莫名其妙一句话都说不出
-    if (gateResult === 'failed' && env.ADMIN_CHAT_ID) {
+    // 验证默认开之后，没权限就意味着每个进来的人都收不了权：这条提醒必须限频，否则一屏全是它
+    if (gateResult === 'failed' && env.ADMIN_CHAT_ID && !(await cached('gate-fail-notice'))) {
+      await remember('gate-fail-notice', 3600);
       const who = [user.first_name, user.last_name].filter(Boolean).join(' ') || '某人';
       await sendMessage(env, String(env.ADMIN_CHAT_ID), [
         '⚠️ 进群验证没拦住一个人：收权限被拒',
