@@ -1856,6 +1856,8 @@ async function route(update, env, ctx) {
   const editedOnly = !update.message && !update.channel_post && Boolean(update.edited_message);
 
   try {
+    // 发给别家机器人的命令（/start@SmartVerifyBot 这种）先清掉：对本群没用，留着只添乱
+    if (await dropForeignBotCommand(message, env)) return;
     // 管理员清扫命令（/ban、转发收集、/banall…）先过一遍：不是管理员直接放行，不影响任何人
     if (await handleSweep(message, env)) return;
     if ((message.chat || {}).type === 'private') {
@@ -5700,6 +5702,26 @@ async function floodRepeatPunish(env, chat, message, from, text) {
  * 群消息兜底判断。返回 true 表示「这事我接了，别再往下走问答」。
  * 注意调用位置：必须排在命令/投稿/二改识别之后，否则会把正经消息抢走。
  */
+// 群友发给他家机器人的命令：/start@SmartVerifyBot、/verify@xxxBot —— 对本群没有任何用处，
+// 一条都不留（2027-01-01 群里一屏全是这种，看着像垃圾）。
+// 只认「整条就是一个 slash 命令、并且 @ 的是别人」这一种形态：发给自己的命令、中文命令、
+// 夹了别的字的话都不碰。想留手就设环境变量 DROP_FOREIGN_CMD=0。
+const FOREIGN_CMD_RE = /^\/([A-Za-z][A-Za-z0-9_]{0,31})@([A-Za-z0-9_]{4,32})$/;
+
+async function dropForeignBotCommand(message, env) {
+  const chat = message.chat || {};
+  if (!chat.id || chat.type === 'private' || chat.type === 'channel') return false;
+  const from = message.from || {};
+  if (!from.id || from.is_bot) return false;
+  if (String(env.DROP_FOREIGN_CMD || '') === '0') return false;
+  const hit = FOREIGN_CMD_RE.exec(String(message.text || '').trim());
+  if (!hit) return false;
+  if (hit[2].toLowerCase() === BOT_USERNAME.toLowerCase()) return false;   // 发给自己的不动
+  const ok = await deleteMessage(env, chat.id, message.message_id);
+  if (!ok) await spamNoteNoPerm(env);
+  return true;   // 删不掉也接管，别让它再往下走问答
+}
+
 async function guardGroupSpam(message, env) {
   const chat = message.chat || {};
   if (!chat.id || chat.type === 'private') return false;
