@@ -1793,6 +1793,8 @@ export default {
       ctx.waitUntil(purgePanelQueue(env));
       // 投稿合批：到点才派发，没到点只有一次 KV 读（别让同一波三个包互相顶掉）
       ctx.waitUntil(flushIngestBatch(env).catch(() => 0));
+      // 派发对账：dispatch 成功但 Actions 那条 run 挂了/被取消，自动重派（闲着就是一次 KV 读）
+      ctx.waitUntil(flushIngestConfirm(env).catch(() => 0));
       // 进群验证的超时清理也挂这一条：没到期就是一次 KV 读，不 list
       ctx.waitUntil(gateSweep(env));
       // 群日报也挂这一条：不会为了它新增定时任务，22 点前每分钟只做一次缓存判断
@@ -10921,6 +10923,7 @@ async function queueIngestUpdate(env, update) {
   if (!due && !list.length) {
     const result = await dispatchPayload(env, { update });
     if (!result.ok) return false;
+    await recordIngestInflight(env, [update]);
     // 派发成功的同时上锁：接下来 20 秒里到的包都并成一批，最多再多一条 dispatch
     try {
       await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + INGEST_WINDOW_MS), { expirationTtl: 1800 });
@@ -10968,6 +10971,7 @@ async function flushIngestBatch(env, force = false) {
   }
 
   const result = await dispatchIngestBatch(env, list);
+  if (result.ok) await recordIngestInflight(env, list);
   if (!result.ok) {
     // 派发失败：批次一个字都不动，锁往后挪 30 秒，下一分钟再来
     try { await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + 30 * 1000), { expirationTtl: 1800 }); } catch { /* 下一轮还会读旧的 */ }
@@ -10977,6 +10981,150 @@ async function flushIngestBatch(env, force = false) {
   try { await env.STATS.delete(INGEST_BATCH_KEY); } catch { /* TTL 兜底 */ }
   try { await env.STATS.delete(INGEST_DUE_KEY); } catch { /* TTL 兜底 */ }
   return list.length;
+}
+
+/**
+ * 派发对账：dispatch 发出去了，但 Actions 那边的 run 因为别的原因失败了（并发被顶、跑挂、
+ * 超时），Worker 自己是一点都不知道的 —— 它只知道 HTTP 202。这里补上这一层：
+ *
+ * 一次 dispatch 恰好对应一条 run、处理整批，所以台账按「一次派发」记一条，不按投稿条数记。
+ * cron 每轮先读一次台账：没有在途就 0 写 0 API，直接返回；有在途且距上次查够 5 分钟，
+ * 才拉一次 Actions 的 run 列表（一次 20 条），按时间窗对账：
+ *   - 窗口里有 run 且 completed/success  → 销账（说明这一批已经收进去了）
+ *   - 窗口里有 run 还在跑/排队          → 再等，不碰
+ *   - 窗口里的 run 全是 failure/cancelled → 原样重派一次（tries+1）
+ *   - 压根没生成 run 且已过 10 分钟       → 当作派发丢了，重派一次
+ * 同一条最多重派 2 次；到上限就私聊管理员一次，不再无限撞。
+ *
+ * KV 成本：空闲期每分钟 1 次读；有在途时每 5 分钟 1 次读 + 1 次写。不新增定时任务。
+ */
+const INGEST_INFLIGHT_KEY = 'meta:ingest_inflight';
+const INGEST_CONFIRM_GAP_MS = 5 * 60 * 1000;
+const INGEST_CONFIRM_MAX_TRIES = 2;
+const INGEST_NOT_SEEN_MS = 10 * 60 * 1000;
+const INGEST_INFLIGHT_MAX = 5;
+const INGEST_WORKFLOW_PATH = 'tg-ingest.yml';
+
+async function readIngestInflight(env) {
+  try {
+    const raw = await env.STATS.get(INGEST_INFLIGHT_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return (Array.isArray(list) ? list : []).filter((x) => x && x.at && Array.isArray(x.updates) && x.updates.length);
+  } catch {
+    return [];
+  }
+}
+
+/** 派发成功后记一笔，等 Actions 给出结论再销账。记不上只是少一层兜底，不影响收件。 */
+async function recordIngestInflight(env, updates) {
+  const ids = (updates || []).filter((u) => u && u.update_id);
+  if (!ids.length) return;
+  try {
+    const list = await readIngestInflight(env);
+    list.push({ at: Date.now(), updates: ids, tries: 0, checked: 0 });
+    await env.STATS.put(INGEST_INFLIGHT_KEY, JSON.stringify(list.slice(-INGEST_INFLIGHT_MAX)), { expirationTtl: 6 * 3600 });
+  } catch (error) {
+    console.error('记派发台账失败', error && error.message);
+  }
+}
+
+/** 拉最近这批 tg-ingest 的 run。拿不到就返回 null（这一轮不下任何结论，绝不误重派）。 */
+async function fetchIngestRuns(env) {
+  const repo = env.REPO || 'GJY1026/coda-plugins';
+  try {
+    const response = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${INGEST_WORKFLOW_PATH}/runs?per_page=20`, {
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'coda-plugins-worker',
+      },
+    });
+    if (!response.ok) {
+      console.error('查 Actions run 失败', response.status);
+      return null;
+    }
+    const data = await response.json();
+    return Array.isArray(data && data.workflow_runs) ? data.workflow_runs : [];
+  } catch (error) {
+    console.error('查 Actions run 异常', error && error.message);
+    return null;
+  }
+}
+
+async function flushIngestConfirm(env, force = false) {
+  if (String(env.INGEST_CONFIRM || '') === '0') return 0;
+  const list = await readIngestInflight(env);
+  if (!list.length) return 0; // 空闲期到此为止：一次读，0 写 0 API
+
+  const now = Date.now();
+  const lastChecked = Math.max(...list.map((x) => Number(x.checked || 0)));
+  const baseline = lastChecked || Math.min(...list.map((x) => Number(x.at || 0)));
+  if (!force && now - baseline < INGEST_CONFIRM_GAP_MS) return 0;
+
+  const runs = await fetchIngestRuns(env);
+  if (runs === null) return 0; // 查不到就等下一轮，宁可晚确认，也不重复收件
+
+  const keep = [];
+  const giveUp = [];
+  let resent = 0;
+  for (const item of list) {
+    const at = Number(item.at || 0);
+    const from = at - 60 * 1000;
+    const to = at + 5 * 60 * 1000;
+    const picked = runs.filter((r) => {
+      const created = Date.parse(String((r && r.created_at) || ''));
+      return Number.isFinite(created) && created >= from && created <= to;
+    });
+    if (picked.some((r) => r.status === 'completed' && r.conclusion === 'success')) continue; // 销账
+    if (picked.some((r) => r.status !== 'completed')) {
+      keep.push({ ...item, checked: now }); // 还在跑，等下一轮
+      continue;
+    }
+    const failed = picked.length > 0;
+    if (!failed && now - at < INGEST_NOT_SEEN_MS) {
+      keep.push({ ...item, checked: now }); // dispatch 刚发出去，run 还没生成
+      continue;
+    }
+    if (Number(item.tries || 0) >= INGEST_CONFIRM_MAX_TRIES) {
+      giveUp.push(item); // 到上限：不撞了，交给管理员
+      continue;
+    }
+    const result = await dispatchIngestBatch(env, item.updates);
+    if (!result.ok) {
+      keep.push({ ...item, checked: now }); // 重派也没成，留到下轮
+      continue;
+    }
+    resent += 1;
+    console.log('派发对账：重派', item.updates.map((u) => u.update_id).join(','), '第', Number(item.tries || 0) + 1, '次');
+    keep.push({ ...item, at: now, tries: Number(item.tries || 0) + 1, checked: now });
+  }
+
+  try { await env.STATS.put(INGEST_INFLIGHT_KEY, JSON.stringify(keep.slice(-INGEST_INFLIGHT_MAX)), { expirationTtl: 6 * 3600 }); } catch { /* TTL 兜底 */ }
+  if (giveUp.length) await reportIngestGiveUp(env, giveUp);
+  return resent;
+}
+
+/** 重派也救不回来的时候，跟管理员说清楚是哪几个包，别让它静默消失。6 小时最多说一次。 */
+async function reportIngestGiveUp(env, items) {
+  const ids = [];
+  for (const item of items) for (const update of item.updates) ids.push(String(update.update_id));
+  console.error('投稿重派已达上限', ids.join(','));
+  if (!env.ADMIN_CHAT_ID) return;
+  if (await cached('ingest-giveup-alert')) return;
+  await remember('ingest-giveup-alert', 6 * 3600);
+  const names = [];
+  for (const item of items) {
+    for (const update of item.updates) {
+      const doc = (update.message && update.message.document) || (update.channel_post && update.channel_post.document) || {};
+      if (doc.file_name) names.push(String(doc.file_name));
+    }
+  }
+  await sendMessage(env, String(env.ADMIN_CHAT_ID), [
+    '⚠️ 有几个投稿重派两次还是没进源',
+    '',
+    names.length ? names.join('、') : `update ${ids.join('、')}`,
+    'Actions 那边连续失败，我这边已经停了。要么看一眼 tg-ingest 的运行日志，要么让作者重发一次。',
+  ].join('\n'), false, null, null).catch(() => 0);
 }
 
 /**

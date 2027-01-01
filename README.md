@@ -34,7 +34,7 @@ https://coda-plugins-bot.2849846457.workers.dev/index.json
 | Bilibili | `bilibili` | 1.2.6 | FeoEarth | 音乐区、热歌、合集与多 P 视频，短信／扫码登录与收藏夹同步 |
 | Emby | `emby` | 1.0.6 | FeoEarth | 连自己的 Emby 服务器听音乐和视频 |
 | 波点音乐 | `bodian` | 1.0.2 | coda-plugins | 扫码登录、曲库歌单、搜索、首页推荐、排行榜，按会员权限给到母带 |
-| 酷狗音乐 | `kugou` | 1.1.0 | coda-plugins | 搜索、歌单、取流，另带酷狗歌词源 |
+| 酷狗音乐 | `kugou` | 1.1.2 | coda-plugins | 搜索、歌单、取流，另带酷狗歌词源 |
 | 酷我音乐 | `kuwo` | 1.20.6 | coda-plugins | 搜索、歌单、取流；登录在面板里直接填手机号／图形码／短信码 |
 | 咪咕音乐 | `migu` | 0.9.7 | coda-plugins | 搜索、取流；音质标记不可全信，虚标会退回上一档 |
 | 我的服务器 | `myserver` | 1.1.1 | HAo Studio | 自己的 Navidrome / Jellyfin，两个音源可同时登录 |
