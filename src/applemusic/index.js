@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.9.9';
+var PLUGIN_VERSION = '6.0.0';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -2527,9 +2527,12 @@ module.exports.activate = function (coda) {
       // 5.6.2：用户正等着的搜索可以穿一次冷却。冷却按账号算没错，可 Apple 的 429
       //   往往几秒就散；一刀切全挡回去，搜索页只能退回几首旧结果（真机反馈「搜出来的
       //   歌太少」就是这么来的）。只给搜索开缝，6 秒最多一次，失败照旧延长冷却。
+      // 6.0.0：试探开缝放宽到「冷却开始 1.2 秒后、每 2.5 秒一发」。以前是 3 秒 / 6 秒，
+      //   宿主每放一首换源曲目开场只会搜一次「歌名 艺人」，那一次正好落在缝外面就一直空着
+      //   （真机 03:26:35《老街》那次就是被冷却挡回，弹层只剩本机缓存那一档有体积）。
       var canProbe = !!(opts && opts.coldProbe) &&
-        Date.now() - (throttleAt || 0) > 3000 &&
-        Date.now() - coldProbeAt > 6000;
+        Date.now() - (throttleAt || 0) > 1200 &&
+        Date.now() - coldProbeAt > 2500;
       if (!canProbe) {
         throw coda.sources.error('network', 'Apple 限流冷却中，稍后重试');
       }
@@ -2550,6 +2553,9 @@ module.exports.activate = function (coda) {
       throw noPrivError('未登录，跳过需要登录态的接口');
     }
     var res = await apiRaw(path, opts);
+    // 6.0.0：只要有一发成功，就把「连续 429」计数清零。以前只在距上次 429 超过 10 分钟时才清，
+    //   于是一开机被货架打出的那两三次 429 会一路把冷却抬到 70~110 秒，后面整段都恢复不回来。
+    if (res && res.ok && throttleHits) { throttleHits = 0; throttleLastAt = 0; }
     if (res.ok && path.indexOf('/v1/me/library') === 0) {
       // 资料库读成功就是「有订阅」最硬的证据，记下来给设置页用，省一次探测
       libraryOkAt = Date.now();
@@ -2657,7 +2663,12 @@ module.exports.activate = function (coda) {
         if (!lastAt || Date.now() - lastAt > 10 * 60 * 1000) throttleHits = 0;
         // 5.6.3：搜索的「试探」不算新一轮限流，否则用户每搜一次就把冷却越拖越长
         if (!(opts && opts.coldProbe)) throttleHits = Math.min(5, throttleHits + 1);
-        var waitSec = 30 + (throttleHits - 1) * 20;
+        // 6.0.0：冷却不再越拖越长。原来 30→50→70→90→110 秒的退避把「开场那一发按名字认曲的
+        //   搜索」整段挡死：宿主每放一首换源曲目都会搜一次「歌名 艺人」拿 catalog 档位，
+        //   被冷却挡回就只剩本机缓存那一档有体积（真机 03:26《老街》音质弹层只有「无损 31MB」、
+        //   其余七档全空，就是这一串 429 造成的）。Apple 对 /catalog/*/search 的 429 实测几秒就散，
+        //   现在 8 秒起、每多一次 +4 秒、上限 24 秒，配 2.5 秒一发的试探，几秒内就能恢复。
+        var waitSec = 8 + Math.min(4, Math.max(0, throttleHits - 1)) * 4;
         throttleAt = Date.now();
         throttleUntil = throttleAt + waitSec * 1000;
         if (!throttleTold) {
@@ -2668,8 +2679,12 @@ module.exports.activate = function (coda) {
         }
         // 冷却结束后自动让宿主重问一遍；但等 2.5 秒再叫，别和用户手上的操作撞成一堆。
         // 连着三次以上就不再自动重取（那只会再撞一次 429），日志写清楚让用户自己下拉。
-        if (!throttleTimer) {
-          throttleTimer = setTimeout(function () {
+        // 6.0.0：每次 429 都重新挂表（以前只在第一次挂）。真机 03:26:47 把冷却设成 70 秒，
+        //   两秒后的 03:26:49 却打出「冷却结束」——旧表到点把新冷却清成 0，冷却形同虚设，
+        //   请求接着撞 429、次数越撞越高、冷却越拖越长，整段网络（含宿主开场那次按名字认曲的
+        //   搜索）全都拿不到数据。现在先撤旧表再按最新 waitSec 重挂，冷却时长真正生效。
+        if (throttleTimer) { try { clearTimeout(throttleTimer); } catch (eClr) { } throttleTimer = null; }
+        throttleTimer = setTimeout(function () {
             throttleTimer = null;
             throttleUntil = 0;
             throttleTold = false;
@@ -2684,7 +2699,6 @@ module.exports.activate = function (coda) {
               try { if (pluginHandle && pluginHandle.changed) pluginHandle.changed(); } catch (eCh) { }
             }, 2500);
           }, waitSec * 1000 + 1000);
-        }
         throw coda.sources.error('network', 'Apple 限流（429），稍后重试');
       }
       // 404 是"这条内容不存在"（无歌词、已下架、跨区不可用），属于正常业务结果，不进 warn
@@ -9095,12 +9109,108 @@ module.exports.activate = function (coda) {
     var ts = m && m[quality];
     return !!ts && Date.now() - ts < RELAY_TIER_DENY_MS;
   }
-  function qualityTiers(songKey) {
+  // 6.0.0：每首歌自己的真实码率阶梯。宿主拿 option.title 里那串「N kbps」乘时长算体积，
+  //   以前只有 Hi-Res / 母带 两档带硬编码标称值，标准/较高/极高/无损 四行在别的平台曲目上
+  //   就是空的——真机 03:26《老街》音质弹层只有「无损 31 MB」一行有数，其余七行连体积都没有。
+  //   Apple 的 HLS 母带清单（extendedAssetUrls.enhancedHls）里写着每档的 AVERAGE-BANDWIDTH，
+  //   一个几十字节的 m3u8 就能把 64k/128k/256k/ALAC 四档的真实平均码率全拿出来，
+  //   不下载音频、不占 AMP 额度、也不会 429。拿到就按「约 N kbps」如实写进 title。
+  var AM_LADDER_TTL_MS = 6 * 60 * 60 * 1000;
+  var amLadderCache = Object.create(null);     // 目录 id → { t, v: {tier: kbps} }
+  var AM_CAT_MEMO = Object.create(null);       // 曲目键 → { t, id }  按名字认出来的目录 id
+  var AM_CAT_MEMO_MS = 10 * 60 * 1000;
+
+  // 从 HLS 母带里读各档平均码率：GROUP-ID 决定是 alac 还是 aac，码率定档。
+  function ladderFromMaster(text) {
+    var groups = {};
+    var reM = /#EXT-X-MEDIA:([^\n]+)/g, mM;
+    while ((mM = reM.exec(text))) {
+      if (!/TYPE=AUDIO/.test(mM[1])) continue;
+      var gM = /GROUP-ID="([^"]+)"/.exec(mM[1]);
+      if (gM) groups[gM[1]] = mM[1];
+    }
+    var out = {};
+    var reS = /#EXT-X-STREAM-INF:([^\n]+)/g, mS;
+    while ((mS = reS.exec(text))) {
+      var avg = (/AVERAGE-BANDWIDTH=(\d+)/.exec(mS[1]) || /BANDWIDTH=(\d+)/.exec(mS[1]) || [])[1];
+      if (!avg) continue;
+      var kbps = Math.round(Number(avg) / 1000);
+      if (!kbps) continue;
+      var gid = (/AUDIO="([^"]+)"/.exec(mS[1]) || [])[1] || '';
+      var meta = groups[gid] || '';
+      var tier;
+      if (/alac/i.test(gid) || /alac/i.test(meta)) {
+        var sr = Number((/SAMPLE-RATE=(\d+)/.exec(meta) || [])[1] || 0);
+        var bd = Number((/BIT-DEPTH=(\d+)/.exec(meta) || [])[1] || 0);
+        tier = (sr >= 88200 || bd >= 24 || kbps >= 1500) ? 'hires' : 'lossless';
+      } else if (kbps >= 200) tier = 'exhigh';
+      else if (kbps >= 100) tier = 'higher';
+      else tier = 'standard';
+      if (!out[tier] || out[tier] < kbps) out[tier] = kbps;
+    }
+    return out;
+  }
+
+  async function amLadderFor(catId) {
+    if (!catId || !/^\d+$/.test(String(catId))) return null;
+    var hit = amLadderCache[catId];
+    if (hit && Date.now() - hit.t < AM_LADDER_TTL_MS) return hit.v;
+    var hls = '';
+    try {
+      var sf = await storefront();
+      var json = await api('/v1/catalog/' + sf + '/songs/' + catId, {
+        quiet: true, timeout: 6000, query: { extend: 'extendedAssetUrls' },
+      });
+      var row = dataList(json)[0];
+      var a = (row && row.attributes) || {};
+      hls = (a.extendedAssetUrls && a.extendedAssetUrls.enhancedHls) || '';
+    } catch (eLd) { return null; }
+    if (!hls) return null;
+    try {
+      var res = await coda.net.fetch(hls, { timeout: 6000 });
+      var text = await res.text();
+      var v = ladderFromMaster(String(text || ''));
+      if (v && Object.keys(v).length) {
+        amLadderCache[catId] = { t: Date.now(), v: v };
+        return v;
+      }
+    } catch (eHl) { }
+    return null;
+  }
+
+  // 这首歌在 AM 目录里的 id：自己的目录 id / data.catalogId 直接用；
+  // 别的平台转交过来的曲目没有 id，就按「歌名 + 艺人」认一次（10 分钟 memo）。
+  async function amCatIdOf(item) {
+    try {
+      var id = keyOf(item) || '';
+      if (/^\d+$/.test(id)) return id;
+      var cid = String((item && item.data && item.data.catalogId) || '');
+      if (/^\d+$/.test(cid)) return cid;
+      var mkey = relayItemKey(item) || '';
+      var memo = mkey && AM_CAT_MEMO[mkey];
+      if (memo && Date.now() - memo.t < AM_CAT_MEMO_MS) return memo.id;
+      var names = [];
+      var arr = (item && item.artists) || [];
+      if (Array.isArray(arr)) {
+        arr.forEach(function (x) { names.push(String((x && x.name) || x || '')); });
+      } else if (arr) names.push(String(arr));
+      var an = names.filter(function (x) { return x; }).join(' ');
+      var found = await catalogIdBySearch({ title: (item && item.title) || '', artists: an });
+      if (mkey && found) AM_CAT_MEMO[mkey] = { t: Date.now(), id: found };
+      return found || '';
+    } catch (eCat) { return ''; }
+  }
+
+  function qualityTiers(songKey, ladder) {
     var key = songKey || '';
     return QUALITY_TIERS_BASE.map(function (q) {
-      var k = Q_KBPS[q];
-      var show = k && !relayDenied(key, q);
-      return { quality: q, title: show ? (Q_NAME[q] + ' · ' + k + ' kbps') : Q_NAME[q] };
+      var denial = relayDenied(key, q);
+      var real = ladder && ladder[q];
+      var k = real || Q_KBPS[q];
+      if (!k || denial) return { quality: q, title: Q_NAME[q] };
+      // 实测阶梯是平均值，按宿主自己的写法加「约」；Hi-Res / 母带 那两个标称值不加。
+      var tail = real ? ('约' + k + ' kbps') : (k + ' kbps');
+      return { quality: q, title: Q_NAME[q] + ' · ' + tail };
     });
   }
 
@@ -17826,11 +17936,27 @@ module.exports.activate = function (coda) {
         // 拿它去查「这首已经拿到过的最好档位 / 点过又确实要不到的档」，够不到的档不给体积。
         async qualityOptions(item) {
           try {
-            var tiers = qualityTiers(relayItemKey(item) || '');
+            // 6.0.0：把这首歌自己的真实码率阶梯补进档位表（最多等 900ms）。
+            //   等价于把「宿主要的两行体积」换成「六档全有，且是这首录音的真数」。
+            var ladder = null;
+            try {
+              var catId = await raceMs(amCatIdOf(item), 1200, '');
+              if (catId) ladder = await raceMs(amLadderFor(catId), 1800, null);
+              try {
+                if (ladder) {
+                  var kk = [];
+                  for (var kq in ladder) if (Object.prototype.hasOwnProperty.call(ladder, kq)) kk.push(kq + ' ' + ladder[kq]);
+                  logOnce('ladder#' + (relayItemKey(item) || catId), '档位阶梯：《' + String(item.title || '') + '》' + kk.join(' · ') + ' kbps', 60 * 1000);
+                }
+              } catch (eD0) { }
+            } catch (eLad) { ladder = null; }
+            var tiers = qualityTiers(relayItemKey(item) || '', ladder);
             // 5.9.9：诊断用——别的平台把曲目交给本插件取流时，宿主到底有没有来问档位表、
             // 问的时候带了什么。只对带 id/data 的转交请求记一行，自己的曲目不打这条日志。
             if (item && (item.id || item.data)) {
-              try { coda.log.info('档位表：外来曲目问了 ' + tiers.length + ' 档《' + String(item.title || '') + '》'); } catch (eQL) { }
+              // 6.0.0：这一行改成警告级（原来 coda.log.info 不会进导出的运行日志，等于没记）。
+              //   有了它就能一眼分出「宿主没问档位表」和「问了但被去重」这两种情况。
+              try { logOnce('qtier#' + (relayItemKey(item) || ''), '档位表：外来曲目问了 ' + tiers.length + ' 档《' + String(item.title || '') + '》', 60 * 1000); } catch (eQL) { }
             }
             return tiers;
           } catch (eQO) {
