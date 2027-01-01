@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.9.7';
+var PLUGIN_VERSION = '5.9.8';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -9071,29 +9071,14 @@ module.exports.activate = function (coda) {
   var Q_KBPS = { hires: 2304, jymaster: 4608 };
   // 5.9.7：宿主把「约 x MB」当体积展示，可它跟「这档到底拿不拿得到」毫无关系——给母带填了
   // 4608 kbps，弹层就写「约 137.6 MB」，可这条录音的内置源最高只到无损，点了必然回一句
-  // 「所有音源都没有母带」。所以按曲目记住两件事：
-  //   RELAY_SONG_BEST  这首已经拿到过的最好档位（拿过的就是上限，比它高的档不写体积）
-  //   RELAY_TIER_DENY  这首点过、确实要不到的档（10 分钟内不再重跑整条链路）
-  // 够不到的档只写名字不写 kbps：行还在（宿主固定列八档），体积不再替数据下结论。
-  var RELAY_SONG_BEST = Object.create(null);   // songKey → { rank, at }
+  // 「所有音源都没有母带」。所以按曲目记一笔 RELAY_TIER_DENY：这首点过、真去问过、也确实
+  // 要不到的档（10 分钟内不再重跑整条链路），那一行只写名字不写 kbps。
+  // 5.9.8：只认「问过且失败」。5.9.7 还按「已经拿到过的最好档」去砍高音质档的体积——在播
+  // 标准/较高的时候，Hi-Res / 母带 两行会连体积都没有，得点一次才出来（真机 00:52 的
+  // 《Come What May》就是这样）。没问过不等于没有，所以那条规则撤掉：拿过什么档不影响
+  // 其它档的体积显示，只有真撞过墙的档才不写。
   var RELAY_TIER_DENY = Object.create(null);   // songKey → { quality: ts }
-  var RELAY_SONG_BEST_MS = 30 * 60 * 1000;
   var RELAY_TIER_DENY_MS = 10 * 60 * 1000;
-  function relayBestRank(songKey) {
-    if (!songKey) return -1;
-    var b = RELAY_SONG_BEST[songKey];
-    if (!b || Date.now() - b.at > RELAY_SONG_BEST_MS) return -1;
-    return typeof b.rank === 'number' ? b.rank : -1;
-  }
-  function relayBestNote(songKey, rank) {
-    if (!songKey || typeof rank !== 'number') return;
-    var b = RELAY_SONG_BEST[songKey];
-    if (!b || Date.now() - b.at > RELAY_SONG_BEST_MS || rank > b.rank) {
-      RELAY_SONG_BEST[songKey] = { rank: rank, at: Date.now() };
-    } else {
-      b.at = Date.now();
-    }
-  }
   function relayDenyMark(songKey, quality) {
     if (!songKey || !quality) return;
     var m = RELAY_TIER_DENY[songKey];
@@ -9110,19 +9095,11 @@ module.exports.activate = function (coda) {
     var ts = m && m[quality];
     return !!ts && Date.now() - ts < RELAY_TIER_DENY_MS;
   }
-  /** 这首曲目这一档到底给不给体积：拿过更高档，或者点过又确实要不到，都不写 kbps */
-  function relayTierKnown(songKey, q) {
-    var rank = Q_RANK[q];
-    if (typeof rank !== 'number') return true;
-    if (relayDenied(songKey, q)) return false;
-    var best = relayBestRank(songKey);
-    return !(best >= 0 && rank > best);
-  }
   function qualityTiers(songKey) {
     var key = songKey || '';
     return QUALITY_TIERS_BASE.map(function (q) {
       var k = Q_KBPS[q];
-      var show = k && relayTierKnown(key, q);
+      var show = k && !relayDenied(key, q);
       return { quality: q, title: show ? (Q_NAME[q] + ' · ' + k + ' kbps') : Q_NAME[q] };
     });
   }
@@ -17732,14 +17709,14 @@ module.exports.activate = function (coda) {
                 if (nowMs - RELAY_SONG_HIT[kAny].at > 3 * 60 * 1000) delete RELAY_SONG_HIT[kAny];
               }
             } catch (eHit0) { }
-            // 5.9.7：把这轮拿到的实际档位记到曲目上——「最好档位」给音质弹层判体积用，
-            // 「要不到的档」给上面的秒回分支和弹层用（回标低于所点档就说明够不到）。
+            // 5.9.7：回标低于所点档就说明这一档够不到，记一笔——上面的秒回分支和音质弹层
+            // 都靠它：这首 10 分钟内不再重跑整条链路，弹层那一行也不再虚标体积。
+            // 5.9.8：只记「问过且失败」，不再记「最好档位」（那会让在播标准时高音质档没体积）。
             try {
               if (songKey && hit) {
                 var wantQ7 = qualityKey(quality);
                 var gotQ7 = actualQualityOf(hit.quality, hit.bitrate, hit.format);
                 var gotR7 = Q_RANK[gotQ7], wantR7 = Q_RANK[wantQ7];
-                if (typeof gotR7 === 'number') relayBestNote(songKey, gotR7);
                 if (typeof gotR7 === 'number' && typeof wantR7 === 'number' && gotR7 < wantR7) relayDenyMark(songKey, wantQ7);
                 else relayDenyClear(songKey, wantQ7);
               }
