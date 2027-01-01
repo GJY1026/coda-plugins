@@ -3047,8 +3047,12 @@ const SPAM_NEWBIE_MS = 30 * 60 * 1000;
 // 进群洪水 2026-12-31 起改成自动处置，不再靠这张卡（保留常量只为兼容老配置里的引用）
 
 // 强特征：出现就删，不问模型。只收「正常讨论里几乎不可能出现」的写法
+// 明确黑产词：这些在本群没有任何正常用途，第一次就封（老的「推广话术」那条仍按累计次数
+// 走，因为里面还混着「代开发票」这种可能被群友拿来问一嘴的词）
+const SPAM_HARD_BAN_NOW = ['黑产话术'];
 const SPAM_HARD = [
   [/t\.me\/(?:\+|joinchat)/i, '群邀请链接'],
+  [/(?:博彩|菠菜|棋牌|时时彩|六合彩|下注|洗码|包赔包赚|日赚|躺赚|刷单|跑分|代收款)/, '黑产话术'],
   [/(?:博彩|菠菜|棋牌|时时彩|六合彩|下注|洗码|包赔包赚|日赚|躺赚|刷单|跑分|代收款|无抵押|秒下款|代开发票)/, '推广话术'],
   [/(?:约炮|裸聊|上门服务|特殊服务|一夜情|楼凤)/, '色情引流'],
 ];
@@ -3072,6 +3076,15 @@ const SPAM_BLACK_WORD = /(?:微支|支微|薇支|支富宝|支付保|薇信我|�
 const SPAM_ASKING = /(?:吗|呢|么|啥|什么|怎么|为什么|是不是|有没有|问一下|请教)/;
 // 本群的正常话题词：出现这些就说明他在聊插件/音乐，不是拉人赚钱
 const SPAM_GROUP_CONTEXT = /(?:插件|音源|coda|安装|装在|版本|歌词|播放|音质|歌单|闪退|崩溃|下载|ipa|apk|dylib|面板|作者|群主|管理员|封禁|机器人)/i;
+// 昵称本身就是整套广告：「一单 挣 二百 主页详情」这种，收益词 + 金额同时在名字里。
+// 单看「挣」不算，必须配上钱数（「接单小李」放过，「接单200一天」判死）。
+const SPAM_NAME_EARN = /(?:挣|赚|一单|接单|带单|放单|日结|日赚|月入|佣金|返佣|散户|车队|代收|刷单|兼职|代做|招商|接活|有活|找活|带赚)/;
+const SPAM_AD_NUM = /(?:\d{2,}|[二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖]{2,})/;
+// 「已放主页」「看主页」「主页详情」：这套文案不写链接，把人往主页/频道里引
+const SPAM_LURE_PAGE = /(?:已放主页|放主页了|看我主页|看主页|主页详情|主页有活|进主页|见我主页|主页领取)/;
+// 「召散户或车队」「收代理」「招徒弟」：拉人做灰产的行话，音乐插件群里绝不会有这种正常聊天
+// （名字跟 SPAM_RECRUIT 区分开，那个管正文里的「招人/兼职」语气）
+const SPAM_RECRUIT_AD = /(?:招|召|找|收|拉)\s*(?:散户|车队|代理|会员|徒弟|下线|卡农|刷手)/;
 // 黑产号常用「已销号用户 / Deleted Account」当昵称：真注销的号发不了言，
 // 能说话还能反复进群的，就是在拿这个身份躲检查（2026-12-31 那波 @Mitzoh 广告全是这种）。
 const SPAM_FAKE_DEAD = /(?:已\s*销\s*号|已\s*注\s*销|注销账号|账号已注销|已封号|deleted\s*(?:account|user)|tác\s*tài\s*khoản)/i;
@@ -3096,6 +3109,12 @@ function spamNameHit(from) {
   // 名字先暴露了，正文再干净也照封。带汉字或日韩文的不算（群里有人叫「月亮 搬」）。
   // 伪装成「已注销账号」的：真注销号发不了言，能说话的都是在冒充，直接封
   if (SPAM_FAKE_DEAD.test(name)) return '昵称伪装成注销号';
+  // 名字就是一句广告：收益/招人词 + 钱数（「一单 挣 二百 主页详情」「接单200一天」）
+  if (SPAM_NAME_EARN.test(name) && SPAM_AD_NUM.test(name)) return '昵称是整套广告';
+  // 名字在往主页/频道里兜人（「主页详情」「已放主页」），这种名字没有正常用途
+  if (SPAM_LURE_PAGE.test(name)) return '昵称在往主页引流';
+  // 名字就是一句招募广告（「召散户或车队」「收代理 日结」）
+  if (SPAM_RECRUIT_AD.test(name)) return '昵称是招人广告';
   if (!HAS_HAN.test(name) && !HAS_JA_KO.test(name)
     && (FOREIGN_SCRIPT.test(name) || VIET_SCRIPT.test(name))) return '昵称是外语';
   if (SPAM_NAME_WORD.test(name)) return '昵称带推广词';
@@ -4314,15 +4333,29 @@ function spamRules(text, newbie, nameHit = '', foreignText = false) {
   if (nameHit === '昵称伪装成注销号') {
     return { level: 'hard', reason: '昵称伪装成已注销账号', banNow: true };
   }
+  // 名字就是广告 / 名字在往主页兜人：一票封，不等他开口
+  if (nameHit === '昵称是整套广告' || nameHit === '昵称在往主页引流' || nameHit === '昵称是招人广告') {
+    return { level: 'hard', reason: nameHit, banNow: true };
+  }
   if (nameHit && newbie && !weakName) return { level: 'hard', reason: `新人 + ${nameHit}` };
   for (const [re, why] of SPAM_HARD) {
-    if (re.test(flat) || re.test(text)) return { level: 'hard', reason: why };
+    if (re.test(flat) || re.test(text)) {
+      return { level: 'hard', reason: why, banNow: SPAM_HARD_BAN_NOW.includes(why) };
+    }
   }
   // 黑产变体词（微支/加微/代收付/卡商）：配上收益话术或 @ 一个人就判死；提问语气放过
   if (SPAM_BLACK_WORD.test(flat) && !SPAM_GROUP_CONTEXT.test(flat)
     && (SPAM_SCAM_EARN.test(flat) || (SPAM_AT.test(text) && !SPAM_ASKING.test(flat)))) {
     // 一票封：本群是聊音乐插件的，没人会拿 @ 一个人讲「稳定赚过仟」「加微日结」
     return { level: 'hard', reason: '黑产引流话术', banNow: true };
+  }
+  // 招募行话（「一单一结」「召散户」「收车队」）：不带 @、不带链接也照封，本群没人这么说话
+  if (SPAM_RECRUIT_AD.test(flat) && (SPAM_AD_NUM.test(flat) || SPAM_SCAM_EARN.test(flat))) {
+    return { level: 'hard', reason: '招人做灰产', banNow: true };
+  }
+  // 往主页兜人 + 钱数：不写链接也不 @ 人，光看词表永远漏（「有个好活 已放主页 二百壹单」）
+  if (SPAM_LURE_PAGE.test(flat) && SPAM_AD_NUM.test(flat)) {
+    return { level: 'hard', reason: '往主页引流 + 报价', banNow: true };
   }
   // 结构特征：一条短句、只 @ 一个人、讲「稳定赚多少」，而且整条不提插件/音乐这些本群的东西。
   // 词表天天被改一个字就绕过去，但结构很难改——拉人赚钱的文案总是短、总是 @ 一个人、总不提插件。
@@ -9040,6 +9073,13 @@ async function handleChatMember(change, env) {
   if (!passed && nameHit === '昵称伪装成注销号') {
     // 名字已经判死（真注销号发不了言），不给申诉口子
     await foreignJoinBan(env, chat, user, '昵称伪装成已注销账号', false);
+    return;
+  }
+  // 名字本身就是整套广告（「一单 挣 二百 主页详情」）、或名字在往主页兜人：
+  // 不用等他发广告，进来就封。留申诉口子，万一判错能自己找回来。
+  if (!passed && (nameHit === '昵称是整套广告' || nameHit === '昵称在往主页引流'
+    || nameHit === '昵称是招人广告')) {
+    await foreignJoinBan(env, chat, user, nameHit, true);
     return;
   }
   // 「昵称像随机串」太常见（真人也会叫 tom2024），只在发消息时算弱信号，进群不单独打扰
