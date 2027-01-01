@@ -1655,7 +1655,7 @@ export default {
               from: { id: 0, first_name: '自测', is_bot: false },
               text: '同步自测（可忽略）',
             },
-          });
+          }, null, false);
         }
         // 自测口：?mod=1 + x-selftest-key 只看二改版这条线算不算得对，不发任何消息
         // 用法带参数：?mod=1&name=Coda二改版.ipa&said=新版本
@@ -10873,12 +10873,17 @@ async function dispatchPayload(env, payload) {
   return last;
 }
 
-async function pushUpdateToGitHub(env, update, extra = null) {
+async function pushUpdateToGitHub(env, update, extra = null, track = true) {
   // 管理员点了「收进插件源」的那一条，要在 payload 里带上批准名单，收件脚本才敢新增 id
   const payload = { update };
   if (update && Array.isArray(update.approved) && update.approved.length) payload.approved = update.approved;
   if (extra) Object.assign(payload, extra);
-  return dispatchPayload(env, payload);
+  const result = await dispatchPayload(env, payload);
+  // 批准重放、补交重试也记进对账台账：这两条路以前「派出去就算完」，
+  // 那条 run 被并发组顶掉或跑挂时，管理员看到的还是「已交后台写进源」，实际什么都没进。
+  // 自检口（?dispatchtest=1）传 track=false：它是敲一下看令牌通不通，不该占台账。
+  if (result.ok && track && update && update.update_id) await recordIngestInflight(env, [update]);
+  return result;
 }
 
 /**
@@ -10892,10 +10897,20 @@ async function pushUpdateToGitHub(env, update, extra = null) {
 async function dispatchIngestBatch(env, list) {
   const updates = (list || []).filter((u) => u && u.update_id).slice(0, INGEST_BATCH_MAX);
   if (!updates.length) return { ok: true, status: 0, empty: true };
-  if (updates.length === 1) return dispatchPayload(env, { update: updates[0] });
+  // 批准名单必须跟着一起走：重派一条「管理员批准新增」的投稿时如果不带 approved，
+  // 收件脚本按「id 不在本仓库、未允许新增」直接跳过 —— 重派一次等于白跑，还查不出原因。
+  const approved = [];
+  for (const one of updates) {
+    for (const pid of (Array.isArray(one.approved) ? one.approved : [])) {
+      const id = String(pid || '').trim();
+      if (id && !approved.includes(id)) approved.push(id);
+    }
+  }
+  const extra = approved.length ? { approved } : {};
+  if (updates.length === 1) return dispatchPayload(env, { update: updates[0], ...extra });
   // 第一条也单独挂一份 update：workflow 那边「有 update 才传 --payload」的门闩不用动，
   // 收件脚本认 updates 数组，第一条会被 update_id 去重，不会收两遍。
-  return dispatchPayload(env, { update: updates[0], updates });
+  return dispatchPayload(env, { update: updates[0], updates, ...extra });
 }
 
 // 同一波投稿的合批窗口：第一条立即派发（单包不拖），窗口内跟上的都并成一条
@@ -10932,8 +10947,21 @@ async function queueIngestUpdate(env, update) {
   }
 
   // 同一条 update 只排一次（Telegram 会重投）
-  if (!list.some((u) => Number(u && u.update_id) === Number(update.update_id))) list.push(update);
-  list = list.slice(-INGEST_BATCH_MAX);
+  if (list.some((u) => Number(u && u.update_id) === Number(update.update_id))) return 'queued';
+
+  // 批排满了：先把这 8 条原样送出去，绝不能靠 slice 挤掉最旧的那条 —— 挤掉就是静默丢包，
+  // 那条既没派发也没进补交队列，谁都不会知道（探针 _audit-cap 复现过：连发 12 个丢 3 个）
+  if (list.length >= INGEST_BATCH_MAX) {
+    const result = await dispatchIngestBatch(env, list);
+    if (!result.ok) {
+      console.error('批满派发失败', result.status, result.detail);
+      return false; // 派不出去就交给上层进 pending，一条都不许丢
+    }
+    await recordIngestInflight(env, list);
+    try { await env.STATS.delete(INGEST_BATCH_KEY); } catch { /* TTL 兜底 */ }
+    list = [];
+  }
+  list.push(update);
   try {
     await env.STATS.put(INGEST_BATCH_KEY, JSON.stringify(list), { expirationTtl: 1800 });
     if (!due) await env.STATS.put(INGEST_DUE_KEY, String(Date.now() + INGEST_WINDOW_MS), { expirationTtl: 1800 });

@@ -29,7 +29,7 @@ https://coda-plugins-bot.2849846457.workers.dev/index.json
 | --- | --- | --- | --- | --- |
 | Apple Music | `applemusic` | **5.6.0** | 锅小洋 | 换区播放、四档音质、八档内置音源、逐字歌词、跨区收藏同步，本仓库主线插件 |
 | 映匣 | `aloha-channels` | 2.4.0 | Aloha | 只做播放解析：运行时读 `bright-harbor.pages.dev/v1/tvbox.json` 的六通道聚合，跨平台歌曲先认录音再换源 |
-| YouTube | `youtube` | 1.3.30 | Aloha | 公开歌单收藏、搜索、登录、音乐库、歌词与评论 |
+ YouTube | `youtube` | 1.3.31 | Aloha | 公开歌单收藏、搜索、登录、音乐库、歌词与评论 |
 | YouTube Music | `youtube-music` | 1.2.9 | FeoEarth | 非官方 YT Music，自带 `updateURL` 可自更新 |
 | Bilibili | `bilibili` | 1.2.6 | FeoEarth | 音乐区、热歌、合集与多 P 视频，短信／扫码登录与收藏夹同步 |
 | Emby | `emby` | 1.0.6 | FeoEarth | 连自己的 Emby 服务器听音乐和视频 |
@@ -37,13 +37,13 @@ https://coda-plugins-bot.2849846457.workers.dev/index.json
 | 酷狗音乐 | `kugou` | 1.1.2 | coda-plugins | 搜索、歌单、取流，另带酷狗歌词源 |
 | 酷我音乐 | `kuwo` | 1.20.6 | coda-plugins | 搜索、歌单、取流；登录在面板里直接填手机号／图形码／短信码 |
 | 咪咕音乐 | `migu` | 0.9.7 | coda-plugins | 搜索、取流；音质标记不可全信，虚标会退回上一档 |
-| 我的服务器 | `myserver` | 1.1.1 | HAo Studio | 自己的 Navidrome / Jellyfin，两个音源可同时登录 |
-| 网易云音乐 | `netease` | 1.1.0 | coda-plugins | 搜索、歌单、取流，含私人漫游／心动模式／排行榜 |
+ 我的服务器 | `myserver` | 1.1.3 | HAo Studio | 自己的 Navidrome / Jellyfin，两个音源可同时登录 |
+ 网易云音乐 | `netease` | 1.1.2 | coda-plugins | 搜索、歌单、取流，含私人漫游／心动模式／排行榜 |
 | 网易云播客 | `podcast` | 1.0.1 | HAo Studio | 播客搜索、推荐、热门与分类节目，登录可读订阅 |
-| 汽水音乐 | `qishui` | 1.1.1 | coda-plugins | 搜索、歌单、取流，带逐字歌词与评论 |
-| QQ 音乐 | `qq` | 1.1.0 | coda-plugins | 搜索、歌单、取流，支持加密格式下载 |
+ 汽水音乐 | `qishui` | 1.1.2 | coda-plugins | 搜索、歌单、取流，带逐字歌词与评论 |
+ QQ 音乐 | `qq` | 1.1.1 | coda-plugins | 搜索、歌单、取流，支持加密格式下载 |
 | Spotify | `spotify` | 1.0.4 | coda-plugins | 搜索、推荐、歌单、歌词与收藏同步；不提供音源，播放时交给其它平台匹配 |
-| WebDAV 网盘 | `webdav` | 1.0.0 | HAo Studio | 坚果云／Nextcloud／群晖／AList，同名歌词自动匹配 |
+ WebDAV 网盘 | `webdav` | 1.0.2 | HAo Studio | 坚果云／Nextcloud／群晖／AList，同名歌词自动匹配 |
 
 版本、描述、SHA256 都以 `index.json` 为准；上表只是方便人看的快照。
 

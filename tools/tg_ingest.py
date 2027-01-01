@@ -411,7 +411,7 @@ def _url_cooling(state, link, now=None):
     return False
 
 
-def process_documents(updates, state, approved=(), receipts=None, skips=None):
+def process_documents(updates, state, approved=(), receipts=None, skips=None, failures=None):
     """处理一批 update，返回 (结果列表, 是否动了插件目录)。
 
     approved：管理员在私聊卡片上点了「收进插件源」的插件 id 名单。
@@ -425,6 +425,7 @@ def process_documents(updates, state, approved=(), receipts=None, skips=None):
     allow_ids |= approved
     results = []
     for update in updates:
+        seen_before = len(state["seen"])  # 这条 update 失败时要把去重标记退回去，否则重派也白跑
         try:
             if not approved:  # 批准重放的 update_id 是 Worker 现造的，别拿去推 offset
                 state["offset"] = max(state["offset"], int(update.get("update_id", 0)) + 1)
@@ -478,6 +479,12 @@ def process_documents(updates, state, approved=(), receipts=None, skips=None):
         except Exception as error:  # 单个坏包不能把整轮收件拖挂
             traceback.print_exc()
             results.append(("失败", f"update {update.get('update_id')} 处理出错：{error}", None))
+            # 关键：这一条既不能算「已收」（否则 Worker 对账重派会被 seen_updates 挡掉），
+            # 也不能留着 seen 里的去重标记（否则重派跑到 _take_document 又直接 return）。
+            # 回滚到进来之前，重派才是一次真正的重试。已收进去的包重跑一次是幂等的（同版本同内容跳过）。
+            state["seen"] = state["seen"][:seen_before]
+            if failures is not None:
+                failures.append(str(update.get("update_id")))
     return results
 
 
@@ -707,12 +714,18 @@ def main():
             print(f"[批准] 管理员批准新增：{'、'.join(approved)}")
         receipts = []
         skips = []
-        results = process_documents(fresh, state, approved, receipts, skips)
+        failures = []
+        results = process_documents(fresh, state, approved, receipts, skips, failures)
         if not approved:
             for update in fresh:
                 update_id = update.get("update_id")
-                if update_id is not None and update_id not in handled:
-                    handled.append(update_id)
+                if update_id is None or update_id in handled:
+                    continue
+                if str(update_id) in failures:
+                    # 这轮它崩了：不记已收，留给 Worker 的 run 对账去重派
+                    print(f"[重试] update {update_id} 这轮处理失败，不记为已收")
+                    continue
+                handled.append(update_id)
             state["seen_updates"] = handled[-300:]
         state["last_run"] = {
             "at": int(time.time()),
