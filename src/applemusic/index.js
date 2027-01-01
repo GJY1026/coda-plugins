@@ -18,7 +18,7 @@ var SESSION_SLOT = 'am-session-switch';
 // 强制店面：留空 = 跟随登录账号所在地区；填 'cn' = 国区特供版，
 // 目录（搜索/浏览/榜单/推荐/详情）一律按中国大陆店面取，与账号地区无关。
 var FORCE_STOREFRONT = '';
-var PLUGIN_VERSION = '5.9.2';
+var PLUGIN_VERSION = '5.9.7';
 
 // ---- 繁简归一 ---------------------------------------------------------------
 // AM 的中文曲目/艺人元数据常是繁体（台版、港版条目），网易云和咪咕是简体。
@@ -6812,7 +6812,6 @@ module.exports.activate = function (coda) {
   function sweepCaches() {
     capObj(ratingCache, 500);
     capObj(libLibCache, 300);
-    capObj(qualityCache, 800);
     capObj(previewCache, 200);
     capObj(avatarCache, 50);
     capObj(suggestCache, 100);
@@ -9040,51 +9039,166 @@ module.exports.activate = function (coda) {
     };
   }
 
-  // 音质档位：AM 的标签只出现在 ?extend=audioTraits 的 catalog 单条响应里
-  var qualityCache = {};
-  var QUALITY_TTL_MS = 10 * 60 * 1000;
-  async function audioTraitsOf(id) {
-    var hit = qualityCache[id];
-    if (hit && Date.now() - hit.t < QUALITY_TTL_MS) return hit.v;
-    var traits = null;
-    try {
-      var sf = await storefront();
-      // 2.4.26：锁国区后曲目 id 多是国区的，先问国区再回内容区，音质菜单才不会整排消失
-      var qChain = (detailLockOn() && sf !== CN_SF) ? [CN_SF, sf] : [sf];
-      var json = null;
-      for (var qc = 0; qc < qChain.length && !json; qc++) {
-        try {
-          json = await api('/v1/catalog/' + qChain[qc] + '/songs/' + id, {
-            quiet: true,
-            timeout: 6000,
-            query: { extend: 'audioTraits' },
-          });
-        } catch (eQt) {
-          if (qc === qChain.length - 1) throw eQt;
-        }
-      }
-      var row = dataList(json)[0];
-      var a = (row && row.attributes) || {};
-      traits = Array.isArray(a.audioTraits) ? a.audioTraits : [];
-    } catch (e) { traits = null; }
-    if (traits) qualityCache[id] = { t: Date.now(), v: traits };
-    return traits;
+  // ─── 音质：口径与宿主逐字对齐 ────────────────────────────────────────────
+  // Coda 0.1.8 的档位唯一来源是 SettingsManager.AudioQuality 的 rawValue：
+  //   standard 标准 / higher 较高 / exhigh 极高 / lossless 无损 /
+  //   hires Hi-Res / jyeffect 高清臻音 / sky 全景声 / jymaster 母带
+  // 插件 qualityOptions 与 getAudioSource 返回的 quality 必须是这八个之一，否则
+  // 宿主 AudioQuality(rawValue:) 解不出来——音质菜单整列空掉、缓存也记不上档
+  // （AudioCache.rank → -1，同一首歌每次都要重下）。
+  var Q_NAME = {
+    standard: '标准', higher: '较高', exhigh: '极高', lossless: '无损',
+    hires: 'Hi-Res', jyeffect: '高清臻音', sky: '全景声', jymaster: '母带'
+  };
+  // 跟宿主 DownloadSourceSearch.rank 一致：高清臻音/全景声/母带并列第 5 档
+  var Q_RANK = { standard: 0, higher: 1, exhigh: 2, lossless: 3, hires: 4, jyeffect: 5, sky: 5, jymaster: 5 };
+
+  // 内置源（LX 脚本那一层）只认四种 type：128k / 320k / flac / flac24bit。
+  // 较高这一档没有 192k 可选：宁可要 320k 再如实回标（回 320k 也算达标），也别给 128k。
+  var ASK_TYPE = {
+    standard: '128k', higher: '320k', exhigh: '320k', lossless: 'flac',
+    hires: 'flac24bit', jyeffect: 'flac24bit', sky: 'flac24bit', jymaster: 'flac24bit'
+  };
+
+  // 给宿主列的档位：只列内置源真能去要的那几档，点了一定有东西回来。
+  // 高清臻音是网易云那套的产品名、全景声要多声道混音，内置源都给不出，不列。
+  var QUALITY_TIERS_BASE = ['standard', 'higher', 'exhigh', 'lossless', 'hires', 'jymaster'];
+  // 5.9.6：音质弹层每行右边那个「约 x MB」是宿主 AudioQualityOption.estimatedBytes 算的。
+  // 标准/较高/极高/无损 宿主自带标称值（128/192/320/900 kbps），hires 及以上的档位没有标称，
+  // 宿主只能拿正则从 option.title 里抓「N kbps」再乘时长——title 只给纯名字，那几行就只剩名字、
+  // 没有体积（真机上 Hi-Res / 母带 两行就是这么空掉的）。所以这两档的 title 必须自带标称码率：
+  // Hi-Res 按 24bit/48k（2304 kbps）估，母带按 24bit/96k（4608 kbps）估，都属这一档的典型值。
+  var Q_KBPS = { hires: 2304, jymaster: 4608 };
+  // 5.9.7：宿主把「约 x MB」当体积展示，可它跟「这档到底拿不拿得到」毫无关系——给母带填了
+  // 4608 kbps，弹层就写「约 137.6 MB」，可这条录音的内置源最高只到无损，点了必然回一句
+  // 「所有音源都没有母带」。所以按曲目记住两件事：
+  //   RELAY_SONG_BEST  这首已经拿到过的最好档位（拿过的就是上限，比它高的档不写体积）
+  //   RELAY_TIER_DENY  这首点过、确实要不到的档（10 分钟内不再重跑整条链路）
+  // 够不到的档只写名字不写 kbps：行还在（宿主固定列八档），体积不再替数据下结论。
+  var RELAY_SONG_BEST = Object.create(null);   // songKey → { rank, at }
+  var RELAY_TIER_DENY = Object.create(null);   // songKey → { quality: ts }
+  var RELAY_SONG_BEST_MS = 30 * 60 * 1000;
+  var RELAY_TIER_DENY_MS = 10 * 60 * 1000;
+  function relayBestRank(songKey) {
+    if (!songKey) return -1;
+    var b = RELAY_SONG_BEST[songKey];
+    if (!b || Date.now() - b.at > RELAY_SONG_BEST_MS) return -1;
+    return typeof b.rank === 'number' ? b.rank : -1;
   }
-  // 宿主认得的档位只有 standard / higher / exhigh / lossless / hires /
-  // jymaster / jyeffect 这七个，自造的 key 会被整行丢掉；qualityOptions 也只吃
-  // quality + title，没有置灰字段，所以只列真能换出声的四档：128k / 320k /
-  // flac16 / flac24。「较高 192k」内置源没这道，「Hi-Res 24bit」与母带同源。
-  var QUALITY_TIERS_BASE = [
-    { quality: 'standard', title: '标准 · 128 kbps' },
-    { quality: 'exhigh', title: '极高 · 320 kbps' },
-    { quality: 'lossless', title: '无损 · FLAC 16-bit' },
-    { quality: 'jymaster', title: '母带 · 24-bit' },
-  ];
-  var QUALITY_TIER_ATMOS = { quality: 'jyeffect', title: '杜比全景声' };
-  function qualityTiers(traits) {
-    var out = QUALITY_TIERS_BASE.slice();
-    if ((traits || []).indexOf('dolby-atmos') >= 0) out.push(QUALITY_TIER_ATMOS);
-    return out;
+  function relayBestNote(songKey, rank) {
+    if (!songKey || typeof rank !== 'number') return;
+    var b = RELAY_SONG_BEST[songKey];
+    if (!b || Date.now() - b.at > RELAY_SONG_BEST_MS || rank > b.rank) {
+      RELAY_SONG_BEST[songKey] = { rank: rank, at: Date.now() };
+    } else {
+      b.at = Date.now();
+    }
+  }
+  function relayDenyMark(songKey, quality) {
+    if (!songKey || !quality) return;
+    var m = RELAY_TIER_DENY[songKey];
+    if (!m) m = RELAY_TIER_DENY[songKey] = Object.create(null);
+    m[quality] = Date.now();
+  }
+  function relayDenyClear(songKey, quality) {
+    var m = songKey && RELAY_TIER_DENY[songKey];
+    if (m && m[quality]) delete m[quality];
+  }
+  function relayDenied(songKey, quality) {
+    if (!songKey || !quality) return false;
+    var m = RELAY_TIER_DENY[songKey];
+    var ts = m && m[quality];
+    return !!ts && Date.now() - ts < RELAY_TIER_DENY_MS;
+  }
+  /** 这首曲目这一档到底给不给体积：拿过更高档，或者点过又确实要不到，都不写 kbps */
+  function relayTierKnown(songKey, q) {
+    var rank = Q_RANK[q];
+    if (typeof rank !== 'number') return true;
+    if (relayDenied(songKey, q)) return false;
+    var best = relayBestRank(songKey);
+    return !(best >= 0 && rank > best);
+  }
+  function qualityTiers(songKey) {
+    var key = songKey || '';
+    return QUALITY_TIERS_BASE.map(function (q) {
+      var k = Q_KBPS[q];
+      var show = k && relayTierKnown(key, q);
+      return { quality: q, title: show ? (Q_NAME[q] + ' · ' + k + ' kbps') : Q_NAME[q] };
+    });
+  }
+
+  /** 宿主传下来的档位串（就是上面那八个词，老版本可能带别的写法）→ 档位 */
+  function qualityKey(quality) {
+    var s = String(quality || '').toLowerCase().trim();
+    if (!s) return 'lossless';
+    if (Q_RANK.hasOwnProperty(s)) return s;
+    if (/sky|atmos|spatial|全景|沉浸/.test(s)) return 'sky';
+    if (/jymaster|master|母带|超清/.test(s)) return 'jymaster';
+    if (/jyeffect|臻音/.test(s)) return 'jyeffect';
+    if (/hi-?res|hires|flac24|24bit|24-bit/.test(s)) return 'hires';
+    if (/lossless|flac|无损/.test(s)) return 'lossless';
+    if (/exhigh|极高|320|192k|320k/.test(s)) return 'exhigh';
+    if (/higher|较高/.test(s)) return 'higher';
+    if (/standard|标准|128|128k/.test(s)) return 'standard';
+    return 'lossless';
+  }
+
+  /** 实际拿到的那条流属于哪一档：先认无损容器，再按码率分（跟宿主 0.1.8 的口径一致） */
+  function actualQualityOf(tier, kbps, format) {
+    var t = String(tier || '').toLowerCase();
+    var f = String(format || '').toLowerCase();
+    var br = Number(kbps || 0);
+    if (br > 20000) br = br / 1000;            // 各家给的是 bps，这里统一按 kbps 比
+    var lossless = /flac|lossless|hires|master|alac|ape|wav|dsd/.test(t) || /flac|alac|ape|wav/.test(f) || br >= 600;
+    if (!lossless) {
+      if (br >= 256 || !br) return 'exhigh';   // 320k 档（码率不明时按 320k 报）
+      if (br >= 160) return 'higher';
+      return 'standard';
+    }
+    // 0.1.8 起 24bit/44.1–48k 一律记 Hi-Res，只有 ≥2600 kbps（约 24bit/96k 以上）才配叫母带
+    if (br >= 2600) return 'jymaster';
+    if (br >= 1300) return 'hires';
+    return 'lossless';
+  }
+
+  /**
+   * 回给宿主的档位：拿到的实际档不低于所点的档就报所点的档（✓ 打在点的那一行），
+   * 拿低了就如实降标——宿主会按「达不到期望音质就用能找到的最高」自己收口。
+   * 祈求全景声/高清臻音/母带而实际只拿到 24bit 时，回 hires，不冒充。
+   */
+  function servedQuality(requested, tier, kbps, format) {
+    var want = qualityKey(requested);
+    var got = actualQualityOf(tier, kbps, format);
+    if (!got) return want;
+    return Q_RANK[got] >= Q_RANK[want] ? want : got;
+  }
+
+  /** 5.9.6：一条已拿到的地址实际值几档（复用同曲地址时用来挡「拿低档冒充高档」） */
+  function relayHitRank(hit) {
+    try {
+      var got = actualQualityOf(hit && hit.quality, hit && hit.bitrate, hit && hit.format);
+      var r = Q_RANK[got];
+      return typeof r === 'number' ? r : 0;
+    } catch (e) { return 0; }
+  }
+
+  /** 出口统一口径：把内部档位名换成宿主档位词，并记一行「要求 → 回标」便于对账 */
+  function decorateStream(hit, quality) {
+    if (!hit || typeof hit !== 'object') return hit;
+    try {
+      var before = String(hit.quality || '');
+      var after = servedQuality(quality, before, hit.bitrate, hit.format);
+      if (after) hit.quality = after;
+      if (hit.size === undefined) {
+        var bytes = Number(hit.bytes) || Number(hit.expectBytes) || 0;
+        if (bytes > 0) hit.size = bytes;
+      }
+      if (before !== after) {
+        logOnce('qtok:' + before + '>' + after + '#' + String(quality || ''), '音质: 要求 ' + String(quality || '(空)') +
+          ' → 回标 ' + after + '（' + (hit.bitrate ? (hit.bitrate + 'bps ') : '') + before + '）', 60 * 1000);
+      }
+    } catch (eDc) { }
+    return hit;
   }
 
   async function accountResource(cred) {
@@ -9558,7 +9672,6 @@ module.exports.activate = function (coda) {
     if (now - smallTrimAt < 30000) return;
     smallTrimAt = now;
     try { relayLruTrim(previewCache, 300); } catch (eT1) { }
-    try { relayLruTrim(qualityCache, 400); } catch (eT2) { }
     try { relayLruTrim(avatarCache, 240); } catch (eT3) { }
     try { relayLruTrim(countCache, 1500); } catch (eT4) { }
     try { relayLruTrim(ratingCache, 2000); } catch (eT5) { }
@@ -10186,6 +10299,36 @@ module.exports.activate = function (coda) {
     return out;
   }
 
+  /** 5.9.5：别名反查。ALIAS 表是「写法 → 同一个键」，宿主问 getArtistAliases 时
+   *  反过来给「同一键的其他写法」，跨平台搜索/匹配就能多一条路；表外的歌手回空数组，
+   *  不会因为没登记就乱给别名。 */
+  var RELAY_ARTIST_ALIAS_REV = null;
+  function relayArtistAliasesOf(name) {
+    var n = String(name || '').trim();
+    if (!n) return [];
+    if (!RELAY_ARTIST_ALIAS_REV) {
+      RELAY_ARTIST_ALIAS_REV = {};
+      var aKeys = Object.keys(RELAY_ARTIST_ALIAS);
+      for (var ai0 = 0; ai0 < aKeys.length; ai0++) {
+        var canon = RELAY_ARTIST_ALIAS[aKeys[ai0]];
+        if (!canon) continue;
+        (RELAY_ARTIST_ALIAS_REV[canon] = RELAY_ARTIST_ALIAS_REV[canon] || []).push(aKeys[ai0]);
+      }
+    }
+    var keys = relayArtistKeys([n]);
+    var out = [];
+    for (var ki = 0; ki < keys.length; ki++) {
+      var list = RELAY_ARTIST_ALIAS_REV[keys[ki]] || [];
+      for (var li = 0; li < list.length; li++) {
+        var alt = String(list[li] || '');
+        if (!alt || alt === n || out.indexOf(alt) >= 0) continue;
+        if (alt.toLowerCase() === n.toLowerCase()) continue;
+        out.push(alt);
+      }
+    }
+    return out.slice(0, 6);
+  }
+
   /** 艺人比对：完全相等，或一方完整包含另一方且占了六成以上长度
    *  （「田馥甄的小迷妹」含「田馥甄」只占 43%，是翻唱号，不能算） */
   function relayArtistHit(mine, theirs) {
@@ -10282,7 +10425,17 @@ module.exports.activate = function (coda) {
   /** 缓存 / 接力候选 / 歌词共用的曲目键：有 id 就 id+指纹，没 id 就用指纹顶上 */
   // 5.0.2：取流在途合并 / 短记忆（同一首歌宿主会并行问两路，别跑两遍）
   var RELAY_ASK_INFLIGHT = Object.create(null);
+  // 5.9.3：按「歌」记在途的那一条链路。宿主 0.1.8 起播那一秒会连着问几档音质，
+  // 同一首歌多档并发时后到的直接搭这条车，不再各跑一遍搜索+取流（请求数 ÷ 档位数）。
+  var RELAY_ASK_SONG = Object.create(null);
   var RELAY_ASK_MEMO = Object.create(null);
+  // 5.9.6：按「歌」记住最近一次真的拿到的地址。真机日志里用户会在十几秒内连点
+  // 母带 → Hi-Res → 全景声 几档（0.1.8 的播放页允许直接点档位），每点一次就重跑
+  // 一整条搜索 + 取流；更要命的是宿主对「精确档位」只等一小会儿（日志里 46ms 就判
+  // 「所有音源都没有Hi-Res」），我们的第二遍还没回来。同一条录音十几秒内不可能换文件，
+  // 90 秒内的直接复用，档位照本次请求如实回标（高了不虚报、低了如实降）。
+  var RELAY_SONG_HIT = Object.create(null);
+  var RELAY_SONG_HIT_MS = 90 * 1000;
   var RELAY_ASK_OK_MS = 20 * 1000;
   var RELAY_ASK_ERR_MS = 15 * 1000;
 
@@ -13388,11 +13541,14 @@ module.exports.activate = function (coda) {
 
   /** 无损这一类：16-bit flac、24-bit flac、母带都算同一档 */
   function altHi(tier) {
-    return tier === 'lossless' || tier === 'hires' || tier === 'jymaster';
+    // 5.9.3：内部档位名与插件 token（flac / flac24bit / master …）两套词都认
+    return /lossless|hires|jymaster|flac|master/i.test(String(tier || ''));
   }
   /** 音质档排名：无损/24bit > 320k > 128k */
   function altRank(tier) {
-    return altHi(tier) ? 3 : tier === 'exhigh' ? 2 : tier === 'standard' ? 1 : 0;
+    if (altHi(tier)) return 3;
+    return /exhigh|higher|320k|192k/i.test(String(tier || '')) ? 2
+      : /standard|128k/i.test(String(tier || '')) ? 1 : 0;
   }
 
   /**
@@ -13536,12 +13692,11 @@ module.exports.activate = function (coda) {
         try {
           altChannels[ch](cand, type, left, durSec).then(function (hit) {
             pending--;
-            // 24-bit 那条腿出来的流按用户选的档回标（Hi-Res / 母带），
-            // 否则宿主会把 ✓ 打在「无损」那行上，母带永远选不中。
-            // 4.9.6：只认真高码率（>= LX_HEAVY_KBPS，对应 24bit）才回标母带；
-            // 只有 16bit 无损（低码率）时如实保留 lossless，避免把 16bit 虚标成 24bit 母带。
+            // 24-bit 那条腿出来的流：只有真高码率（>= LX_HEAVY_KBPS）才当 24bit 那一档，
+            // 16bit flac（低码率）如实保留 lossless。真正的「母带/高清臻音/Hi-Res」
+            // 标签由出口的 servedToken 按用户点的那一档回标，这里只管内部排名。
             if (hit && type === 'flac24bit' && hit.tier === 'lossless' &&
-                (hit.kbps || 0) >= LX_HEAVY_KBPS) hit.tier = wantTier || 'jymaster';
+                (hit.kbps || 0) >= LX_HEAVY_KBPS) hit.tier = wantTier || 'hires';
             if (ch === heavyCh) heavyOut = true;          // 4.9.0：重的那家已经回话了
             if (hit && hit.url) {
               lxHealthMark(platform, ch, '', true);      // 4.6.3：能出地址就是活的
@@ -14216,8 +14371,8 @@ module.exports.activate = function (coda) {
   function streamRank(stream) {
     var q = String((stream && stream.quality) || '');
     var br = Number((stream && stream.bitrate) || 0);
-    if (/jymaster|hires|lossless/i.test(q) || br >= 600000) return 3;
-    if (/exhigh|higher/i.test(q) || br >= 200000) return 2;
+    if (/jymaster|hires|lossless|flac|master/i.test(q) || br >= 600000) return 3;
+    if (/exhigh|higher|320k|192k/i.test(q) || br >= 200000) return 2;
     return 1;
   }
 
@@ -14322,22 +14477,23 @@ module.exports.activate = function (coda) {
   }
 
   /** 按候选顺序换地址：先要无损，拿不到才认 320k；最多试 4 条候选 */
-  /** 宿主的音质档 → 内置通道要问的档：标准/较高/极高→320k，无损→flac，24bit/母带→flac24bit */
+  /**
+   * 宿主的音质档 → 内置通道要问的档。内置源的 type 只有 128k / 320k / flac / flac24bit 四种，
+   * 所以：标准→128k；较高/极高→320k（宁可给高不给低）；无损→flac；
+   * Hi-Res/高清臻音/母带/全景声，以及不带档位的老写法，一律按 flac24bit 去要最重那条。
+   */
   var QUALITY_WANT_MEMO = {};
+  /** 宿主的档位 → 内置通道要问的 type（带记忆，宿主一秒内会连问几档） */
   function qualityWant(quality) {
     var raw = String(quality || '');
     var memo = QUALITY_WANT_MEMO[raw];
     if (memo) return memo;
-    var q = raw.toLowerCase();
-    var out = !q ? 'flac'
-      : /standard|128/.test(q) ? '128k'
-      : /24|hires|hi-res|master|jymaster|jyeffect/.test(q) ? 'flac24bit'
-      : /lossless|flac/.test(q) ? 'flac'
-      : '320k';
+    var out = ASK_TYPE[qualityKey(raw)] || 'flac';
     if (Object.keys(QUALITY_WANT_MEMO).length > 48) QUALITY_WANT_MEMO = {};
     QUALITY_WANT_MEMO[raw] = out;
     return out;
   }
+  function lxAskTypeOf(key) { return ASK_TYPE[key] || 'flac'; }
 
   var ALT_CAND_STAGGER_MS = 450;   // 候选之间不再排队等：前一条过了 450ms 还没给出可用档，后一条就起跑
 
@@ -14346,8 +14502,8 @@ module.exports.activate = function (coda) {
     var stopRef = { stop: false };   // 4.8.4：有人给了地址就全体收工
     var want = qualityWant(quality);
     var wantHi = want !== '320k' && want !== '128k';
-    // 24-bit 一律回标母带：菜单里只留了母带那一行，回标 hires 会让 ✓ 悬空
-    var wantTier = 'jymaster';
+    // 5.9.3：24bit 这条腿内部叫 hires，出口的 servedToken 再按用户点的那一档回标
+    var wantTier = 'hires';
     // 拿到不低于所选档的流就收，别为了找更好的再耗三条候选
     var wantRank = want === '128k' ? 1 : (want === '320k' ? 2 : 3);
     var list = cands.slice(0, quick ? 6 : 4);
@@ -16471,6 +16627,12 @@ module.exports.activate = function (coda) {
   }
 
   /** 拿四类结果（已按 limit/offset 切好）；失败给过期缓存或空块，绝不抛给宿主 */
+  /* 5.9.5：同一个词、同一页，45 秒内直接给上一次的结果。
+   * 真机上「搜完点进歌手页再返回」「换 tab 又回来」都会把同一个词重打一遍，
+   * 每次都 1.3 秒上下；缓存只活 45 秒，编辑内容更新也不会被它挡住。
+   * 只记彻底处理过（国区名已补、艺人 id 已补）的成品，命中就是零请求零加工。 */
+  var SEARCH_MEMO = {};
+  var SEARCH_MEMO_MS = 45 * 1000;
   async function catalogSearchAll(term, limit, offset) {
     // 空词直接回空：接口必回 400，白打一次还会在日志里刷一条失败
     var kw = String(term == null ? '' : term).trim();
@@ -17176,6 +17338,9 @@ module.exports.activate = function (coda) {
           var sf = await storefront();
           limit = numOr(limit, 25);
           offset = numOr(offset, 0);
+          var sMemoKey = 'q|' + sf + '|' + keyword + '|' + limit + '|' + offset;
+          var sMemo = SEARCH_MEMO[sMemoKey];
+          if (sMemo && Date.now() - sMemo.at < SEARCH_MEMO_MS) return { items: sMemo.items, hasMore: sMemo.hasMore };
           prewarmLibraryIndexes();
           var rows = (await catalogSearchAll(keyword, limit, offset)).songs;
           // 5.0.4：外区搜索结果同样是当地写法（美区把《那天下雨了》写成 The Day It
@@ -17257,7 +17422,13 @@ module.exports.activate = function (coda) {
               });
             } catch (e) { /* 补不上就按搜索给的用 */ }
           }
-          return { items: await hydrateArtistIds(items), hasMore: rows.length >= limit };
+          var outItems = await hydrateArtistIds(items);
+          var outMore = rows.length >= limit;
+          try {
+            if (Object.keys(SEARCH_MEMO).length > 40) SEARCH_MEMO = {};
+            SEARCH_MEMO[sMemoKey] = { at: Date.now(), items: outItems, hasMore: outMore };
+          } catch (eSm) { }
+          return { items: outItems, hasMore: outMore };
         },
 
         async searchAlbums(keyword, limit, offset) {
@@ -17462,7 +17633,16 @@ module.exports.activate = function (coda) {
       // 播放页和「音源优选」就出现两条 Apple Music 互抢——和装了映匣插件时完全一样的两套结果。
       // 现在这里只回 no-stream，交回宿主继续问别的音源（映匣就负责匹配与取流）。
       'playback.audio@1': {
+        // 下面这几个是宿主 0.1.8 真认的键（PluginRuntime.PluginSourceRegistration，
+        // 见 ScriptPlatform.makeDescriptor / ScriptAudioSource / AudioSourceResolver）：
+        //   namesOwnTiers  → descriptor.namesOwnQualityTiers（音质菜单用我们给的 title 还是统一名）
+        //   wholeFile      → descriptor.audioSourceFetchesWholeFile（不给，宿主 10 秒超时 + 允许预取）
+        //   foreignSongs   → 纯音源，直接收别家的歌
+        //   timeoutMs      → 这条源最多等多久（上限 60 秒）
+        // 我们回的是同一个 URL 让宿主自己按段拉，不整份下载，所以 wholeFile 明确写 false，
+        // 别让宿主把预取跳过、也别把它排到 20 秒那档超时上去。
         namesOwnTiers: false,
+        wholeFile: false,
         // 4.8.3：这一条是关键。不声明 foreignSongs，宿主会把我们当成「AM 这一路」——
         // 拿到别的平台的曲目（比如汽水的《老街》）先让我们在自己的曲库里找一遍，
         // 找不到就直接判「没有找到同一首歌」，getAudioSource 压根没被调用（真机日志里
@@ -17477,34 +17657,102 @@ module.exports.activate = function (coda) {
         // 两条内容几乎相同的行。这里按「曲目 + 音质」合并：只跑一次，两路共用同一份结果
         // （失败也共用同一个错误对象，提示里两行字一模一样）。
         async getAudioSource(item, quality) {
-          var askKey = '';
-          try { askKey = relayItemKey(item) + '#' + String(quality || ''); } catch (eAK) { askKey = ''; }
-          if (!askKey) return this.getAudioSourceRaw(item, quality);
+          var askKey = '', songKey = '';
+          try {
+            songKey = relayItemKey(item) || '';
+            askKey = songKey + '#' + String(quality || '');
+          } catch (eAK) { askKey = ''; songKey = ''; }
+          if (!askKey) return decorateStream(await this.getAudioSourceRaw(item, quality), quality);
           var memo = RELAY_ASK_MEMO[askKey];
           if (memo && Date.now() - memo.at < (memo.err ? RELAY_ASK_ERR_MS : RELAY_ASK_OK_MS)) {
             // 宿主对同一首歌会问两路，两路的失败原因会被拼成两条提示。
             // 第二路直接说「刚查过」，用户看到的就不再是同一句话重复两遍。
             if (memo.err) throw coda.sources.error('no-stream', '同一条录音刚查过，结论同上');
-            return cloneJson(memo.hit);
+            return decorateStream(cloneJson(memo.hit), quality);
           }
           if (RELAY_ASK_INFLIGHT[askKey]) {
             // 第二路（宿主对同一首歌会并行问「官方取流」和「音源候选」两路）搭第一路的车。
             // 失败时给一句短话，免得提示里同一句长文重复两遍。
-            return RELAY_ASK_INFLIGHT[askKey].catch(function () {
+            return decorateStream(await RELAY_ASK_INFLIGHT[askKey].catch(function () {
               throw coda.sources.error('no-stream', '同一首歌只查了一次，结论见下一行');
-            });
+            }), quality);
+          }
+          // 0.1.8：起播那一秒里宿主会「每半秒放宽一档」连着问几档（母带→高清臻音→…），
+          // 以前每一档都会各跑一整条搜索 + 取流链路，一首歌能同时打三份请求、还互相抢限额。
+          // 同一首歌已经在跑就直接搭车，回来的地址按本次请求的档位回标（servedToken）。
+          if (songKey && RELAY_ASK_SONG[songKey]) {
+            try {
+              return decorateStream(cloneJson(await RELAY_ASK_SONG[songKey]), quality);
+            } catch (eSh) {
+              throw coda.sources.error('no-stream', '同一首歌只查了一次，结论见下一行');
+            }
+          }
+          // 5.9.6：同一首歌 90 秒内已经有地址就直接复用（真机上用户会连点几档音质，
+          // 宿主对精确档位又只等一瞬间）。档位不改写，交给 decorateStream 如实回标。
+          if (songKey) {
+            var hitAny = RELAY_SONG_HIT[songKey];
+            // 复用的前提是「这份地址的档位不低于本次要的档」：刚点过标准拿回 320k 时，
+            // 后面点无损/母带必须老老实实再去要一次，不能拿那条 320k 冒充高音质。
+            if (hitAny && hitAny.hit && Date.now() - hitAny.at < RELAY_SONG_HIT_MS
+                && relayHitRank(hitAny.hit) >= Q_RANK[qualityKey(quality)]) {
+              try {
+                logOnce('reuse#' + songKey + '@' + String(quality || ''),
+                  'relay: ' + Math.round((Date.now() - hitAny.at) / 1000) + ' 秒前同一首已经拿到地址，'
+                  + String(quality || '(空)') + ' 档直接复用，不再重跑搜索', 60 * 1000);
+                return decorateStream(cloneJson(hitAny.hit), quality);
+              } catch (eAny) { }
+            }
+          }
+          // 5.9.7：这一档刚确认过「要不到」（上一轮拿回来的档位低于它）。宿主对精确档位只等
+          // 一瞬间，要不到就换一家、并周期性重试（真机日志里《爱错》点母带被连问 5 次，
+          // 每次都要重跑一整条搜索 + 取流、1.1 秒才回，五次全是白请求）。这里直接把已知最好
+          // 那条秒回，宿主立刻按「低于所点档」判没有，不再重复搜网。
+          if (songKey && relayDenied(songKey, qualityKey(quality))) {
+            var hitDn = RELAY_SONG_HIT[songKey];
+            if (hitDn && hitDn.hit && Date.now() - hitDn.at < RELAY_SONG_HIT_MS) {
+              try {
+                logOnce('deny#' + songKey + '@' + String(quality || ''),
+                  'relay: 这首 ' + String(quality || '') + ' 档刚确认要不到，直接回已知最好的一条（'
+                  + String(hitDn.hit.quality || '') + '），不再重跑搜索', 60 * 1000);
+                return decorateStream(cloneJson(hitDn.hit), quality);
+              } catch (eDn) { }
+            }
           }
           var self = this;
           var p = Promise.resolve().then(function () { return self.getAudioSourceRaw(item, quality); }).then(function (hit) {
             delete RELAY_ASK_INFLIGHT[askKey];
+            delete RELAY_ASK_SONG[songKey];
             try { RELAY_ASK_MEMO[askKey] = { at: Date.now(), hit: hit }; } catch (eM1) { }
-            return cloneJson(hit);
+            // 5.9.6：这份「同一首歌最近拿到的地址」只留 3 分钟内的，键按歌走，
+            // 顺手清掉过期的，别让这张表在一整场听歌里越攒越大。
+            try {
+              if (songKey && hit) RELAY_SONG_HIT[songKey] = { at: Date.now(), hit: hit };
+              var nowMs = Date.now();
+              for (var kAny in RELAY_SONG_HIT) {
+                if (nowMs - RELAY_SONG_HIT[kAny].at > 3 * 60 * 1000) delete RELAY_SONG_HIT[kAny];
+              }
+            } catch (eHit0) { }
+            // 5.9.7：把这轮拿到的实际档位记到曲目上——「最好档位」给音质弹层判体积用，
+            // 「要不到的档」给上面的秒回分支和弹层用（回标低于所点档就说明够不到）。
+            try {
+              if (songKey && hit) {
+                var wantQ7 = qualityKey(quality);
+                var gotQ7 = actualQualityOf(hit.quality, hit.bitrate, hit.format);
+                var gotR7 = Q_RANK[gotQ7], wantR7 = Q_RANK[wantQ7];
+                if (typeof gotR7 === 'number') relayBestNote(songKey, gotR7);
+                if (typeof gotR7 === 'number' && typeof wantR7 === 'number' && gotR7 < wantR7) relayDenyMark(songKey, wantQ7);
+                else relayDenyClear(songKey, wantQ7);
+              }
+            } catch (eQ7) { }
+            return decorateStream(cloneJson(hit), quality);
           }, function (err) {
             delete RELAY_ASK_INFLIGHT[askKey];
+            delete RELAY_ASK_SONG[songKey];
             try { RELAY_ASK_MEMO[askKey] = { at: Date.now(), err: err }; } catch (eM2) { }
             throw err;
           });
           RELAY_ASK_INFLIGHT[askKey] = p;
+          if (songKey) RELAY_ASK_SONG[songKey] = p;
           return p;
         },
 
@@ -17542,11 +17790,13 @@ module.exports.activate = function (coda) {
           // （同一首 60 秒一行），下次日志一眼能分开。
           try {
             var pfIn0 = String((item && item.platform) || '');
-            if (pfIn0 && pfIn0 !== 'applemusic') {
-              logOnce('ask:' + (relayItemKey(item) || pfIn0),
-                'relay: 宿主把这条交给插件了《' + String((item && item.title) || '') + '》（' + pfIn0 +
-                ' · ' + String(quality || '') + ' 档 · id ' + String((item && item.id) || '') + '）', 60 * 1000);
-            }
+            // 5.9.3：自家曲目也留一行。0.1.8 的播放页会让用户直接点某一档，
+            // 宿主传下来的档位串到底长什么样，只能从这行日志看出来（每档每分钟一行）。
+            var qIn0 = String(quality || '');
+            logOnce('ask#' + (relayItemKey(item) || pfIn0) + '@' + qIn0,
+              'relay: 宿主把这条交给插件了《' + String((item && item.title) || '') + '》（' +
+              (pfIn0 || 'applemusic') + ' · ' + (qIn0 || '(空)') + ' 档 → 内部按 ' +
+              qualityWant(qIn0) + ' 问 · id ' + String((item && item.id) || '') + '）', 60 * 1000);
           } catch (eAsk) { }
           var __req0 = relayReqN;
           var __wd = null;
@@ -17585,14 +17835,20 @@ module.exports.activate = function (coda) {
               : 'Apple Music 曲目受 FairPlay 保护，内置源也没找到同一条录音';
           throw coda.sources.error('no-stream', why + (note ? ('（' + note + '）') : ''));
         },
+        /**
+         * 音质菜单：直接回档位表，一次网都不打。
+         * 以前这里为了认 audioTraits 每首歌单问一次 AMP catalog（10 分钟缓存）——
+         * 0.1.8 的菜单是「这个源能要哪几档」，跟曲目有没有 dolby-atmos 无关，
+         * 那一次请求纯属白等，还可能撞上 429 让整列菜单空掉。
+         */
+        // 5.9.7：宿主会把曲目一起传下来（ScriptAudioSource.qualityOptions 里 args: [song]），
+        // 拿它去查「这首已经拿到过的最好档位 / 点过又确实要不到的档」，够不到的档不给体积。
         async qualityOptions(item) {
-          // 宿主从 1.5.1 起按档位列表出「音质」菜单；AM 的档位就在 catalog 的
-          // audioTraits 里（lossless / hi-res-lossless / dolby-atmos），列表接口
-          // 不带，得单条问一次，按 10 分钟缓存，别为每次长按多发请求。
-          var id = keyOf(item) || '';
-          var cat = /^\d+$/.test(id) ? id : ((item && item.data && item.data.catalogId) || '');
-          var traits = cat ? await audioTraitsOf(cat) : null;
-          return qualityTiers(traits);
+          try {
+            return qualityTiers(relayItemKey(item) || '');
+          } catch (eQO) {
+            return qualityTiers('');
+          }
         },
       },
 
@@ -18127,8 +18383,13 @@ module.exports.activate = function (coda) {
           }
           return await buildAlbums();
         },
-        /** 艺人关注已整体移除（1.5.6）：宿主问就回空，音乐库不再出现「关注歌手」一行 */
-        async getFollowedArtists() { return []; },
+        /**
+         * 5.9.5：这个成员整条撤掉，别再回空数组占位。
+         * 宿主的 features 表里 `.collectionArtists` 就是由 getFollowedArtists 推出来的，
+         * 只要它还注册着，歌手页就会画出「关注歌手」按钮；而 Apple Music 的 REST 没有
+         * 公开的关注艺人接口（mutations@1.followArtist 我们给不出），点下去必然回
+         * 「不支持的操作」。撤掉之后按钮自动收起来，点不动变成了根本不存在。
+         */
         async getRecentSongs(limit) {
           limit = numOr(limit, 20);
           // 以前问的是 recently-added（最近添加），语义不对；先要真的播放记录，
@@ -18297,6 +18558,32 @@ module.exports.activate = function (coda) {
           }
           var start = offset || 0;
           return albums.slice(start, start + (limit || 50));
+        },
+
+        /**
+         * 0.1.8：浏览页的「热门歌手」。Apple 的 charts 只有歌曲/专辑/歌单，没有歌手榜，
+         * 就按榜单歌曲里的艺人出现顺序聚合——榜单本身已经有 3 分钟内存 + 落盘缓存，
+         * 多数情况这一格零请求。名字没有目录 id 的照老规矩发负数兜底 id（点进去
+         * getArtistDetail 按名字认真身），不会出现点了没反应的死文字。
+         */
+        async getTopArtists(limit) {
+          limit = numOr(limit, 20);
+          var songs = [];
+          try { songs = (await chartCards()).songs || []; } catch (eTA) { songs = []; }
+          var seen = {}, out = [];
+          for (var i = 0; i < songs.length && out.length < limit; i++) {
+            var arts = (songs[i] && songs[i].artists) || [];
+            for (var j = 0; j < arts.length; j++) {
+              var a = arts[j] || {};
+              var an = String(a.name || '').trim();
+              if (!an || seen[an]) continue;
+              seen[an] = 1;
+              var aid = catalogArtistId(a.id) || synthArtistId(an);
+              out.push({ id: aid, name: an, coverUrl: artCovGet(catalogArtistId(a.id), an) || '' });
+              if (out.length >= limit) break;
+            }
+          }
+          return out;
         },
       },
 
@@ -18987,8 +19274,6 @@ module.exports.activate = function (coda) {
         },
 
         /** 艺人关注已移除（1.5.6）：固定返回 false，宿主不画关注按钮 */
-        async isArtistFollowed(ar) { return false; },
-
         /**
          * 「相似歌曲」：Apple 没有 similar 端点（/songs/{id}/similar-songs 一律 400），
          * 所以按原版「接下来播放」的实际顺序合成一份：同专辑其余曲 → 同艺人热门 →
@@ -19049,6 +19334,28 @@ module.exports.activate = function (coda) {
             } catch (e) { /* 空就空，交给宿主 */ }
           }
           return await hydrateArtistIds(out.slice(0, limit));
+        },
+
+        /**
+         * 0.1.8：宿主先问这里要歌单封面（PluginPlaylistCovers），没有这个成员它才去
+         * 拉一次整张歌单详情。我们手上的歌单对象本来就带着封面，直接回就是零请求；
+         * 真没有就老实回空，别编一张图。
+         */
+        async getPlaylistCover(item) {
+          try {
+            var cov = (item && (item.coverUrl
+              || (item.data && (item.data.cover || item.data.coverUrl))
+              || resolveArtwork(item.artwork))) || '';
+            return cov ? String(cov) : '';
+          } catch (ePC) { return ''; }
+        },
+
+        /** 别名：宿主用它做跨平台匹配与别名展示，回的是同一个键下的其他写法（零请求） */
+        async getArtistAliases(item) {
+          try {
+            var nm = String((item && (item.name || item.title)) || '');
+            return nm ? relayArtistAliasesOf(nm) : [];
+          } catch (eAA) { return []; }
         },
       },
 
