@@ -2866,6 +2866,8 @@ function commandMatch(text) {
   if (START_WORDS.includes(value)) return hit('menu');
   if (DONATE_WORDS.includes(value)) return hit('donate');
   if (WELCOME_WORDS.includes(value)) return hit('welcome');
+  // 重新要一张验证卡：被收权的人卡丢了（老客户端不显示 ephemeral / 自己划掉了）就靠这句自救
+  if (/^\/?(?:验证|verify|重新验证)$/i.test(value)) return hit('gate');
   if (CARPLAY_WORDS.includes(value.toLowerCase())) return hit('carplay');
   if (ISLAND_WORDS.includes(value.toLowerCase())) return hit('island');
   if (MODIFIED_WORDS.includes(value.toLowerCase())) return hit('modified');
@@ -2964,6 +2966,20 @@ async function handleGroupCommand(message, env, ctx) {
         '· 或者把原文跟在我后面：@我 广告 原文',
       ].join('\n'));
     }
+    if (strong && message.message_id) await deleteMessage(env, chat.id, message.message_id);
+    return;
+  }
+
+  // 自助要验证卡：只有他本人能点（gv 回调会核对 uid），点了立刻还权；不进 KV
+  if (kind === 'gate') {
+    const body = [
+      '🔐 验证卡',
+      '',
+      '点下面这个按钮，我立刻把发言权还给你。',
+      '这个按钮不过期，早看到晚看到点都行。',
+    ].join('\n');
+    const shown = await sendEphemeral(env, chat.id, userId, body, gateKb(userId, false));
+    if (!shown) await sendEphemeral(env, chat.id, userId, '先私聊我发一句「验证」，我把卡发到私聊里。');
     if (strong && message.message_id) await deleteMessage(env, chat.id, message.message_id);
     return;
   }
@@ -3860,7 +3876,10 @@ function gateText(user, kick = false) {
   ];
   // 「超时请出去」只在真开了自动踢的时候说。没开的时候不能嘴上吓人 —— 不点的人只是一直只读
   if (kick) lines.push(`⏳ ${Math.round(GATE_WAIT_MS / 1000)} 秒内点，超时我只能先把你请出去 —— 点错了也能重新进。`);
-  else lines.push('没点之前你在群里是只读的（能看不能说），点了马上恢复。');
+  else {
+    lines.push('没点之前你在群里是只读的（能看不能说），点了马上恢复。');
+    lines.push('卡找不到了就发一句「验证」，我再给你一张。');
+  }
   return lines.join('\n');
 }
 
@@ -5818,7 +5837,7 @@ function floodRepeatSig(text) {
 /** 记一条，返回「这次凑够同款了」的清单；没凑够返回 null */
 // 机器人自己的指令词：连着发三次「菜单」只是卡没出来、想再要一张，不是刷屏。
 // 2026-12-31 @Zmay19ta 连发「菜单」被当成同款刷屏删了并警告 —— 这种误伤比漏判更伤群友。
-const FLOOD_BARE_CMD = ['菜单', '帮助', '面板', '小助手', '小助理', '喂饭', '插件源', '装法', '投稿', '设置', '规则'];
+const FLOOD_BARE_CMD = ['菜单', '帮助', '面板', '小助手', '小助理', '喂饭', '插件源', '装法', '投稿', '设置', '规则', '验证', 'verify'];
 
 /** 整条消息就是一个指令（「菜单」「/menu」「菜单@机器人」「@机器人 菜单」）→ 不算刷屏 */
 function floodIsBareCommand(text) {
