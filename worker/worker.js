@@ -3122,7 +3122,11 @@ const SPAM_GROUP_CONTEXT = /(?:插件|音源|coda|安装|装在|版本|歌词|�
 const SPAM_NAME_EARN = /(?:挣|赚|一单|接单|带单|放单|日结|日赚|月入|佣金|返佣|散户|车队|代收|刷单|兼职|代做|招商|接活|有活|找活|带赚)/;
 const SPAM_AD_NUM = /(?:\d{2,}|[二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖]{2,})/;
 // 「已放主页」「看主页」「主页详情」：这套文案不写链接，把人往主页/频道里引
-const SPAM_LURE_PAGE = /(?:已放主页|放主页了|看我主页|看主页|主页详情|主页有活|进主页|见我主页|主页领取)/;
+// 「简介」这一族：黑产把「看主页」换成同音的「简介瞧瞧」，只写「主页」的词表就抓不到。
+// 昵称里写「简介」的真人几乎没有，按引流算。注意同音生造的「剪芥悄悄」四个字全换掉、
+// 一个原字都不留，正则永远够不着它——那一档只能靠「带悄悄/瞧瞧」这种邀请式尾巴去认，
+// 误伤面是「真人也拿悄悄当昵称」，所以没混进这条一票封的规则里，单独放着
+const SPAM_LURE_PAGE = /(?:已放主页|放主页了|看我主页|看主页|主页详情|主页有活|进主页|见我主页|主页领取|简介)/;
 // 「召散户或车队」「收代理」「招徒弟」：拉人做灰产的行话，音乐插件群里绝不会有这种正常聊天
 // （名字跟 SPAM_RECRUIT 区分开，那个管正文里的「招人/兼职」语气）
 const SPAM_RECRUIT_AD = /(?:招|召|找|收|拉)\s*(?:散户|车队|代理|会员|徒弟|下线|卡农|刷手)/;
@@ -8933,12 +8937,17 @@ const APPEAL_NOTICE_KB = {
 async function handleJoinNotice(message, env) {
   const joiners = message && message.new_chat_members;
   if (!Array.isArray(joiners) || !joiners.length) return false;
-  if (env.DEL_JOIN_NOTICE === '0') return false; // 想留着看谁进来了就设 0
+  const mode = String(env.DEL_JOIN_NOTICE == null ? '' : env.DEL_JOIN_NOTICE).toLowerCase();
+  if (mode === '0' || mode === 'keep') return false; // 想留着看谁进来了就设 0
   const chat = (message && message.chat) || {};
   const mid = Number(message.message_id) || 0;
   if (!chat.id || !mid) return false;
   // 一条提示里通常是 1 个人；有几个就看有几个该封，只要中一个就整条撤掉
-  const all = env.DEL_JOIN_NOTICE === 'all'; // all = 不管好坏，入群提示一条都不留
+  // 默认全删：以前默认只删「进群那一刻就判死」的号，于是先混进来、过一会儿才因为
+  // 发广告被封的号，那条提示一直挂在群里 —— 封完还留一行「已通过邀请链接加入群组」，
+  // 看着就是没人管。封禁路径没法倒回去删一条服务消息（chat_member 更新不给 message_id），
+  // 所以入口这一侧直接不留：DEL_JOIN_NOTICE=1 才退回「只删判死的」
+  const all = mode !== '1' && mode !== 'bad';
   let doomed = all;
   if (!all) {
     const blocklist = await spamBlockList(env);
